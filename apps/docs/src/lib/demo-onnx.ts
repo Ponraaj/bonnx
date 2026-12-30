@@ -1,4 +1,4 @@
-import { Tensor, type TensorDType, type TensorInfo } from '../../../../sdk/ts/wasm';
+import { Tensor, type TensorDType, type TensorInfo } from '@ponraaj/bonnx-sdk/wasm';
 
 export type DemoModelId = 'add' | 'reduce_mean' | 'relu';
 

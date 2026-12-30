@@ -5,6 +5,7 @@
     "": {
       "name": "docs",
       "dependencies": {
+        "@ponraaj/bonnx-sdk": "0.1.0",
         "@tanstack/react-router": "1.170.46",
         "@tanstack/react-start": "1.170.0",
         "@tanstack/start-static-server-functions": "1.167.44",
@@ -189,6 +190,8 @@
     "@oxc-project/types": ["@oxc-project/types@0.164.0", "", {}, "sha512-1JjEcP70HexWwqyVcprAljkmeuPuX455ayiUrqnbXEt3NeN/N0+qxCkln3Gywccyd625TfmrqY3nwoLyKO6r6g=="],
 
     "@pierre/highlights": ["@pierre/highlights@0.7.0", "", {}, "sha512-ALiK8nPxIRwgJbQonY4xNxIpakVidT9WYsYZ55JQVlI9jGGdpWB/tvllzseU1TMQTxfmJhOT2UISFz2agL2fEw=="],
+
+    "@ponraaj/bonnx-sdk": ["@ponraaj/bonnx-sdk@0.1.0", "", { "optionalDependencies": { "wasmshake": "^0.10.4" }, "bin": { "bonnx-pack": "pack.ts" } }, "sha512-vwidgm/e/4Z1wkzexGNsyUzX1tX8xI7gpFobJXq6WzeKSxkhON3PJpsYXppidwkUfNdLmjNH6gw/CONGvQDBvQ=="],
 
     "@poppinss/colors": ["@poppinss/colors@4.1.6", "", { "dependencies": { "kleur": "^4.1.5" } }, "sha512-H9xkIdFswbS8n1d6vmRd8+c10t2Qe+rZITbbDHHkQixH5+2x1FDGmi/0K+WgWiqQFKPSlIYB7jlH6Kpfn6Fleg=="],
 
@@ -969,6 +972,8 @@
     "vite": ["vite@8.4.6", "", { "dependencies": { "lightningcss": "^1.33.0", "picomatch": "^4.0.7", "postcss": "^8.5.35", "rolldown": "~1.6.0", "tinyglobby": "^0.2.17" }, "optionalDependencies": { "fsevents": "~2.3.3", "napi-windows-process-start-time": "^0.1.0" }, "peerDependencies": { "@types/node": "^20.19.0 || >=22.12.0", "@vitejs/devtools": "^0.7.1 || ^0.8.0 || ^0.9.0", "esbuild": "^0.27.0 || ^0.28.0", "jiti": ">=1.21.0", "less": "^4.0.0", "sass": "^1.70.0", "sass-embedded": "^1.70.0", "stylus": ">=0.54.8", "sugarss": "^5.0.0", "terser": "^5.16.0", "tsx": "^4.8.1", "yaml": "^2.4.2" }, "optionalPeers": ["@types/node", "@vitejs/devtools", "esbuild", "jiti", "less", "sass", "sass-embedded", "stylus", "sugarss", "terser", "tsx", "yaml"], "bin": "bin/vite.js" }, "sha512-b1z0zEJbkB03Zew5iB1JBhEDjfukt/W8pSMyfe+nkXt6H5Etws8QMNrupnu2+sbvy8zwHmW7He47DrYXSgpdAw=="],
 
     "vitefu": ["vitefu@1.1.4", "", { "peerDependencies": { "vite": "^3.0.0 || ^4.0.0 || ^5.0.0 || ^6.0.0 || ^7.0.0 || ^8.0.0" }, "optionalPeers": ["vite"] }, "sha512-qbEIDswfXH3x3IYRMScl/bf1AVW0dn7Z8qkr7g7nohkusfuC7tcFa7t5EoTOz60AunosLM9sDrDjHxsX+Up+CQ=="],
+
+    "wasmshake": ["wasmshake@0.10.4", "", { "dependencies": { "acorn": "^8.14.0" }, "peerDependencies": { "esbuild": ">=0.20", "rolldown": ">=0.15", "rollup": ">=4", "vite": ">=5" }, "optionalPeers": ["esbuild", "rolldown", "rollup", "vite"], "bin": { "wasmshake": "cli.mjs" } }, "sha512-nZmZIbnNnICttvitaSeTRAq8yMdOwwQqeXvKAjL6NRWfBDKIqPzBRRtiRfaTguLCDRIrQi+jFM/b6E7iD/w6iQ=="],
 
     "web-namespaces": ["web-namespaces@2.0.1", "", {}, "sha512-bKr1DkiNa2krS7qxNtdrtHAmzuYGFQLiQ13TsorsdT6ULTkPLKuu5+GsFpDlg6JFjUTwX2DyhMPG2be8uPrqsQ=="],
 

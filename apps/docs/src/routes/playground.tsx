@@ -15,14 +15,14 @@ import {
   decodeWav,
   encodeWav,
   resampleAudio,
-} from '../../../../sdk/ts/pipelines';
+} from '@ponraaj/bonnx-sdk/pipelines';
 import {
   Bonnx,
   type ModelMetadata,
   type Tensor,
   type TensorDType,
   type TensorInfo,
-} from '../../../../sdk/ts/wasm';
+} from '@ponraaj/bonnx-sdk/wasm';
 
 export const Route = createFileRoute('/playground')({
   head: () => ({

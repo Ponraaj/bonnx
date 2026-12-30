@@ -1,4 +1,4 @@
-import wasmModule from "../../../bonnx.wasm";
+import wasmModule from "./bonnx.wasm";
 import {
   hfCacheApi,
   hfR2Cache,
@@ -6,8 +6,8 @@ import {
   type HubDType,
   type HubWaitUntilContext,
   type R2BucketLike,
-} from "../../../sdk/ts/hub.ts";
-import { Bonnx, BonnxError, Embedder, type ModelInput } from "../../../sdk/ts/wasm.ts";
+} from "@ponraaj/bonnx-sdk/hub";
+import { Bonnx, BonnxError, Embedder, type ModelInput } from "@ponraaj/bonnx-sdk/wasm";
 
 const MAX_TEXT_BYTES = 8192;
 const MAX_BATCH = 64;

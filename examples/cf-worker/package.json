@@ -8,9 +8,13 @@
     "wrangler": "^4.177.0"
   },
   "scripts": {
+    "setup:wasm": "curl -fsSL https://github.com/Ponraaj/bonnx/releases/download/v0.1.0/bonnx.wasm -o src/bonnx.wasm",
     "deploy": "cf deploy",
     "dev": "cf dev",
     "build": "cf build",
     "cf-typegen": "cf workers types"
+  },
+  "dependencies": {
+    "@ponraaj/bonnx-sdk": "^0.1.0"
   }
 }

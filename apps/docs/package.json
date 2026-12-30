@@ -13,6 +13,7 @@
     "types:check": "tsc --noEmit"
   },
   "dependencies": {
+    "@ponraaj/bonnx-sdk": "0.1.0",
     "@tanstack/react-router": "1.170.46",
     "@tanstack/react-start": "1.170.0",
     "@tanstack/start-static-server-functions": "1.167.44",

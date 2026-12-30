@@ -2,6 +2,7 @@
 .wrangler
 .cloudflare
 public/*.bonnx
+src/*.wasm
 .dev.vars*
 !.dev.vars.example
 .env*
