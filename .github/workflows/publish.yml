@@ -87,7 +87,19 @@ jobs:
       - name: Check, test, and lint Blood workspace
         run: |
           blood check --format=compact --all-errors
-          blood test --engine native --timeout 30
+          set +e
+          OUT="$(blood test --engine native --timeout 30 2>&1)"
+          RC=$?
+          set -e
+          printf '%s\n' "$OUT"
+          if [ "$RC" -ne 0 ]; then
+            if [ "$RC" -eq 2 ] && printf '%s\n' "$OUT" | grep -q 'failed=0 skipped=0 refused=1' && printf '%s\n' "$OUT" | grep -q 'refused bonnx_runtime.Compute.Cpu and Compute.Parallel layers agree on matmul'; then
+              echo "ok: only the expected VM-only fiber test was refused on native; running it under --engine vm next"
+            else
+              echo "unexpected blood test exit code: $RC"
+              exit "$RC"
+            fi
+          fi
           blood test --engine vm -k "agree on matmul" --timeout 30
           blood lint
 
