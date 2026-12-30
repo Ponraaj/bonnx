@@ -196,7 +196,10 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: npm-${{ matrix.npm_suffix }}
-          path: packages/executables/${{ matrix.npm_suffix }}/{bin,lib,include}
+          path: |
+            packages/executables/${{ matrix.npm_suffix }}/bin
+            packages/executables/${{ matrix.npm_suffix }}/lib
+            packages/executables/${{ matrix.npm_suffix }}/include
           if-no-files-found: error
 
       - uses: actions/upload-artifact@v4
