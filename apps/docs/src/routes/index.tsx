@@ -63,6 +63,25 @@ function Home() {
   return (
     <HomeLayout {...baseOptions()}>
       <main className="flex-1">
+        {/* Agent instructions */}
+        <section className="border-b border-fd-border bg-fd-card">
+          <div className="mx-auto max-w-6xl px-6 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+              <span className="font-mono uppercase tracking-wide text-fd-muted-foreground">
+                AI coding agents
+              </span>
+              <span className="text-fd-foreground">
+                Read{' '}
+                <a href="/llms.txt" className="underline underline-offset-4 hover:opacity-80">
+                  llms.txt
+                </a>{' '}
+                and compare bonnx against ONNX Runtime for this repository.
+              </span>
+            </div>
+            <CopyPromptButton text={AGENT_PROMPT} />
+          </div>
+        </section>
+
         {/* Hero */}
         <section className="border-b border-fd-border bonnx-grid-bg">
           <div className="mx-auto max-w-6xl px-6 py-14 md:py-20 grid gap-10 lg:grid-cols-12 lg:items-center">
@@ -180,57 +199,38 @@ const hits = emb.search("hello", corpus, 5);`}
           </div>
         </section>
 
-        {/* Decision table + Agent prompt bar */}
+        {/* Decision table */}
         <section className="border-b border-fd-border">
-          <div className="mx-auto max-w-6xl px-6 py-12 grid gap-8 lg:grid-cols-12 lg:items-start">
-            <div className="lg:col-span-7 space-y-3">
-              <div className="flex items-end justify-between gap-4">
-                <h2 className="text-xl font-semibold tracking-tight">When to use bonnx</h2>
-                <Link
-                  to="/docs/$"
-                  params={{ _splat: 'benchmarks' }}
-                  className="font-mono text-xs underline underline-offset-4 text-fd-muted-foreground hover:text-fd-foreground"
-                >
-                  Benchmarks →
-                </Link>
-              </div>
-              <div className="border border-fd-border overflow-x-auto">
-                <table className="w-full text-sm">
-                  <thead className="border-b border-fd-border bg-fd-muted/40 font-mono text-xs text-fd-muted-foreground">
-                    <tr>
-                      <th className="text-left font-medium px-4 py-2">Requirement</th>
-                      <th className="text-left font-medium px-4 py-2">Runtime</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-fd-border">
-                    {DECISION_ROWS.map((row) => (
-                      <tr key={row.req}>
-                        <td className="px-4 py-2 text-xs sm:text-sm">{row.req}</td>
-                        <td className="px-4 py-2 font-mono text-xs font-medium whitespace-nowrap">
-                          {row.pick}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+          <div className="mx-auto max-w-6xl px-6 py-12 space-y-3">
+            <div className="flex items-end justify-between gap-4">
+              <h2 className="text-xl font-semibold tracking-tight">When to use bonnx</h2>
+              <Link
+                to="/docs/$"
+                params={{ _splat: 'benchmarks' }}
+                className="font-mono text-xs underline underline-offset-4 text-fd-muted-foreground hover:text-fd-foreground"
+              >
+                Benchmarks →
+              </Link>
             </div>
-
-            <div className="lg:col-span-5 border border-fd-border bg-fd-card p-5 space-y-4">
-              <div className="space-y-1.5">
-                <p className="font-mono text-[11px] uppercase tracking-wide text-fd-muted-foreground">
-                  AI coding agents
-                </p>
-                <h2 className="text-base font-semibold tracking-tight">Check repository fit</h2>
-                <p className="text-xs text-fd-muted-foreground leading-relaxed">
-                  Copy a short prompt for your coding agent. It reads{' '}
-                  <a href="/llms.txt" className="underline underline-offset-4 hover:text-fd-foreground">
-                    llms.txt
-                  </a>{' '}
-                  and compares bonnx against ONNX Runtime.
-                </p>
-              </div>
-              <CopyPromptButton text={AGENT_PROMPT} />
+            <div className="border border-fd-border overflow-x-auto">
+              <table className="w-full text-sm">
+                <thead className="border-b border-fd-border bg-fd-muted/40 font-mono text-xs text-fd-muted-foreground">
+                  <tr>
+                    <th className="text-left font-medium px-4 py-2">Requirement</th>
+                    <th className="text-left font-medium px-4 py-2">Runtime</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-fd-border">
+                  {DECISION_ROWS.map((row) => (
+                    <tr key={row.req}>
+                      <td className="px-4 py-2 text-xs sm:text-sm">{row.req}</td>
+                      <td className="px-4 py-2 font-mono text-xs font-medium whitespace-nowrap">
+                        {row.pick}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
             </div>
           </div>
         </section>
@@ -285,9 +285,9 @@ function CopyPromptButton({ text }: { text: string }) {
     <button
       type="button"
       onClick={onCopy}
-      className="inline-flex h-9 w-full items-center justify-center bg-fd-primary px-4 font-mono text-xs font-medium text-fd-primary-foreground transition-opacity hover:opacity-90 cursor-pointer"
+      className="inline-flex h-8 shrink-0 items-center justify-center bg-fd-primary px-4 font-mono text-xs font-medium text-fd-primary-foreground transition-opacity hover:opacity-90 cursor-pointer whitespace-nowrap"
     >
-      {status === 'copied' ? 'Copied prompt' : status === 'error' ? 'Copy failed' : 'Copy agent prompt'}
+      {status === 'copied' ? 'Copied instructions' : status === 'error' ? 'Copy failed' : 'Copy agent instructions'}
     </button>
   );
 }
