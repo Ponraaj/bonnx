@@ -29,10 +29,10 @@ Do not guess Blood syntax or stdlib/package signatures from memory.
 - Finish gate: `blood check --format=compact`, `blood test`, `blood lint`, and
   `blood build` for affected binaries/libraries.
 - Pure Blood implementation — zero C sources, zero external C libraries.
-  `ffi: Ffi { symbols: ["bonnx_*"] }` in `packages/abi/package.blood` is only
+  `ffi: Ffi { symbols: ["bonnx_*"] }` in `packages/lib/package.blood` is only
   for Blood's `@export` symbol table.
 - Keep `wasm32-wasip1` (`MemFs` + `Cache.Memory`) and zero-import
-  `wasm32-unknown-unknown` (`bonnx_abi.wasm`) green.
+  `wasm32-unknown-unknown` (`bonnx.wasm` and `bonnx_embed.wasm`) green.
 - Prefer explicit ownership, `Option`, `fails`, `needs`, `std.simd`, and
   `BufferPool` recycling over hidden clones.
 - Tests live in sibling `*_tests.blood` files; add `pkg/verify` properties for
@@ -40,3 +40,17 @@ Do not guess Blood syntax or stdlib/package signatures from memory.
 - Never commit `.blood/`, build artifacts, `.onnx`, `.bonnx`, or secrets.
 - Record Blood compiler issues separately from `bonnx` bugs with
   `blood --version`.
+
+## Examples
+
+For specific runtime scenarios, refer to the runnable examples in `examples/`
+instead of putting heavy models into the docs playground:
+
+| Scenario | Path |
+| --- | --- |
+| Cloudflare Workers embeddings & search | `examples/cf-worker/` |
+| Browser Web Worker RPC (`@ponraaj/bonnx-sdk/worker`) | `examples/browser-worker/` |
+| Kokoro-82M 24 kHz TTS (pure-JS `phonemize`, zero `espeak-ng`) | `examples/tts-kokoro.ts` |
+| Whisper STT (`whisper-tiny.en` encoder + KV-cached decoder) | `examples/stt-whisper.ts` |
+| Streaming LLM / SLM with KV cache (`llama2.c-stories15M`) | `examples/llm-stream.ts` |
+| Zero-dependency Python SDK (`Runtime`, `Session`, `Tensor.empty`) | `examples/python-session.py` |

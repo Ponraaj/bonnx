@@ -8,3 +8,7 @@ This site is built with [Fumadocs](https://fumadocs.dev) on TanStack Start. The 
 - Changing the theme and colors: https://fumadocs.dev/docs/ui/theme.md
 - Upgrading Fumadocs: https://fumadocs.dev/docs/tanstack-start/upgrade.md
 - Other tasks: https://fumadocs.dev/llms.txt lists every docs page.
+
+## Playground scope
+
+Keep `/playground` fast and lightweight (no multi-megabyte model downloads on page interaction). Point users to runnable examples under `../../examples/` (`cf-worker/`, `browser-worker/`, `tts-kokoro.ts`, `stt-whisper.ts`, `llm-stream.ts`, `python-session.py`) for specific model scenarios.
