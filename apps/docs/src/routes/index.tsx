@@ -19,7 +19,7 @@ export const Route = createFileRoute('/')({
 });
 
 const METRICS = [
-  { label: 'Embed Wasm (gzip)', value: '387 KiB', note: '1.17 MiB raw · 17 exports' },
+  { label: 'Embed Wasm (gzip)', value: '376 KiB', note: '1.12 MiB raw · 17 exports' },
   { label: 'Wasm imports', value: '0', note: 'Instantiates with {} imports' },
   { label: 'Worker startup', value: '4–6 ms', note: '86.6 MB isolate memory' },
   { label: 'Warm embed RTT', value: '55.8 ms', note: 'Cloudflare Workers Free plan' },
@@ -36,12 +36,12 @@ const SURFACES = [
     title: 'Python',
     href: '/docs/api/v0/python',
     detail: 'Call libbonnx.so with stdlib ctypes and zero third-party packages.',
-    meta: '14 API pages',
+    meta: '16 API pages',
   },
   {
     title: 'C ABI & Wasm',
     href: '/docs/api/v0/c-abi',
-    detail: 'Integrate 36 bonnx_* functions across native libraries and WebAssembly.',
+    detail: 'Integrate 37 bonnx_* functions across native libraries and WebAssembly.',
     meta: '6 API pages',
   },
   {

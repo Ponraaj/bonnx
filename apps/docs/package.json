@@ -6,7 +6,7 @@
   "scripts": {
     "generate:api": "node scripts/generate-api-refs.mjs",
     "dev": "npm run generate:api && vite dev",
-    "build": "npm run generate:api && vite build && node -e \"const fs=require('node:fs');fs.copyFileSync('.output/public/_shell.html','.output/public/index.html');fs.copyFileSync('.output/public/_shell.html','.output/public/404.html');\"",
+    "build": "npm run generate:api && vite build && node -e \"const fs=require('node:fs');if(fs.existsSync('.output/public/_shell.html'))fs.copyFileSync('.output/public/_shell.html','.output/public/404.html');else if(fs.existsSync('.output/public/index.html'))fs.copyFileSync('.output/public/index.html','.output/public/404.html');\"",
     "deploy": "npm run build && cf --profile bonnx-deploy deploy ./.output/public",
     "start": "serve .output/public --config ../../serve.json",
     "preview": "vite preview",

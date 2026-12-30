@@ -7,7 +7,7 @@ import SearchDialog from '@/components/search';
 
 const DEFAULT_TITLE = `${appName} — Pure-Blood Embedded ONNX Runtime`;
 const DEFAULT_DESC =
-  'Turn supported ONNX models into a single deployable .bonnx artifact. Pure Blood, zero C deps, 387 KiB gz embed Wasm with 0 imports, 235/235 ONNX v1.24 ops.';
+  'Turn supported ONNX models into a single deployable .bonnx artifact. Pure Blood, zero C deps, 376 KiB gz embed Wasm with 0 imports, 235/235 ONNX v1.24 ops.';
 const DEFAULT_OG = `${siteUrl}/og.png`;
 
 export const Route = createRootRoute({
