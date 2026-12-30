@@ -33,6 +33,11 @@ export default defineConfig({
     fumadocsMdx(),
     tailwindcss(),
     tanstackStart({
+      router: {
+        codeSplittingOptions: {
+          splitBehavior: ({ routeId }) => (routeId === '/' ? [] : undefined),
+        },
+      },
       prerender: {
         enabled: true,
         crawlLinks: true,
