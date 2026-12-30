@@ -8,6 +8,9 @@ on:
 permissions:
   contents: read
 
+env:
+  BLOOD_VERSION: "0.0.26"
+
 jobs:
   blood:
     name: Blood check, test, and lint
@@ -23,7 +26,7 @@ jobs:
       - name: Install Blood
         run: |
           curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/install-blood.sh
-          sh /tmp/install-blood.sh
+          sh /tmp/install-blood.sh --version "$BLOOD_VERSION"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
       - name: Check workspace
@@ -65,7 +68,7 @@ jobs:
       - name: Install Blood
         run: |
           curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/install-blood.sh
-          sh /tmp/install-blood.sh
+          sh /tmp/install-blood.sh --version "$BLOOD_VERSION"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
       - uses: oven-sh/setup-bun@v2

@@ -14,6 +14,9 @@ on:
 permissions:
   contents: read
 
+env:
+  BLOOD_VERSION: "0.0.26"
+
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
@@ -81,7 +84,7 @@ jobs:
       - name: Install Blood
         run: |
           curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/install-blood.sh
-          sh /tmp/install-blood.sh
+          sh /tmp/install-blood.sh --version "$BLOOD_VERSION"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
       - name: Check, test, and lint Blood workspace
@@ -160,7 +163,7 @@ jobs:
       - name: Install Blood
         run: |
           curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/install-blood.sh
-          sh /tmp/install-blood.sh
+          sh /tmp/install-blood.sh --version "$BLOOD_VERSION"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
       - name: Install Python build and validation tools
@@ -246,7 +249,7 @@ jobs:
       - name: Install Blood
         run: |
           curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/install-blood.sh
-          sh /tmp/install-blood.sh
+          sh /tmp/install-blood.sh --version "$BLOOD_VERSION"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
       - uses: oven-sh/setup-bun@v2
