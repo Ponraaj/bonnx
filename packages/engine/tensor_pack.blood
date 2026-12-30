@@ -116,7 +116,7 @@ pub fn value_infos_to_json(infos: [bonnx_model.ValueInfo]) -> str {
             dtype: onnx_dtype_name(code),
             onnx_dtype: code,
             shape: dims,
-            kind: type_proto_kind_name(vi.type_proto.clone()),
+            kind: type_proto_kind_name(vi.type_proto),
             dim_params,
             unknown_rank: vi.shape.unknown_rank,
             doc_string: vi.doc_string.clone(),

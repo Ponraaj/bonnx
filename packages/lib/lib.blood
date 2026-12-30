@@ -1343,7 +1343,7 @@ pub fn bonnx_session_set_options(handle: u64, opts_json: [u8]) -> i64 {
 @export("bonnx_session_metadata_json")
 pub fn bonnx_session_metadata_json(handle: u64, mut out: [u8]) -> i64 {
     let js_opt = std.hot.try_with_box<ModelHandle, str>(handle) { state =>
-        bonnx_engine.model_metadata_to_json(state.session.model.clone())
+        bonnx_engine.model_metadata_to_json(state.session.model)
     }
     match js_opt {
         .Some(js) => write_str(js, mut out),

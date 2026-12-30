@@ -1,26 +1,43 @@
 namespace bonnx_tools
 
 /// Encode a `Bundle` into its self-contained `.bonnx` binary representation.
+/// Reuses one `std.compress.zstd.CompressScratch` across all compressed sections.
 pub fn encode_bundle(b: bonnx_model.Bundle, compress: bool) -> Vec<u8> {
     let flags: u32 = if b.model_folded { bonnx_model.BUNDLE_FLAG_FOLDED } else { 0u32 }
     let meta_json = std.json.encode(b.meta)
     let meta_bytes = std.bytes.of_str(meta_json)
+    let scratch = std.compress.zstd.CompressScratch.new()
     let model_out: Vec<u8> = if compress {
         flags = flags | bonnx_model.BUNDLE_FLAG_MODEL_ZSTD
-        std.compress.zstd.compress(b.model_bytes)
+        let buf: Vec<u8> = Vec.new()
+        let opts = std.compress.zstd.EncodeOptions {
+            content_size: Option.Some(b.model_bytes.len()),
+        }
+        let _ = std.compress.zstd.compress_options_with_scratch_into(b.model_bytes, opts, mut scratch, mut buf)
+        buf
     } else {
         b.model_bytes.clone()
     }
     let tok_out: Vec<u8> = if compress {
         flags = flags | bonnx_model.BUNDLE_FLAG_TOK_ZSTD
-        std.compress.zstd.compress(b.tokenizer_bytes)
+        let buf: Vec<u8> = Vec.new()
+        let opts = std.compress.zstd.EncodeOptions {
+            content_size: Option.Some(b.tokenizer_bytes.len()),
+        }
+        let _ = std.compress.zstd.compress_options_with_scratch_into(b.tokenizer_bytes, opts, mut scratch, mut buf)
+        buf
     } else {
         b.tokenizer_bytes.clone()
     }
     let has_snap = b.snapshot_bytes.len() > 0u64
     let snap_out: Vec<u8> = if has_snap && compress {
         flags = flags | bonnx_model.BUNDLE_FLAG_SNAP_ZSTD
-        std.compress.zstd.compress(b.snapshot_bytes)
+        let buf: Vec<u8> = Vec.new()
+        let opts = std.compress.zstd.EncodeOptions {
+            content_size: Option.Some(b.snapshot_bytes.len()),
+        }
+        let _ = std.compress.zstd.compress_options_with_scratch_into(b.snapshot_bytes, opts, mut scratch, mut buf)
+        buf
     } else if has_snap {
         b.snapshot_bytes.clone()
     } else {

@@ -1324,6 +1324,19 @@ pub fn reduce_mean_f32(
     let out_strides = out_shape.strides()
     let old_strides = data.shape.strides()
     if out_total == 0u64 { return bonnx_core.Tensor.f32(out_shape, out)? }
+    let fast_last_axis = axes.len() == 1u64 && axes[0] == rank - 1u64
+    let red_dims: Vec<u64> = Vec.new()
+    let red_strides: Vec<u64> = Vec.new()
+    let red_idx: Vec<u64> = Vec.new()
+    if !fast_last_axis {
+        for i in 0..rank {
+            if reduced[i] {
+                red_dims.push(dims[i])
+                red_strides.push(old_strides[i])
+                red_idx.push(0u64)
+            }
+        }
+    }
     for oi in 0..out_total {
         let base: u64 = 0u64
         let out_axis: u64 = 0u64
@@ -1334,7 +1347,7 @@ pub fn reduce_mean_f32(
             out_axis += 1u64
         }
         let sum = 0.0f32
-        if axes.len() == 1u64 && axes[0] == rank - 1u64 {
+        if fast_last_axis {
             let start = base
             let j: u64 = 0
             let len = dims[rank - 1u64]
@@ -1346,21 +1359,15 @@ pub fn reduce_mean_f32(
             sum = std.simd.f32x8.reduce_add(acc)
             while j < len { sum += src[start + j]; j += 1u64 }
         } else {
-            // Generic coordinate walk over the reduced axes.
+            // Generic coordinate walk over the reduced axes (reusing preallocated buffers).
             let r = 0u64
-            let red_axes: Vec<u64> = Vec.with_capacity(axes.len())
-            let red_dims: Vec<u64> = Vec.with_capacity(axes.len())
-            let red_strides: Vec<u64> = Vec.with_capacity(axes.len())
-            for i in 0..rank {
-                if reduced[i] { red_axes.push(i); red_dims.push(dims[i]); red_strides.push(old_strides[i]) }
-            }
-            let red_idx: Vec<u64> = Vec.filled(red_axes.len(), 0u64)
+            for k in 0..red_idx.len() { red_idx[k] = 0u64 }
             while r < count {
                 let si = base
-                for k in 0..red_axes.len() { si += red_idx[k] * red_strides[k] }
+                for k in 0..red_idx.len() { si += red_idx[k] * red_strides[k] }
                 sum += src[si]
                 // increment mixed radix
-                let k = red_axes.len()
+                let k = red_idx.len()
                 while k > 0u64 {
                     k -= 1u64
                     red_idx[k] += 1u64

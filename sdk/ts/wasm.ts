@@ -939,10 +939,31 @@ export async function instantiateBonnxWasm(source: WasmSource): Promise<WasmExpo
   return exports;
 }
 
+const retiredExports = new WeakSet<WasmExports>();
+
+function safeFree(e: WasmExports, ptr: number, size: number): void {
+  if (retiredExports.has(e)) return;
+  try {
+    e.blood_free(ptr, size);
+  } catch {
+    // Blood 0.0.27 retires wasm32 instances after a trap; never mask the original error.
+    retiredExports.add(e);
+  }
+}
+
 /** @internal Allocate Wasm memory and copy `data` into it. */
 export function allocAndCopy(e: WasmExports, data: Uint8Array): number {
+  if (retiredExports.has(e)) {
+    throw new Error("bonnx wasm: instance is retired after a trap; recreate it with Bonnx.load()");
+  }
   const size = Math.max(1, data.byteLength);
-  const p = e.blood_alloc(size, 16) >>> 0;
+  let p: number;
+  try {
+    p = e.blood_alloc(size, 16) >>> 0;
+  } catch (err) {
+    retiredExports.add(e);
+    throw err;
+  }
   if (!p) throw new Error(`bonnx wasm: blood_alloc(${size}) failed`);
   if (data.byteLength > 0) new Uint8Array(e.memory.buffer, p, data.byteLength).set(data);
   return p;
@@ -993,11 +1014,11 @@ function callJsonExport<T>(
         if (rc < 0) throw new BonnxError(rc, context);
         return JSON.parse(textDecoder.decode(new Uint8Array(e.memory.buffer, po, rc))) as T;
       } finally {
-        e.blood_free(po, cap);
+        safeFree(e, po, cap);
       }
     }
   } finally {
-    e.blood_free(pi, Math.max(1, payload.byteLength));
+    safeFree(e, pi, Math.max(1, payload.byteLength));
   }
 }
 
@@ -1007,6 +1028,11 @@ function callJsonExport<T>(
 export class Bonnx {
   /** Raw typed Wasm export table. */
   readonly exports: WasmExports;
+
+  /** True after a Wasm trap retired this instance (Blood 0.0.27+); recreate with `Bonnx.load()`. */
+  get retired(): boolean {
+    return retiredExports.has(this.exports);
+  }
 
   private constructor(exports: WasmExports) {
     this.exports = exports;
@@ -1094,9 +1120,9 @@ export class Bonnx {
       for (let i = 0; i < rc; i++) out[i] = Number(view[i]);
       return out;
     } finally {
-      e.blood_free(po, cap * 8);
-      e.blood_free(px, Math.max(1, raw.byteLength));
-      e.blood_free(pt, Math.max(1, tokenizer.byteLength));
+      safeFree(e, po, cap * 8);
+      safeFree(e, px, Math.max(1, raw.byteLength));
+      safeFree(e, pt, Math.max(1, tokenizer.byteLength));
     }
   }
 
@@ -1126,12 +1152,12 @@ export class Bonnx {
           if (rc < 0) throw new BonnxError(rc, "decode");
           return textDecoder.decode(new Uint8Array(e.memory.buffer, po, rc));
         } finally {
-          e.blood_free(po, cap);
+          safeFree(e, po, cap);
         }
       }
     } finally {
-      e.blood_free(pi, Math.max(1, idBuf.byteLength));
-      e.blood_free(pt, Math.max(1, tokenizer.byteLength));
+      safeFree(e, pi, Math.max(1, idBuf.byteLength));
+      safeFree(e, pt, Math.max(1, tokenizer.byteLength));
     }
   }
 
@@ -1163,10 +1189,10 @@ export class Bonnx {
       for (let i = 0; i < rc; i++) hits.push({ index: idxs[i], score: scores[i] });
       return hits;
     } finally {
-      e.blood_free(ps, Math.max(1, want) * 4);
-      e.blood_free(pi, Math.max(1, want) * 4);
-      e.blood_free(pc, Math.max(1, corpus.byteLength));
-      e.blood_free(pq, Math.max(1, query.byteLength));
+      safeFree(e, ps, Math.max(1, want) * 4);
+      safeFree(e, pi, Math.max(1, want) * 4);
+      safeFree(e, pc, Math.max(1, corpus.byteLength));
+      safeFree(e, pq, Math.max(1, query.byteLength));
     }
   }
 
@@ -1188,7 +1214,7 @@ export class Bonnx {
         if (h === 0n) throw new BonnxError(ERROR_CODES.BAD_MODEL, "embedder");
         return new Embedder(e, h, Number(dimFn(h)));
       } finally {
-        e.blood_free(pb, Math.max(1, input.byteLength));
+        safeFree(e, pb, Math.max(1, input.byteLength));
       }
     }
     const pm = allocAndCopy(e, input.model);
@@ -1203,8 +1229,8 @@ export class Bonnx {
         try {
           h = fn(pm, input.model.byteLength, pn, nameBytes.byteLength, px, input.external.data.byteLength, pt, input.tokenizer.byteLength, maxLength);
         } finally {
-          e.blood_free(px, Math.max(1, input.external.data.byteLength));
-          e.blood_free(pn, Math.max(1, nameBytes.byteLength));
+          safeFree(e, px, Math.max(1, input.external.data.byteLength));
+          safeFree(e, pn, Math.max(1, nameBytes.byteLength));
         }
       } else {
         const fn = requireExport(e, "bonnx_embedder_open");
@@ -1213,8 +1239,8 @@ export class Bonnx {
       if (h === 0n) throw new BonnxError(ERROR_CODES.BAD_MODEL, "embedder");
       return new Embedder(e, h, Number(dimFn(h)));
     } finally {
-      e.blood_free(pt, Math.max(1, input.tokenizer.byteLength));
-      e.blood_free(pm, Math.max(1, input.model.byteLength));
+      safeFree(e, pt, Math.max(1, input.tokenizer.byteLength));
+      safeFree(e, pm, Math.max(1, input.model.byteLength));
     }
   }
 
@@ -1235,7 +1261,7 @@ export class Bonnx {
         if (h === 0n) throw new BonnxError(ERROR_CODES.BAD_MODEL, "reranker");
         return new Reranker(e, h);
       } finally {
-        e.blood_free(pb, Math.max(1, input.byteLength));
+        safeFree(e, pb, Math.max(1, input.byteLength));
       }
     }
     const pm = allocAndCopy(e, input.model);
@@ -1250,8 +1276,8 @@ export class Bonnx {
         try {
           h = fn(pm, input.model.byteLength, pn, nameBytes.byteLength, px, input.external.data.byteLength, pt, input.tokenizer.byteLength, maxLength);
         } finally {
-          e.blood_free(px, Math.max(1, input.external.data.byteLength));
-          e.blood_free(pn, Math.max(1, nameBytes.byteLength));
+          safeFree(e, px, Math.max(1, input.external.data.byteLength));
+          safeFree(e, pn, Math.max(1, nameBytes.byteLength));
         }
       } else {
         const fn = requireExport(e, "bonnx_reranker_open");
@@ -1260,8 +1286,8 @@ export class Bonnx {
       if (h === 0n) throw new BonnxError(ERROR_CODES.BAD_MODEL, "reranker");
       return new Reranker(e, h);
     } finally {
-      e.blood_free(pt, Math.max(1, input.tokenizer.byteLength));
-      e.blood_free(pm, Math.max(1, input.model.byteLength));
+      safeFree(e, pt, Math.max(1, input.tokenizer.byteLength));
+      safeFree(e, pm, Math.max(1, input.model.byteLength));
     }
   }
 
@@ -1280,7 +1306,7 @@ export class Bonnx {
       try {
         h = openFn(pb, input.byteLength);
       } finally {
-        e.blood_free(pb, Math.max(1, input.byteLength));
+        safeFree(e, pb, Math.max(1, input.byteLength));
       }
     } else if (input.external) {
       const blobs = normalizeExternalWeights(input.external);
@@ -1292,8 +1318,8 @@ export class Bonnx {
         try {
           h = fn(pm, input.model.byteLength, pp, pack.byteLength);
         } finally {
-          e.blood_free(pp, Math.max(1, pack.byteLength));
-          e.blood_free(pm, Math.max(1, input.model.byteLength));
+          safeFree(e, pp, Math.max(1, pack.byteLength));
+          safeFree(e, pm, Math.max(1, input.model.byteLength));
         }
       } else if (blobs.length === 1) {
         const fn = requireExport(e, "bonnx_session_open_external");
@@ -1304,9 +1330,9 @@ export class Bonnx {
         try {
           h = fn(pm, input.model.byteLength, pn, nb.byteLength, px, blobs[0].data.byteLength);
         } finally {
-          e.blood_free(px, Math.max(1, blobs[0].data.byteLength));
-          e.blood_free(pn, Math.max(1, nb.byteLength));
-          e.blood_free(pm, Math.max(1, input.model.byteLength));
+          safeFree(e, px, Math.max(1, blobs[0].data.byteLength));
+          safeFree(e, pn, Math.max(1, nb.byteLength));
+          safeFree(e, pm, Math.max(1, input.model.byteLength));
         }
       } else {
         const fn = requireExport(e, "bonnx_session_open");
@@ -1314,7 +1340,7 @@ export class Bonnx {
         try {
           h = fn(pm, input.model.byteLength);
         } finally {
-          e.blood_free(pm, Math.max(1, input.model.byteLength));
+          safeFree(e, pm, Math.max(1, input.model.byteLength));
         }
       }
     } else {
@@ -1323,7 +1349,7 @@ export class Bonnx {
       try {
         h = fn(pm, input.model.byteLength);
       } finally {
-        e.blood_free(pm, Math.max(1, input.model.byteLength));
+        safeFree(e, pm, Math.max(1, input.model.byteLength));
       }
     }
     if (h === 0n) throw new BonnxError(ERROR_CODES.BAD_MODEL, "open");
@@ -1349,7 +1375,7 @@ function readHandleRawJson<T>(
       if (rc < 0) throw new BonnxError(rc, label);
       return JSON.parse(textDecoder.decode(new Uint8Array(e.memory.buffer, po, rc))) as T;
     } finally {
-      e.blood_free(po, cap);
+      safeFree(e, po, cap);
     }
   }
 }
@@ -1416,7 +1442,7 @@ export class Session {
         try {
           outLen = Number(this.#e.bonnx_session_run_outputs(this.#handle, pr, req.byteLength, pn, names.byteLength));
         } finally {
-          this.#e.blood_free(pn, Math.max(1, names.byteLength));
+          safeFree(this.#e, pn, Math.max(1, names.byteLength));
         }
       } else {
         const runFn = requireExport(this.#e, "bonnx_session_run");
@@ -1438,10 +1464,10 @@ export class Session {
         }
         return all;
       } finally {
-        this.#e.blood_free(po, Math.max(1, outLen));
+        safeFree(this.#e, po, Math.max(1, outLen));
       }
     } finally {
-      this.#e.blood_free(pr, Math.max(1, req.byteLength));
+      safeFree(this.#e, pr, Math.max(1, req.byteLength));
     }
   }
 
@@ -1461,10 +1487,10 @@ export class Session {
         if (rc < 0) throw new BonnxError(rc, "read_output");
         return decodeValuePack(new Uint8Array(this.#e.memory.buffer, po, rc));
       } finally {
-        this.#e.blood_free(po, Math.max(1, outLen));
+        safeFree(this.#e, po, Math.max(1, outLen));
       }
     } finally {
-      this.#e.blood_free(pr, Math.max(1, req.byteLength));
+      safeFree(this.#e, pr, Math.max(1, req.byteLength));
     }
   }
 
@@ -1515,8 +1541,8 @@ export class Embedder {
       if (rc < 0) throw new BonnxError(rc, "embed");
       return new Float32Array(this.#e.memory.buffer.slice(po, po + rc * 4));
     } finally {
-      this.#e.blood_free(po, cap * 4);
-      this.#e.blood_free(px, Math.max(1, raw.byteLength));
+      safeFree(this.#e, po, cap * 4);
+      safeFree(this.#e, px, Math.max(1, raw.byteLength));
     }
   }
 
@@ -1542,9 +1568,9 @@ export class Embedder {
       if (rc < 0) throw new BonnxError(rc, "embedBatch");
       return new Float32Array(this.#e.memory.buffer.slice(po, po + rc * 4));
     } finally {
-      this.#e.blood_free(po, cap * 4);
-      this.#e.blood_free(pl, Math.max(1, lengths.byteLength));
-      this.#e.blood_free(pb, Math.max(1, blob.byteLength));
+      safeFree(this.#e, po, cap * 4);
+      safeFree(this.#e, pl, Math.max(1, lengths.byteLength));
+      safeFree(this.#e, pb, Math.max(1, blob.byteLength));
     }
   }
 
@@ -1577,10 +1603,10 @@ export class Embedder {
       for (let i = 0; i < rc; i++) hits.push({ index: idxs[i], score: scores[i] });
       return hits;
     } finally {
-      this.#e.blood_free(ps, want * 4);
-      this.#e.blood_free(pi, want * 4);
-      this.#e.blood_free(pc, Math.max(1, corpus.byteLength));
-      this.#e.blood_free(pq, Math.max(1, qRaw.byteLength));
+      safeFree(this.#e, ps, want * 4);
+      safeFree(this.#e, pi, want * 4);
+      safeFree(this.#e, pc, Math.max(1, corpus.byteLength));
+      safeFree(this.#e, pq, Math.max(1, qRaw.byteLength));
     }
   }
 
@@ -1641,10 +1667,10 @@ export class Reranker {
       if (rc < 0) throw new BonnxError(rc, "scoreBatch");
       return new Float32Array(this.#e.memory.buffer.slice(po, po + rc * 4));
     } finally {
-      this.#e.blood_free(po, docs.length * 4);
-      this.#e.blood_free(pl, Math.max(1, lengths.byteLength));
-      this.#e.blood_free(pd, Math.max(1, blob.byteLength));
-      this.#e.blood_free(pq, Math.max(1, qBytes.byteLength));
+      safeFree(this.#e, po, docs.length * 4);
+      safeFree(this.#e, pl, Math.max(1, lengths.byteLength));
+      safeFree(this.#e, pd, Math.max(1, blob.byteLength));
+      safeFree(this.#e, pq, Math.max(1, qBytes.byteLength));
     }
   }
 
