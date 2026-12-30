@@ -275,10 +275,74 @@ jobs:
           path: dist/*.wasm
           if-no-files-found: error
 
-  publish-npm-and-github:
-    name: Publish to npm & GitHub Release
+  verify-artifacts:
+    name: Verify staged artifacts and SHA-256 sums
     needs: [verify-tag, build-ts-sdk, build-native, build-wasm, build-python-sdist]
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Download built TypeScript SDK dist
+        uses: actions/download-artifact@v4
+        with:
+          name: ts-sdk-dist
+          path: sdk/ts/dist
+
+      - name: Download staged native binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: npm-*
+          path: packages/executables
+          merge-multiple: false
+
+      - name: Restore executable permissions and flatten artifact paths
+        run: |
+          for suffix in linux-x64 linux-arm64 darwin-arm64; do
+            if [ -d "packages/executables/npm-${suffix}" ]; then
+              cp -R "packages/executables/npm-${suffix}/." "packages/executables/${suffix}/"
+              rm -rf "packages/executables/npm-${suffix}"
+            fi
+            chmod +x "packages/executables/${suffix}/bin/bonnx"
+          done
+
+      - name: Download release tarballs
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-tar-*
+          path: dist
+          merge-multiple: true
+
+      - name: Download Wasm artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: wasm
+          path: dist
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd dist
+          sha256sum bonnx-*.tar.gz *.wasm > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Dry-run npm publish check
+        run: node scripts/release/publish.mjs --dry-run
+
+  publish-npm-and-github:
+    name: Publish to npm & GitHub Release
+    needs: [verify-tag, verify-artifacts, build-ts-sdk, build-native, build-wasm, build-python-sdist]
+    if: needs.verify-tag.outputs.do_publish == 'true' && github.actor == 'Ponraaj'
+    runs-on: ubuntu-latest
+    # Dedicated environment lets npm Trusted Publishing bind to it and
+    # requires manual approval from Ponraaj before any upload.
+    environment:
+      name: npm
+      url: https://www.npmjs.com/package/@ponraaj/bonnx
     permissions:
       contents: write
       id-token: write
@@ -342,12 +406,7 @@ jobs:
           cat SHA256SUMS.txt
 
       - name: Publish npm packages (OIDC trusted publishing)
-        if: needs.verify-tag.outputs.do_publish == 'true'
         run: node scripts/release/publish.mjs
-
-      - name: Dry-run npm publish check
-        if: needs.verify-tag.outputs.do_publish != 'true'
-        run: node scripts/release/publish.mjs --dry-run
 
       - name: Check for curated release notes
         id: notes
@@ -361,7 +420,7 @@ jobs:
           fi
 
       - name: Create GitHub Release (curated notes)
-        if: needs.verify-tag.outputs.do_publish == 'true' && steps.notes.outputs.exists == 'true'
+        if: steps.notes.outputs.exists == 'true'
         uses: softprops/action-gh-release@v2
         with:
           prerelease: ${{ needs.verify-tag.outputs.is_prerelease == 'true' }}
@@ -372,7 +431,7 @@ jobs:
             dist/SHA256SUMS.txt
 
       - name: Create GitHub Release (generated notes)
-        if: needs.verify-tag.outputs.do_publish == 'true' && steps.notes.outputs.exists != 'true'
+        if: steps.notes.outputs.exists != 'true'
         uses: softprops/action-gh-release@v2
         with:
           prerelease: ${{ needs.verify-tag.outputs.is_prerelease == 'true' }}
@@ -384,11 +443,11 @@ jobs:
 
   publish-pypi:
     name: Publish bonnx (PyPI)
-    needs: [verify-tag, build-native, build-python-sdist]
-    if: needs.verify-tag.outputs.do_publish == 'true'
+    needs: [verify-tag, verify-artifacts, build-native, build-python-sdist]
+    if: needs.verify-tag.outputs.do_publish == 'true' && github.actor == 'Ponraaj'
     runs-on: ubuntu-latest
     # Dedicated environment lets you bind PyPI Trusted Publishing to it and
-    # require manual reviewer approval before any upload.
+    # require manual reviewer approval from Ponraaj before any upload.
     environment:
       name: pypi
       url: https://pypi.org/p/bonnx
