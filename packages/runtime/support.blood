@@ -1,0 +1,72 @@
+namespace bonnx_runtime
+
+/// Operator type names implemented by the CPU session dispatch, sorted.
+pub fn supported_ops() -> Vec<str> {
+    [        "Abs", "Acos", "Acosh", "Add", "AffineGrid", "And", "ArgMax", "ArgMin", "Asin", "Asinh",
+        "Atan", "Atanh", "Attention", "AveragePool", "BatchNormalization", "Bernoulli", "BitCast",
+        "BitShift", "BitwiseAnd", "BitwiseNot", "BitwiseOr", "BitwiseXor", "BlackmanWindow",
+        "Cast", "CastLike", "CausalConvWithState", "Ceil", "Celu", "CenterCropPad", "Clip",
+        "Col2Im", "Compress", "Concat", "ConcatFromSequence", "Constant", "ConstantOfShape",
+        "Conv", "ConvInteger", "ConvTranspose", "Cos", "Cosh", "CumProd", "CumSum", "DFT",
+        "DeformConv", "DepthToSpace", "DequantizeLinear", "DequantizePacked", "Det", "Div",
+        "Dropout", "DynamicQuantizeLinear", "Einsum", "Elu", "Equal", "Erf", "Exp", "Expand",
+        "Expm1", "EyeLike", "Flatten", "Floor", "GRU", "Gather", "GatherElements", "GatherND",
+        "GeGLU", "Gelu", "Gemm", "GlobalAveragePool", "GlobalLpPool", "GlobalMaxPool", "Greater",
+        "GreaterOrEqual", "GridSample", "GroupNormalization", "GroupedMatMul", "HammingWindow",
+        "HannWindow", "HardSigmoid", "HardSwish", "Hardmax", "Identity", "If", "ImageDecoder",
+        "InstanceNormalization", "IsInf", "IsNaN", "LRN", "LSTM", "LayerNormalization",
+        "LeakyRelu", "Less", "LessOrEqual", "LinearAttention", "Log", "Log1p", "LogCumSumExp",
+        "LogSoftmax", "Loop", "LpNormalization", "LpPool", "MatMul", "MatMulInteger", "Max",
+        "MaxPool", "MaxRoiPool", "MaxUnpool", "Mean", "MeanVarianceNormalization",
+        "MelWeightMatrix", "Min", "Mish", "Mod", "Mul", "Multinomial", "Neg",
+        "NegativeLogLikelihoodLoss", "NonMaxSuppression", "NonZero", "Not", "OneHot", "Optional",
+        "OptionalGetElement", "OptionalHasElement", "Or", "PRelu", "Pack", "Pad", "Pow",
+        "QLinearConv", "QLinearMatMul", "QuantizeLinear", "RMSNormalization", "RNN",
+        "RandomNormal", "RandomNormalLike", "RandomUniform", "RandomUniformLike", "Range",
+        "Reciprocal", "ReduceL1", "ReduceL2", "ReduceLogSum", "ReduceLogSumExp", "ReduceMax",
+        "ReduceMean", "ReduceMin", "ReduceProd", "ReduceSum", "ReduceSumSquare", "RegexFullMatch",
+        "Relu", "Reshape", "Resize", "ReverseSequence", "RoiAlign", "RotaryEmbedding", "Round",
+        "STFT", "Scan", "Scatter", "ScatterElements", "ScatterND", "Selu", "SequenceAt",
+        "SequenceConstruct", "SequenceEmpty", "SequenceErase", "SequenceInsert", "SequenceLength",
+        "SequenceMap", "Shape", "Shrink", "Sigmoid", "Sign", "Sin", "Sinh", "Size", "Slice",
+        "Softmax", "SoftmaxCrossEntropyLoss", "Softplus", "Softsign", "SpaceToDepth", "Split",
+        "SplitToSequence", "Sqrt", "Squeeze", "StringConcat", "StringNormalizer", "StringSplit",
+        "Sub", "Sum", "SwiGLU", "Swish", "Tan", "Tanh", "TensorScatter", "TfIdfVectorizer",
+        "ThresholdedRelu", "Tile", "TopK", "Transpose", "Trilu", "Unique", "Unpack", "Unsqueeze",
+        "Upsample", "Where", "Xor"
+    ]
+}
+
+/// ai.onnx.ml operator type names implemented by the session dispatch.
+pub fn supported_ml_ops() -> Vec<str> {
+    [        "ArrayFeatureExtractor", "Binarizer", "CastMap", "CategoryMapper", "DictVectorizer",
+        "FeatureVectorizer", "Imputer", "LabelEncoder", "LinearClassifier", "LinearRegressor",
+        "Normalizer", "OneHotEncoder", "SVMClassifier", "SVMRegressor", "Scaler", "TreeEnsemble",
+        "TreeEnsembleClassifier", "TreeEnsembleRegressor", "ZipMap"
+    ]
+}
+
+
+/// ONNX preview training/experimental operator type names implemented by the dispatch.
+pub fn supported_training_ops() -> Vec<str> {
+    [
+        "Adagrad", "Adam", "FlexAttention", "Gradient", "Momentum"
+    ]
+}
+
+/// ORT `com.microsoft` contrib & alias operators implemented by the dispatch.
+pub fn supported_contrib_ops() -> Vec<str> {
+    [
+        "DynamicQuantizeLSTM", "FastGelu", "FusedMatMul", "GatherBlockQuantized",
+        "GroupQueryAttention", "MatMulNBits", "MultiHeadAttention",
+        "RotaryEmbedding", "SimplifiedLayerNormalization",
+        "SkipLayerNormalization", "SkipSimplifiedLayerNormalization"
+    ]
+}
+
+pub fn supports_op(op_type: str) -> bool {
+    for op in supported_ops() {
+        if op == op_type { return true }
+    }
+    false
+}

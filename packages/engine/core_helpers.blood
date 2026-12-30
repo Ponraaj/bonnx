@@ -1,0 +1,247 @@
+namespace bonnx_engine
+
+/// Product of `dims[from..to]`.
+pub fn product_dims(dims: [u64], from: u64, to: u64) -> u64 {
+    let p = 1u64
+    for i in from..to { p *= dims[i] }
+    p
+}
+
+/// Drop raw protobuf payload buffers from a materialized initializer tensor.
+pub fn clear_initializer_payload(mut t: bonnx_model.Tensor) {
+    let _ = std.mem.take(mut t.raw_data)
+    let _ = std.mem.take(mut t.float_data)
+    let _ = std.mem.take(mut t.double_data)
+    let _ = std.mem.take(mut t.int32_data)
+    let _ = std.mem.take(mut t.int64_data)
+    let _ = std.mem.take(mut t.uint64_data)
+    let _ = std.mem.take(mut t.string_data)
+}
+
+pub fn external_entry(entries: [bonnx_model.StringEntry], key: str) -> Option<str> {
+    for e in entries {
+        if e.key == key { return Option.Some(e.value.clone()) }
+    }
+    Option.None
+}
+
+pub fn parse_external_u64(s: Option<str>) -> Option<u64> {
+    if s is .Some(text) {
+        if text.len() == 0u64 { return Option.None }
+        let out: u64 = 0u64
+        for i in 0..text.len() {
+            let b = text.byte(i)
+            if b < 48u8 || b > 57u8 { return Option.None }
+            let digit = (b - 48u8).to_u64()
+            if out > (std.u64.MAX - digit) / 10u64 { return Option.None }
+            out = out * 10u64 + digit
+        }
+        return Option.Some(out)
+    }
+    Option.None
+}
+
+/// Validate an ONNX `external_data` `location` per the official ONNX spec:
+/// non-empty, relative (no leading `/` or drive prefix), no `\`, and no `..` segment.
+pub fn is_safe_external_location(loc: str) -> bool {
+    let n = loc.len()
+    if n == 0u64 { return false }
+    let bytes: [u8] = loc
+    if bytes[0] == 47u8 || bytes[0] == 92u8 { return false }
+    if n >= 2u64 && bytes[1] == 58u8 { return false }
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        let is_sep = i == n || bytes[i] == 47u8
+        if i < n && bytes[i] == 92u8 { return false }
+        if is_sep {
+            let seg_len = i - seg_start
+            if seg_len == 2u64 && bytes[seg_start] == 46u8 && bytes[seg_start + 1u64] == 46u8 {
+                return false
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return Option.Some(b - 48u8) }
+    if b >= 97u8 && b <= 102u8 { return Option.Some(b - 87u8) }
+    if b >= 65u8 && b <= 70u8 { return Option.Some(b - 55u8) }
+    Option.None
+}
+
+/// Verify an ONNX `external_data` SHA-1 `checksum` (40 hex chars, case-insensitive).
+pub fn verify_external_sha1(data: [u8], expected_hex: str) -> bool {
+    if expected_hex.len() != 40u64 { return false }
+    if data.len() >= (1u64 << 61u64) { return false }
+    let digest = std.crypto.sha1(data)
+    let hb: [u8] = expected_hex
+    for i in 0..20u64 {
+        let hi = hex_nibble(hb[i * 2u64]) ?? return false
+        let lo = hex_nibble(hb[i * 2u64 + 1u64]) ?? return false
+        if digest[i] != ((hi << 4u8) | lo) { return false }
+    }
+    true
+}
+
+/// Resolve and validate an ONNX `TensorProto` with `data_location == EXTERNAL`
+/// against `blobs` (checking relative path safety, integer `offset`/`length`,
+/// bounds, and optional SHA-1 `checksum`).
+pub fn load_external_tensor(
+    t: bonnx_model.Tensor,
+    blobs: Map<str, Vec<u8>>,
+) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    if t.data_location != 0i32 && t.data_location != 1i32 {
+        fail Error.InvalidNode { what: "invalid TensorProto data_location" }
+    }
+    let location = external_entry(t.external_data, "location") ?? fail Error.InvalidNode { what: "external data missing location" }
+    if !is_safe_external_location(location) {
+        fail Error.InvalidNode { what: "external data location must be relative without '..'" }
+    }
+    let offset_entry = external_entry(t.external_data, "offset")
+    let offset: u64 = if offset_entry is .Some(_) {
+        parse_external_u64(offset_entry) ?? fail Error.InvalidNode { what: "external data invalid offset" }
+    } else { 0u64 }
+    let length_entry = external_entry(t.external_data, "length")
+    let length_opt: Option<u64> = if length_entry is .Some(_) {
+        Option.Some(parse_external_u64(length_entry) ?? fail Error.InvalidNode { what: "external data invalid length" })
+    } else { Option.None }
+    let checksum_opt = external_entry(t.external_data, "checksum")
+    if blobs.get_view_str(location) is .Some(file) {
+        let fbytes = file.view_of()
+        let total = fbytes.len()
+        if offset > total { fail Error.InvalidNode { what: "external data offset beyond blob" } }
+        let available = total - offset
+        let want = match length_opt { .Some(n) => n, .None => available }
+        if want > available { fail Error.InvalidNode { what: "external data length beyond blob" } }
+        let slice: [u8] = fbytes[offset..offset + want]
+        if checksum_opt is .Some(cs) {
+            if !verify_external_sha1(slice, cs) {
+                fail Error.InvalidNode { what: "external data SHA-1 checksum mismatch" }
+            }
+        }
+        return convert_tensor_with_data(t, slice)?
+    }
+    fail Error.MissingInitializer { name: location }
+}
+
+pub fn collect_subgraph_uses(g: bonnx_model.Graph, mut used: Map<str, bool>) {
+    for node in g.nodes {
+        for input in node.inputs {
+            if input.len() > 0u64 { used.insert(input.clone(), true) }
+        }
+        for attr in node.attributes {
+            if attr.graph is .Some(sub) {
+                collect_subgraph_uses(sub.view(), mut used)
+            }
+            for sub in attr.graphs {
+                collect_subgraph_uses(sub.view(), mut used)
+            }
+        }
+    }
+}
+
+/// Precompute, for each node index in the main graph, intermediate names with
+/// no later consumer (excluding graph outputs, initializers, and subgraph uses).
+pub fn compute_dead_after(
+    graph: bonnx_model.Graph,
+    initializers: Map<str, bonnx_core.Tensor>,
+    extra_initializers: Map<str, Value>,
+    fused_plan: FusedPlan,
+) -> Vec<Vec<str>> {
+    let n = graph.nodes.len()
+    let dead: Vec<Vec<str>> = Vec.with_capacity(n)
+    for _ in 0..n { dead.push(Vec.new<str>()) }
+    if n == 0u64 { return dead }
+
+    let pinned: Map<str, bool> = Map.new<str, bool>()
+    for output in graph.outputs {
+        if output.name.len() > 0u64 { pinned.insert(output.name.clone(), true) }
+    }
+    for i in 0..n {
+        let node = graph.nodes[i]
+        if node.op_type == "Gradient" { return dead }
+        for attr in node.attributes {
+            if attr.graph is .Some(sub) { collect_subgraph_uses(sub.view(), mut pinned) }
+            for sub in attr.graphs { collect_subgraph_uses(sub.view(), mut pinned) }
+        }
+    }
+
+    let seen: Map<str, bool> = Map.new<str, bool>()
+    let idx = n
+    while idx > 0u64 {
+        idx -= 1u64
+        if idx < fused_plan.skip.len() && fused_plan.skip[idx] { continue }
+        if idx < fused_plan.ops.len() && fused_plan.ops[idx] is .Some(fop) {
+            let f_inputs: Vec<str> = match fop {
+                .QuantLinear { a_q, a_scale, a_zp, .. } => [a_q.clone(), a_scale.clone(), a_zp.clone()],
+                .LayerNorm { x, gamma, beta, .. } => [x.clone(), gamma.clone(), beta.clone()],
+                .Gelu { x, .. } => [x.clone()],
+                .ScaledMatMul { a, b, .. } => [a.clone(), b.clone()],
+            }
+            for input in f_inputs {
+                if input.len() == 0u64 || seen.contains_str(input) { continue }
+                seen.insert(input.clone(), true)
+                if pinned.contains_str(input) { continue }
+                if initializers.contains_str(input) || extra_initializers.contains_str(input) { continue }
+                dead[idx].push(input.clone())
+            }
+            continue
+        }
+        let node = graph.nodes[idx]
+        for input in node.inputs {
+            if input.len() == 0u64 { continue }
+            if seen.contains_str(input) { continue }
+            seen.insert(input.clone(), true)
+            if pinned.contains_str(input) { continue }
+            if initializers.contains_str(input) || extra_initializers.contains_str(input) { continue }
+            dead[idx].push(input.clone())
+        }
+    }
+    dead
+}
+
+pub fn constant_tensor(attrs: [bonnx_model.Attribute]) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    if attr_tensor(attrs, "value") is .Some(t) {
+        return convert_tensor(t)?
+    }
+    if attr_int(attrs, "value_int") is .Some(v) {
+        return bonnx_core.Tensor.i64(bonnx_core.Shape.scalar(), [v])?
+    }
+    if attr_float(attrs, "value_float") is .Some(v) {
+        return bonnx_core.Tensor.f32(bonnx_core.Shape.scalar(), [v])?
+    }
+    if attr_ints(attrs, "value_ints") is .Some(vals) {
+        return bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(vals.len()), vals)?
+    }
+    for a in attrs {
+        if a.name == "value_floats" {
+            let vals: Vec<f32> = Vec.with_capacity(a.floats.len())
+            for v in a.floats { vals.push(v) }
+            return bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(vals.len()), vals)?
+        }
+    }
+    fail Error.InvalidNode { what: "Constant missing a supported value attribute" }
+}
+
+pub fn scalar_f32_opt(t: bonnx_core.Tensor) -> Option<f32> fails { Error } {
+    if t.numel() != 1u64 { fail Error.InvalidNode { what: "expected scalar tensor" } }
+    match t.dtype() {
+        .F32 => {
+            let d = t.f32_view() ?? fail Error.InvalidNode { what: "missing f32 view" }
+            .Some(d[0])
+        },
+        .I64 => {
+            let d = t.i64_view() ?? fail Error.InvalidNode { what: "missing i64 view" }
+            .Some(d[0].to_f32())
+        },
+        _ => .None,
+    }
+}
+
+pub fn default_softmax_axis(opset: i64) -> i64 {
+    if opset >= 13i64 { -1i64 } else { 1i64 }
+}

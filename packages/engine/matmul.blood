@@ -1,0 +1,2501 @@
+namespace bonnx_engine
+
+/// Pre-transposed int8 weight matrix for fast `MatMulInteger` kernels.
+pub struct PackedI8 {
+    pub k: u64
+    pub n: u64
+    pub data: Vec<i8>
+    pub sum_b: Vec<i32>
+    /// Amount subtracted from U8 weights during packing (`0` for native I8, `128` for U8).
+    /// Packed values are `w - shift`; callers subtract `shift` from the weight zero point.
+    pub shift: i32
+}
+
+/// Transpose a `[K,N]` int8/uint8 weight matrix into column-major packed form and
+/// precompute column sums for zero-point correction. U8 weights are centered to
+/// signed I8 (`w - 128`) and record `shift = 128`.
+@overflow(wrap)
+pub fn pack_i8_weights(b: bonnx_core.Tensor) -> PackedI8 fails { Error } {
+    if b.rank() != 2u64 { fail Error.InvalidNode { what: "packed quantized weight must be rank 2" } }
+    let dtype = b.dtype()
+    if dtype != bonnx_core.DType.I8 && dtype != bonnx_core.DType.U8 {
+        fail Error.UnsupportedDType { dtype: dtype.to_onnx() }
+    }
+    let dims = b.shape.dims()
+    let k = dims[0]
+    let n = dims[1]
+    let data: Vec<i8> = Vec.filled(k * n, 0i8)
+    let sum_b: Vec<i32> = Vec.filled(n, 0i32)
+    if dtype == bonnx_core.DType.I8 {
+        let src = b.i8_view() ?? fail Error.InvalidNode { what: "missing i8 view" }
+        for c in 0..n {
+            let sum = 0i32
+            for p in 0..k {
+                let v = src[p * n + c]
+                data[c * k + p] = v
+                sum += v.to_i32()
+            }
+            sum_b[c] = sum
+        }
+        PackedI8 { k, n, data, sum_b, shift: 0i32 }
+    } else {
+        let src = b.u8_view() ?? fail Error.InvalidNode { what: "missing u8 view" }
+        for c in 0..n {
+            let sum = 0i32
+            for p in 0..k {
+                let v = src[p * n + c].to_i32() - 128i32
+                data[c * k + p] = v.to_i8()
+                sum += v
+            }
+            sum_b[c] = sum
+        }
+        PackedI8 { k, n, data, sum_b, shift: 128i32 }
+    }
+}
+
+priv fn matmul_row_from_f32(
+    a: [f32],
+    arow: u64,
+    b: [f32],
+    b_off: u64,
+    mut out: [f32],
+    orow: u64,
+    k: u64,
+    n: u64,
+    j_start: u64,
+) {
+    let j: u64 = j_start
+    while j + 16u64 <= n {
+        let acc0 = std.simd.f32x8.splat(0.0f32)
+        let acc1 = std.simd.f32x8.splat(0.0f32)
+        let p: u64 = 0u64
+        while p < k {
+            let av = std.simd.f32x8.splat(a[arow + p])
+            let b0 = std.simd.f32x8.load_slice(b, b_off + p * n + j)
+            let b1 = std.simd.f32x8.load_slice(b, b_off + p * n + j + 8u64)
+            acc0 = std.simd.f32x8.fma(av, b0, acc0)
+            acc1 = std.simd.f32x8.fma(av, b1, acc1)
+            p += 1u64
+        }
+        std.simd.f32x8.store_slice(acc0, mut out, orow + j)
+        std.simd.f32x8.store_slice(acc1, mut out, orow + j + 8u64)
+        j += 16u64
+    }
+    while j + 8u64 <= n {
+        let acc = std.simd.f32x8.splat(0.0f32)
+        let p: u64 = 0u64
+        while p < k {
+            let av = std.simd.f32x8.splat(a[arow + p])
+            let bv = std.simd.f32x8.load_slice(b, b_off + p * n + j)
+            acc = std.simd.f32x8.fma(av, bv, acc)
+            p += 1u64
+        }
+        std.simd.f32x8.store_slice(acc, mut out, orow + j)
+        j += 8u64
+    }
+    while j + 4u64 <= n {
+        let acc = std.simd.f32x4.splat(0.0f32)
+        let p: u64 = 0u64
+        while p < k {
+            let av = std.simd.f32x4.splat(a[arow + p])
+            let bv = std.simd.f32x4.load_slice(b, b_off + p * n + j)
+            acc = std.simd.f32x4.fma(av, bv, acc)
+            p += 1u64
+        }
+        std.simd.f32x4.store_slice(acc, mut out, orow + j)
+        j += 4u64
+    }
+    while j < n {
+        let acc = 0.0f32
+        let p: u64 = 0u64
+        while p < k {
+            acc = std.f32.fma(a[arow + p], b[b_off + p * n + j], acc)
+            p += 1u64
+        }
+        out[orow + j] = acc
+        j += 1u64
+    }
+}
+
+/// Pack a `[kc, 16]` strip of `B[k0..k0+kc, j..j+16]` into contiguous rows so
+/// the 4x16 microkernel streams 64-byte cache lines instead of striding by `n`.
+priv fn pack_b_panel_f32(
+    b: [f32],
+    b_off: u64,
+    n: u64,
+    k0: u64,
+    kc: u64,
+    j: u64,
+    mut bpack: [f32],
+) {
+    let p: u64 = 0u64
+    let dst: u64 = 0u64
+    let src = b_off + k0 * n + j
+    while p < kc && dst + 16u64 <= bpack.len() && src + 16u64 <= b.len() {
+        let v0 = std.simd.f32x8.load_slice(b, src)
+        let v1 = std.simd.f32x8.load_slice(b, src + 8u64)
+        std.simd.f32x8.store_slice(v0, mut bpack, dst)
+        std.simd.f32x8.store_slice(v1, mut bpack, dst + 8u64)
+        p += 1u64
+        dst += 16u64
+        src += n
+    }
+}
+
+priv fn matmul_tail_f32(
+    a: [f32],
+    a_off: u64,
+    b: [f32],
+    b_off: u64,
+    mut out: [f32],
+    out_off: u64,
+    rows: u64,
+    k: u64,
+    n: u64,
+    j_start: u64,
+) {
+    let groups = rows / 4u64
+    let j: u64 = j_start
+    while j + 8u64 <= n {
+        if rows >= 4u64 {
+            let g: u64 = 0u64
+            while g < groups {
+                let r = g * 4u64
+                let arow0 = a_off + r * k
+                let arow1 = arow0 + k
+                let arow2 = arow1 + k
+                let arow3 = arow2 + k
+                let orow0 = out_off + r * n + j
+                let orow1 = orow0 + n
+                let orow2 = orow1 + n
+                let orow3 = orow2 + n
+                let acc0 = std.simd.f32x8.splat(0.0f32)
+                let acc1 = std.simd.f32x8.splat(0.0f32)
+                let acc2 = std.simd.f32x8.splat(0.0f32)
+                let acc3 = std.simd.f32x8.splat(0.0f32)
+                let p: u64 = 0u64
+                while p < k {
+                    let bv = std.simd.f32x8.load_slice(b, b_off + p * n + j)
+                    acc0 = std.simd.f32x8.fma(std.simd.f32x8.splat(a[arow0 + p]), bv, acc0)
+                    acc1 = std.simd.f32x8.fma(std.simd.f32x8.splat(a[arow1 + p]), bv, acc1)
+                    acc2 = std.simd.f32x8.fma(std.simd.f32x8.splat(a[arow2 + p]), bv, acc2)
+                    acc3 = std.simd.f32x8.fma(std.simd.f32x8.splat(a[arow3 + p]), bv, acc3)
+                    p += 1u64
+                }
+                std.simd.f32x8.store_slice(acc0, mut out, orow0)
+                std.simd.f32x8.store_slice(acc1, mut out, orow1)
+                std.simd.f32x8.store_slice(acc2, mut out, orow2)
+                std.simd.f32x8.store_slice(acc3, mut out, orow3)
+                g += 1u64
+            }
+            let rr = groups * 4u64
+            while rr < rows {
+                let arow = a_off + rr * k
+                let orow = out_off + rr * n + j
+                let acc = std.simd.f32x8.splat(0.0f32)
+                let p: u64 = 0u64
+                while p < k {
+                    acc = std.simd.f32x8.fma(std.simd.f32x8.splat(a[arow + p]), std.simd.f32x8.load_slice(b, b_off + p * n + j), acc)
+                    p += 1u64
+                }
+                std.simd.f32x8.store_slice(acc, mut out, orow)
+                rr += 1u64
+            }
+        } else {
+            let r: u64 = 0u64
+            while r < rows {
+                let arow = a_off + r * k
+                let orow = out_off + r * n + j
+                let acc = std.simd.f32x8.splat(0.0f32)
+                let p: u64 = 0u64
+                while p < k {
+                    acc = std.simd.f32x8.fma(std.simd.f32x8.splat(a[arow + p]), std.simd.f32x8.load_slice(b, b_off + p * n + j), acc)
+                    p += 1u64
+                }
+                std.simd.f32x8.store_slice(acc, mut out, orow)
+                r += 1u64
+            }
+        }
+        j += 8u64
+    }
+    while j + 4u64 <= n {
+        if rows >= 4u64 {
+            let g: u64 = 0u64
+            while g < groups {
+                let r = g * 4u64
+                let arow0 = a_off + r * k
+                let arow1 = arow0 + k
+                let arow2 = arow1 + k
+                let arow3 = arow2 + k
+                let orow0 = out_off + r * n + j
+                let orow1 = orow0 + n
+                let orow2 = orow1 + n
+                let orow3 = orow2 + n
+                let acc0 = std.simd.f32x4.splat(0.0f32)
+                let acc1 = std.simd.f32x4.splat(0.0f32)
+                let acc2 = std.simd.f32x4.splat(0.0f32)
+                let acc3 = std.simd.f32x4.splat(0.0f32)
+                let p: u64 = 0u64
+                while p < k {
+                    let bv = std.simd.f32x4.load_slice(b, b_off + p * n + j)
+                    acc0 = std.simd.f32x4.fma(std.simd.f32x4.splat(a[arow0 + p]), bv, acc0)
+                    acc1 = std.simd.f32x4.fma(std.simd.f32x4.splat(a[arow1 + p]), bv, acc1)
+                    acc2 = std.simd.f32x4.fma(std.simd.f32x4.splat(a[arow2 + p]), bv, acc2)
+                    acc3 = std.simd.f32x4.fma(std.simd.f32x4.splat(a[arow3 + p]), bv, acc3)
+                    p += 1u64
+                }
+                std.simd.f32x4.store_slice(acc0, mut out, orow0)
+                std.simd.f32x4.store_slice(acc1, mut out, orow1)
+                std.simd.f32x4.store_slice(acc2, mut out, orow2)
+                std.simd.f32x4.store_slice(acc3, mut out, orow3)
+                g += 1u64
+            }
+            let rr = groups * 4u64
+            while rr < rows {
+                let arow = a_off + rr * k
+                let orow = out_off + rr * n + j
+                let acc = std.simd.f32x4.splat(0.0f32)
+                let p: u64 = 0u64
+                while p < k {
+                    acc = std.simd.f32x4.fma(std.simd.f32x4.splat(a[arow + p]), std.simd.f32x4.load_slice(b, b_off + p * n + j), acc)
+                    p += 1u64
+                }
+                std.simd.f32x4.store_slice(acc, mut out, orow)
+                rr += 1u64
+            }
+        } else {
+            let r: u64 = 0u64
+            while r < rows {
+                let arow = a_off + r * k
+                let orow = out_off + r * n + j
+                let acc = std.simd.f32x4.splat(0.0f32)
+                let p: u64 = 0u64
+                while p < k {
+                    acc = std.simd.f32x4.fma(std.simd.f32x4.splat(a[arow + p]), std.simd.f32x4.load_slice(b, b_off + p * n + j), acc)
+                    p += 1u64
+                }
+                std.simd.f32x4.store_slice(acc, mut out, orow)
+                r += 1u64
+            }
+        }
+        j += 4u64
+    }
+    if j < n {
+        let r: u64 = 0u64
+        while r < rows {
+            matmul_row_from_f32(a, a_off + r * k, b, b_off, mut out, out_off + r * n, k, n, j)
+            r += 1u64
+        }
+    }
+}
+
+priv fn matmul_micro4x16_f32(
+    a0: [f32],
+    a1: [f32],
+    a2: [f32],
+    a3: [f32],
+    bp: [f32],
+    kc: u64,
+    first: bool,
+    mut out: [f32],
+    orow0: u64,
+    n: u64,
+) {
+    let orow1 = orow0 + n
+    let orow2 = orow1 + n
+    let orow3 = orow2 + n
+    if a0.len() < kc || a1.len() < kc || a2.len() < kc || a3.len() < kc
+        || bp.len() < kc * 16u64
+        || orow0 + 16u64 > out.len()
+        || orow1 + 16u64 > out.len()
+        || orow2 + 16u64 > out.len()
+        || orow3 + 16u64 > out.len() { return }
+    let acc00 = if first { std.simd.f32x8.splat(0.0f32) } else { std.simd.f32x8.load_slice(out, orow0) }
+    let acc01 = if first { std.simd.f32x8.splat(0.0f32) } else { std.simd.f32x8.load_slice(out, orow0 + 8u64) }
+    let acc10 = if first { std.simd.f32x8.splat(0.0f32) } else { std.simd.f32x8.load_slice(out, orow1) }
+    let acc11 = if first { std.simd.f32x8.splat(0.0f32) } else { std.simd.f32x8.load_slice(out, orow1 + 8u64) }
+    let acc20 = if first { std.simd.f32x8.splat(0.0f32) } else { std.simd.f32x8.load_slice(out, orow2) }
+    let acc21 = if first { std.simd.f32x8.splat(0.0f32) } else { std.simd.f32x8.load_slice(out, orow2 + 8u64) }
+    let acc30 = if first { std.simd.f32x8.splat(0.0f32) } else { std.simd.f32x8.load_slice(out, orow3) }
+    let acc31 = if first { std.simd.f32x8.splat(0.0f32) } else { std.simd.f32x8.load_slice(out, orow3 + 8u64) }
+    let p: u64 = 0u64
+    let bo: u64 = 0u64
+    while p < kc && bo + 16u64 <= bp.len() {
+        let b0 = std.simd.f32x8.load_slice(bp, bo)
+        let b1 = std.simd.f32x8.load_slice(bp, bo + 8u64)
+        let s0 = std.simd.f32x8.splat(a0[p])
+        acc00 = std.simd.f32x8.fma(s0, b0, acc00)
+        acc01 = std.simd.f32x8.fma(s0, b1, acc01)
+        let s1 = std.simd.f32x8.splat(a1[p])
+        acc10 = std.simd.f32x8.fma(s1, b0, acc10)
+        acc11 = std.simd.f32x8.fma(s1, b1, acc11)
+        let s2 = std.simd.f32x8.splat(a2[p])
+        acc20 = std.simd.f32x8.fma(s2, b0, acc20)
+        acc21 = std.simd.f32x8.fma(s2, b1, acc21)
+        let s3 = std.simd.f32x8.splat(a3[p])
+        acc30 = std.simd.f32x8.fma(s3, b0, acc30)
+        acc31 = std.simd.f32x8.fma(s3, b1, acc31)
+        p += 1u64
+        bo += 16u64
+    }
+    std.simd.f32x8.store_slice(acc00, mut out, orow0)
+    std.simd.f32x8.store_slice(acc01, mut out, orow0 + 8u64)
+    std.simd.f32x8.store_slice(acc10, mut out, orow1)
+    std.simd.f32x8.store_slice(acc11, mut out, orow1 + 8u64)
+    std.simd.f32x8.store_slice(acc20, mut out, orow2)
+    std.simd.f32x8.store_slice(acc21, mut out, orow2 + 8u64)
+    std.simd.f32x8.store_slice(acc30, mut out, orow3)
+    std.simd.f32x8.store_slice(acc31, mut out, orow3 + 8u64)
+}
+
+/// 4-row x 16-column register-blocked microkernel with K-blocked contiguous B
+/// panel packing so each B tile stays resident in L1D while rows stream through.
+priv fn matmul_rows_f32(
+    a: [f32],
+    a_off: u64,
+    b: [f32],
+    b_off: u64,
+    mut out: [f32],
+    out_off: u64,
+    rows: u64,
+    k: u64,
+    n: u64,
+) {
+    let kc_max: u64 = 256u64
+    let groups = rows / 4u64
+    let use_pack = rows >= 4u64 && n >= 16u64 && k >= 16u64
+    let bpack_len = if use_pack { std.num.min(k, kc_max) * 16u64 } else { 0u64 }
+    let bpack: Vec<f32> = Vec.filled(bpack_len, 0.0f32)
+    let j: u64 = 0u64
+    while j + 16u64 <= n {
+        if use_pack {
+            let k0: u64 = 0u64
+            while k0 < k {
+                let kc = std.num.min(kc_max, k - k0)
+                let first = k0 == 0u64
+                pack_b_panel_f32(b, b_off, n, k0, kc, j, mut bpack.view_of_mut())
+                let bp = bpack.view_of()
+                let g: u64 = 0u64
+                while g < groups {
+                    let r = g * 4u64
+                    let arow0 = a_off + r * k + k0
+                    let arow1 = arow0 + k
+                    let arow2 = arow1 + k
+                    let arow3 = arow2 + k
+                    let orow0 = out_off + r * n + j
+                    matmul_micro4x16_f32(
+                        a[arow0 .. arow0 + kc],
+                        a[arow1 .. arow1 + kc],
+                        a[arow2 .. arow2 + kc],
+                        a[arow3 .. arow3 + kc],
+                        bp,
+                        kc,
+                        first,
+                        mut out,
+                        orow0,
+                        n,
+                    )
+                    g += 1u64
+                }
+                let rr = groups * 4u64
+                while rr < rows {
+                    let arow = a_off + rr * k + k0
+                    let orow = out_off + rr * n + j
+                    let acc0 = if first { std.simd.f32x8.splat(0.0f32) } else { std.simd.f32x8.load_slice(out, orow) }
+                    let acc1 = if first { std.simd.f32x8.splat(0.0f32) } else { std.simd.f32x8.load_slice(out, orow + 8u64) }
+                    let p: u64 = 0u64
+                    while p < kc {
+                        let bo = p * 16u64
+                        let av = std.simd.f32x8.splat(a[arow + p])
+                        let b0 = std.simd.f32x8.load_slice(bp, bo)
+                        let b1 = std.simd.f32x8.load_slice(bp, bo + 8u64)
+                        acc0 = std.simd.f32x8.fma(av, b0, acc0)
+                        acc1 = std.simd.f32x8.fma(av, b1, acc1)
+                        p += 1u64
+                    }
+                    std.simd.f32x8.store_slice(acc0, mut out, orow)
+                    std.simd.f32x8.store_slice(acc1, mut out, orow + 8u64)
+                    rr += 1u64
+                }
+                k0 += kc
+            }
+        } else {
+            let rr: u64 = 0u64
+            while rr < rows {
+                let arow = a_off + rr * k
+                let orow = out_off + rr * n
+                let acc0 = std.simd.f32x8.splat(0.0f32)
+                let acc1 = std.simd.f32x8.splat(0.0f32)
+                let p: u64 = 0u64
+                while p < k {
+                    let av = std.simd.f32x8.splat(a[arow + p])
+                    let b0 = std.simd.f32x8.load_slice(b, b_off + p * n + j)
+                    let b1 = std.simd.f32x8.load_slice(b, b_off + p * n + j + 8u64)
+                    acc0 = std.simd.f32x8.fma(av, b0, acc0)
+                    acc1 = std.simd.f32x8.fma(av, b1, acc1)
+                    p += 1u64
+                }
+                std.simd.f32x8.store_slice(acc0, mut out, orow + j)
+                std.simd.f32x8.store_slice(acc1, mut out, orow + j + 8u64)
+                rr += 1u64
+            }
+        }
+        j += 16u64
+    }
+    if j < n {
+        matmul_tail_f32(a, a_off, b, b_off, mut out, out_off, rows, k, n, j)
+    }
+}
+
+/// 2-D float matmul helper used by tests and batched callers.
+pub fn matmul_2d_f32(
+    a: bonnx_core.Tensor,
+    b: bonnx_core.Tensor,
+) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    if a.rank() != 2u64 || b.rank() != 2u64 {
+        fail Error.InvalidNode { what: "matmul_2d_f32 expects rank 2" }
+    }
+    if b.shape.dims()[0] != a.shape.dims()[1] {
+        fail Error.InvalidNode { what: "matmul inner dimension mismatch" }
+    }
+    matmul_f32(a, b)?
+}
+
+priv fn matmul_rows_f32_parallel(
+    a: [f32],
+    b: [f32],
+    rows: u64,
+    k: u64,
+    n: u64,
+) -> Vec<f32> needs { std.tasks.Tasks } {
+    let out: Vec<f32> = Vec.filled(rows * n, 0.0f32)
+    if rows == 0u64 || n == 0u64 || k == 0u64 { return out }
+    let width = std.tasks.Tasks.width()
+    if width <= 1u64 || rows * n * k < 131072u64 {
+        matmul_rows_f32(a, 0u64, b, 0u64, mut out.view_of_mut(), 0u64, rows, k, n)
+        return out
+    }
+    // Small row counts (e.g. single short sequence seq=6): split across columns
+    // so every worker core is utilized instead of leaving threads idle.
+    if rows < width * 2u64 && n >= 64u64 {
+        let workers = std.num.min(width, n / 16u64)
+        if workers > 1u64 {
+            let cols_per = ((n + workers - 1u64) / workers + 15u64) & ~15u64
+            let tiles_n = (n + cols_per - 1u64) / cols_per
+            if tiles_n > 1u64 {
+                let tiles = std.tasks.run_workers<Vec<f32>>(tiles_n, { wi: u64 => {
+                    let c0 = wi * cols_per
+                    let cn = if c0 < n { std.num.min(cols_per, n - c0) } else { 0u64 }
+                    let tile: Vec<f32> = Vec.filled(rows * cn, 0.0f32)
+                    if cn > 0u64 {
+                        // Zero-copy column-split matmul: j-outer / r-inner so each B strip
+                        // is read ONCE across all `rows` instead of `rows` times.
+                        let tv = tile.view_of_mut()
+                        let j: u64 = 0u64
+                        while j + 16u64 <= cn {
+                            let g: u64 = 0u64
+                            while g + 4u64 <= rows {
+                                let a0 = g * k
+                                let a1 = a0 + k
+                                let a2 = a1 + k
+                                let a3 = a2 + k
+                                let o0 = g * cn + j
+                                let o1 = o0 + cn
+                                let o2 = o1 + cn
+                                let o3 = o2 + cn
+                                let acc00 = std.simd.f32x8.splat(0.0f32)
+                                let acc01 = std.simd.f32x8.splat(0.0f32)
+                                let acc10 = std.simd.f32x8.splat(0.0f32)
+                                let acc11 = std.simd.f32x8.splat(0.0f32)
+                                let acc20 = std.simd.f32x8.splat(0.0f32)
+                                let acc21 = std.simd.f32x8.splat(0.0f32)
+                                let acc30 = std.simd.f32x8.splat(0.0f32)
+                                let acc31 = std.simd.f32x8.splat(0.0f32)
+                                let p: u64 = 0u64
+                                while p < k {
+                                    let bo = p * n + c0 + j
+                                    let b0 = std.simd.f32x8.load_slice(b, bo)
+                                    let b1 = std.simd.f32x8.load_slice(b, bo + 8u64)
+                                    let s0 = std.simd.f32x8.splat(a[a0 + p])
+                                    acc00 = std.simd.f32x8.fma(s0, b0, acc00)
+                                    acc01 = std.simd.f32x8.fma(s0, b1, acc01)
+                                    let s1 = std.simd.f32x8.splat(a[a1 + p])
+                                    acc10 = std.simd.f32x8.fma(s1, b0, acc10)
+                                    acc11 = std.simd.f32x8.fma(s1, b1, acc11)
+                                    let s2 = std.simd.f32x8.splat(a[a2 + p])
+                                    acc20 = std.simd.f32x8.fma(s2, b0, acc20)
+                                    acc21 = std.simd.f32x8.fma(s2, b1, acc21)
+                                    let s3 = std.simd.f32x8.splat(a[a3 + p])
+                                    acc30 = std.simd.f32x8.fma(s3, b0, acc30)
+                                    acc31 = std.simd.f32x8.fma(s3, b1, acc31)
+                                    p += 1u64
+                                }
+                                std.simd.f32x8.store_slice(acc00, mut tv, o0)
+                                std.simd.f32x8.store_slice(acc01, mut tv, o0 + 8u64)
+                                std.simd.f32x8.store_slice(acc10, mut tv, o1)
+                                std.simd.f32x8.store_slice(acc11, mut tv, o1 + 8u64)
+                                std.simd.f32x8.store_slice(acc20, mut tv, o2)
+                                std.simd.f32x8.store_slice(acc21, mut tv, o2 + 8u64)
+                                std.simd.f32x8.store_slice(acc30, mut tv, o3)
+                                std.simd.f32x8.store_slice(acc31, mut tv, o3 + 8u64)
+                                g += 4u64
+                            }
+                            while g < rows {
+                                let arow = g * k
+                                let orow = g * cn + j
+                                let acc0 = std.simd.f32x8.splat(0.0f32)
+                                let acc1 = std.simd.f32x8.splat(0.0f32)
+                                let p: u64 = 0u64
+                                while p < k {
+                                    let bo = p * n + c0 + j
+                                    let av = std.simd.f32x8.splat(a[arow + p])
+                                    acc0 = std.simd.f32x8.fma(av, std.simd.f32x8.load_slice(b, bo), acc0)
+                                    acc1 = std.simd.f32x8.fma(av, std.simd.f32x8.load_slice(b, bo + 8u64), acc1)
+                                    p += 1u64
+                                }
+                                std.simd.f32x8.store_slice(acc0, mut tv, orow)
+                                std.simd.f32x8.store_slice(acc1, mut tv, orow + 8u64)
+                                g += 1u64
+                            }
+                            j += 16u64
+                        }
+                        if j < cn {
+                            for r in 0..rows {
+                                let arow = r * k
+                                let orow = r * cn
+                                let jj = j
+                                while jj + 8u64 <= cn {
+                                    let acc = std.simd.f32x8.splat(0.0f32)
+                                    let p: u64 = 0u64
+                                    while p < k {
+                                        let av = std.simd.f32x8.splat(a[arow + p])
+                                        acc = std.simd.f32x8.fma(av, std.simd.f32x8.load_slice(b, p * n + c0 + jj), acc)
+                                        p += 1u64
+                                    }
+                                    std.simd.f32x8.store_slice(acc, mut tv, orow + jj)
+                                    jj += 8u64
+                                }
+                                while jj < cn {
+                                    let acc = 0.0f32
+                                    let p: u64 = 0u64
+                                    while p < k {
+                                        acc = std.f32.fma(a[arow + p], b[p * n + c0 + jj], acc)
+                                        p += 1u64
+                                    }
+                                    tv[orow + jj] = acc
+                                    jj += 1u64
+                                }
+                            }
+                        }
+                    }
+                    tile
+                } })
+                for wi in 0..tiles.len() {
+                    let c0 = wi * cols_per
+                    if c0 >= n { continue }
+                    let tile = tiles[wi]
+                    let cn = tile.len() / rows
+                    for r in 0..rows {
+                        let dr = r * n + c0
+                        let sr = r * cn
+                        for c in 0..cn { out[dr + c] = tile[sr + c] }
+                    }
+                }
+                return out
+            }
+        }
+    }
+    if rows < 2u64 {
+        matmul_rows_f32(a, 0u64, b, 0u64, mut out.view_of_mut(), 0u64, rows, k, n)
+        return out
+    }
+    let chunks = std.num.min(rows, width)
+    let rows_per = ((rows + chunks - 1u64) / chunks + 3u64) & ~3u64
+    let chunk_len = rows_per * n
+    std.tasks.par_for_chunks_mut<f32>(mut out.view_of_mut(), chunk_len, { chunk_idx: u64, mut part: [f32] => {
+        let row0 = chunk_idx * rows_per
+        if row0 < rows {
+            let count = std.num.min(rows_per, rows - row0)
+            matmul_rows_f32(a, row0 * k, b, 0u64, mut part, 0u64, count, k, n)
+        }
+    } })
+    out
+}
+
+pub struct MatmulDims {
+    a_batch: Vec<u64>,
+    b_batch: Vec<u64>,
+    out_batch: Vec<u64>,
+    out_shape: bonnx_core.Shape,
+    m: u64,
+    k: u64,
+    n: u64,
+    batches: u64,
+}
+
+pub fn matmul_dims(a: bonnx_core.Shape, b: bonnx_core.Shape) -> MatmulDims fails { Error } {
+    if a.rank() < 2u64 || b.rank() < 2u64 {
+        fail Error.UnsupportedLayout { what: "matmul rank-1 operands are not yet supported" }
+    }
+    let ad = a.dims()
+    let bd = b.dims()
+    let ar = ad.len()
+    let br = bd.len()
+    let m = ad[ar - 2u64]
+    let k = ad[ar - 1u64]
+    let k2 = bd[br - 2u64]
+    let n = bd[br - 1u64]
+    if k != k2 { fail Error.InvalidNode { what: "matmul inner dimension mismatch" } }
+    let a_batch: Vec<u64> = Vec.with_capacity(ar - 2u64)
+    for i in 0..ar - 2u64 { a_batch.push(ad[i]) }
+    let b_batch: Vec<u64> = Vec.with_capacity(br - 2u64)
+    for i in 0..br - 2u64 { b_batch.push(bd[i]) }
+    let out_batch = broadcast_dims(bonnx_core.Shape.new(a_batch.clone()), bonnx_core.Shape.new(b_batch.clone()))?
+    let batches: u64 = 1u64
+    let out_dims: Vec<u64> = Vec.with_capacity(out_batch.len() + 2u64)
+    for d in out_batch {
+        batches *= d
+        out_dims.push(d)
+    }
+    out_dims.push(m)
+    out_dims.push(n)
+    let out_shape = bonnx_core.Shape.new(out_dims)
+    MatmulDims { a_batch, b_batch, out_batch, out_shape, m, k, n, batches }
+}
+
+/// N-D ONNX MatMul with numpy-style batch broadcasting, using SIMD row kernels.
+pub fn matmul_f32(
+    a: bonnx_core.Tensor,
+    b: bonnx_core.Tensor,
+) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    let av = a.f32_view() ?? fail Error.UnsupportedDType { dtype: a.dtype().to_onnx() }
+    let bv = b.f32_view() ?? fail Error.UnsupportedDType { dtype: b.dtype().to_onnx() }
+    if a.rank() == 1u64 && b.rank() == 1u64 {
+        if a.shape.dims()[0] != b.shape.dims()[0] { fail Error.InvalidNode { what: "matmul inner dimension mismatch" } }
+        let d = a.shape.dims()[0]
+        let acc = 0.0f32
+        for i in 0..d { acc = std.f32.fma(av[i], bv[i], acc) }
+        return bonnx_core.Tensor.f32(bonnx_core.Shape.scalar(), [acc])?
+    }
+    if a.rank() == 1u64 && b.rank() >= 2u64 {
+        let ad = a.shape.dims()
+        let bd = b.shape.dims()
+        let br = bd.len()
+        let k = ad[0]
+        if bd[br - 2u64] != k { fail Error.InvalidNode { what: "matmul inner dimension mismatch" } }
+        let n = bd[br - 1u64]
+        let batches: u64 = {
+            let p = 1u64
+            for i in 0..br - 2u64 { p *= bd[i] }
+            p
+        }
+        let out_dims: Vec<u64> = Vec.with_capacity(br - 1u64)
+        for i in 0..br - 2u64 { out_dims.push(bd[i]) }
+        out_dims.push(n)
+        let out: Vec<f32> = Vec.filled(batches * n, 0.0f32)
+        if batches > 0u64 && n > 0u64 && k > 0u64 {
+            for bi in 0..batches {
+                matmul_rows_f32(av, 0u64, bv, bi * k * n, mut out.view_of_mut(), bi * n, 1u64, k, n)
+            }
+        }
+        return bonnx_core.Tensor.f32(bonnx_core.Shape.new(out_dims), out)?
+    }
+    if b.rank() == 1u64 && a.rank() >= 2u64 {
+        let ad = a.shape.dims()
+        let ar = ad.len()
+        let k = ad[ar - 1u64]
+        if b.shape.dims()[0] != k { fail Error.InvalidNode { what: "matmul inner dimension mismatch" } }
+        let rows: u64 = {
+            let p = 1u64
+            for i in 0..ar - 1u64 { p *= ad[i] }
+            p
+        }
+        let out_dims: Vec<u64> = Vec.with_capacity(ar - 1u64)
+        for i in 0..ar - 1u64 { out_dims.push(ad[i]) }
+        let out: Vec<f32> = Vec.filled(rows, 0.0f32)
+        if rows > 0u64 && k > 0u64 {
+            matmul_rows_f32(av, 0u64, bv, 0u64, mut out.view_of_mut(), 0u64, rows, k, 1u64)
+        }
+        return bonnx_core.Tensor.f32(bonnx_core.Shape.new(out_dims), out)?
+    }
+    if b.rank() == 2u64 && a.rank() >= 2u64 {
+        let ad = a.shape.dims()
+        let bd = b.shape.dims()
+        let ar = ad.len()
+        let k = ad[ar - 1u64]
+        if bd[0] != k { fail Error.InvalidNode { what: "matmul inner dimension mismatch" } }
+        let n = bd[1]
+        let rows: u64 = 1u64
+        let out_dims: Vec<u64> = Vec.with_capacity(ar)
+        for i in 0..ar {
+            if i + 1u64 < ar { rows *= ad[i]; out_dims.push(ad[i]) }
+            else { out_dims.push(n) }
+        }
+        let out: Vec<f32> = Vec.filled(rows * n, 0.0f32)
+        if rows > 0u64 && n > 0u64 && k > 0u64 {
+            matmul_rows_f32(av, 0u64, bv, 0u64, mut out.view_of_mut(), 0u64, rows, k, n)
+        }
+        return bonnx_core.Tensor.f32(bonnx_core.Shape.new(out_dims), out)?
+    }
+    let dims = matmul_dims(a.shape, b.shape)?
+    let out: Vec<f32> = Vec.filled(dims.batches * dims.m * dims.n, 0.0f32)
+    if dims.batches == 0u64 || dims.m == 0u64 || dims.n == 0u64 {
+        return bonnx_core.Tensor.f32(dims.out_shape, out)?
+    }
+    let a_batch_shape = bonnx_core.Shape.new(dims.a_batch.clone())
+    let b_batch_shape = bonnx_core.Shape.new(dims.b_batch.clone())
+    let out_batch_shape = bonnx_core.Shape.new(dims.out_batch.clone())
+    let a_bstrides = a_batch_shape.strides()
+    let b_bstrides = b_batch_shape.strides()
+    let out_bstrides = out_batch_shape.strides()
+    let out_view = out.view_of_mut()
+    let mat_size = dims.m * dims.n
+    for bi in 0..dims.batches {
+        let ai = broadcast_flat(bi, dims.out_batch.view_of(), out_bstrides, a_batch_shape, a_bstrides)
+        let bj = broadcast_flat(bi, dims.out_batch.view_of(), out_bstrides, b_batch_shape, b_bstrides)
+        matmul_rows_f32(
+            av,
+            ai * dims.m * dims.k,
+            bv,
+            bj * dims.k * dims.n,
+            mut out_view,
+            bi * mat_size,
+            dims.m,
+            dims.k,
+            dims.n,
+        )
+    }
+    bonnx_core.Tensor.f32(dims.out_shape, out)?
+}
+
+/// Parallel float matmul. Fast path flattens every leading dimension into rows
+/// when B is 2-D; other ranks fall back to the serial batched kernel.
+pub fn matmul_f32_parallel(
+    a: bonnx_core.Tensor,
+    b: bonnx_core.Tensor,
+) -> bonnx_core.Tensor needs { std.tasks.Tasks } fails { Error, bonnx_core.Error } {
+    if b.rank() == 2u64 && a.rank() >= 2u64 {
+        let ad = a.shape.dims()
+        let bd = b.shape.dims()
+        let k = ad[ad.len() - 1u64]
+        if ad[ad.len() - 1u64] != bd[0] { fail Error.InvalidNode { what: "matmul inner dimension mismatch" } }
+        let n = bd[1]
+        let rows: u64 = 1u64
+        let out_dims: Vec<u64> = Vec.with_capacity(ad.len())
+        for i in 0..ad.len() {
+            if i + 1u64 < ad.len() { rows *= ad[i]; out_dims.push(ad[i]) }
+            else { out_dims.push(n) }
+        }
+        let av = a.f32_view() ?? fail Error.UnsupportedDType { dtype: a.dtype().to_onnx() }
+        let bv = b.f32_view() ?? fail Error.UnsupportedDType { dtype: b.dtype().to_onnx() }
+        let out = matmul_rows_f32_parallel(av, bv, rows, k, n)
+        return bonnx_core.Tensor.f32(bonnx_core.Shape.new(out_dims), out)?
+    }
+    if a.rank() >= 3u64 && b.rank() == a.rank() {
+        let dims = matmul_dims(a.shape, b.shape)?
+        let width = std.tasks.Tasks.width()
+        let work = dims.batches * dims.m * dims.k * dims.n
+        if width > 1u64 && dims.a_batch == dims.b_batch && dims.batches >= 4u64 && work >= 500_000u64 {
+            let av = a.f32_view() ?? fail Error.UnsupportedDType { dtype: a.dtype().to_onnx() }
+            let bv = b.f32_view() ?? fail Error.UnsupportedDType { dtype: b.dtype().to_onnx() }
+            let mat_size = dims.m * dims.n
+            let a_mat = dims.m * dims.k
+            let b_mat = dims.k * dims.n
+            let out: Vec<f32> = Vec.filled(dims.batches * mat_size, 0.0f32)
+            let m = dims.m
+            let k = dims.k
+            let n = dims.n
+            let batches = dims.batches
+            let heads_per = (batches + width - 1u64) / width
+            let chunk_len = heads_per * mat_size
+            std.tasks.par_for_chunks_mut<f32>(mut out.view_of_mut(), chunk_len, { chunk_idx: u64, mut part: [f32] => {
+                let bi0 = chunk_idx * heads_per
+                if bi0 < batches {
+                    let count = std.num.min(heads_per, batches - bi0)
+                    for h in 0..count {
+                        let bi = bi0 + h
+                        matmul_rows_f32(av, bi * a_mat, bv, bi * b_mat, mut part, h * mat_size, m, k, n)
+                    }
+                }
+            } })
+            return bonnx_core.Tensor.f32(dims.out_shape, out)?
+        }
+    }
+    matmul_f32(a, b)?
+}
+
+/// Scale a contiguous f32 slice in-place using AVX2 `f32x8` while it is hot in L1d.
+priv fn scale_slice_f32(mut data: [f32], scale: f32) {
+    let n = data.len()
+    let sv = std.simd.f32x8.splat(scale)
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        std.simd.f32x8.store_slice(std.simd.f32x8.mul(std.simd.f32x8.load_slice(data, i), sv), mut data, i)
+        i += 8u64
+    }
+    while i < n { data[i] = data[i] * scale; i += 1u64 }
+}
+
+/// Fused `MatMul(a, b) * scale` for attention `Q @ K^T / sqrt(d_k)`.
+/// Applies `scale` in-place per head while the head output is still L1d-resident.
+priv fn scale_tensor_f32(t: bonnx_core.Tensor, scale: f32) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    if scale == 1.0f32 { return t.clone() }
+    let src = t.f32_view() ?? fail Error.UnsupportedDType { dtype: t.dtype().to_onnx() }
+    let out: Vec<f32> = Vec.filled(src.len(), 0.0f32)
+    let ov = out.view_of_mut()
+    let sv = std.simd.f32x8.splat(scale)
+    let i: u64 = 0u64
+    let n = src.len()
+    while i + 8u64 <= n {
+        std.simd.f32x8.store_slice(std.simd.f32x8.mul(std.simd.f32x8.load_slice(src, i), sv), mut ov, i)
+        i += 8u64
+    }
+    while i < n { ov[i] = src[i] * scale; i += 1u64 }
+    bonnx_core.Tensor.f32(t.shape.clone(), out)?
+}
+
+pub fn matmul_f32_scaled(
+    a: bonnx_core.Tensor,
+    b: bonnx_core.Tensor,
+    scale: f32,
+) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    let res = matmul_f32(a, b)?
+    if scale == 1.0f32 { return res }
+    let shape = res.shape
+    match move res.storage {
+        .F32 { data } => {
+            scale_slice_f32(mut data.view_of_mut(), scale)
+            bonnx_core.Tensor.f32(shape, data)?
+        },
+        other => scale_tensor_f32(bonnx_core.Tensor { shape, storage: other }, scale)?,
+    }
+}
+
+pub fn matmul_f32_scaled_parallel(
+    a: bonnx_core.Tensor,
+    b: bonnx_core.Tensor,
+    scale: f32,
+) -> bonnx_core.Tensor needs { std.tasks.Tasks } fails { Error, bonnx_core.Error } {
+    if scale == 1.0f32 { return matmul_f32_parallel(a, b)? }
+    if a.rank() >= 3u64 && b.rank() == a.rank() {
+        let dims = matmul_dims(a.shape, b.shape)?
+        let width = std.tasks.Tasks.width()
+        let work = dims.batches * dims.m * dims.k * dims.n
+        if width > 1u64 && dims.a_batch == dims.b_batch && dims.batches >= 4u64 && work >= 500_000u64 {
+            let av = a.f32_view() ?? fail Error.UnsupportedDType { dtype: a.dtype().to_onnx() }
+            let bv = b.f32_view() ?? fail Error.UnsupportedDType { dtype: b.dtype().to_onnx() }
+            let mat_size = dims.m * dims.n
+            let a_mat = dims.m * dims.k
+            let b_mat = dims.k * dims.n
+            let out: Vec<f32> = Vec.filled(dims.batches * mat_size, 0.0f32)
+            let m = dims.m
+            let k = dims.k
+            let n = dims.n
+            let batches = dims.batches
+            let heads_per = (batches + width - 1u64) / width
+            let chunk_len = heads_per * mat_size
+            std.tasks.par_for_chunks_mut<f32>(mut out.view_of_mut(), chunk_len, { chunk_idx: u64, mut part: [f32] => {
+                let bi0 = chunk_idx * heads_per
+                if bi0 < batches {
+                    let count = std.num.min(heads_per, batches - bi0)
+                    for h in 0..count {
+                        let bi = bi0 + h
+                        let h_off = h * mat_size
+                        matmul_rows_f32(av, bi * a_mat, bv, bi * b_mat, mut part, h_off, m, k, n)
+                        scale_slice_f32(mut part[h_off .. h_off + mat_size], scale)
+                    }
+                }
+            } })
+            return bonnx_core.Tensor.f32(dims.out_shape, out)?
+        }
+    }
+    let res = matmul_f32_parallel(a, b)?
+    let shape = res.shape
+    match move res.storage {
+        .F32 { data } => {
+            scale_slice_f32(mut data.view_of_mut(), scale)
+            bonnx_core.Tensor.f32(shape, data)?
+        },
+        other => scale_tensor_f32(bonnx_core.Tensor { shape, storage: other }, scale)?,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MatMulInteger
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn dot_u8_i8_widen(a: [u8], a_off: u64, b: [i8], b_off: u64, k: u64) -> i32 {
+    let xs = a[a_off .. a_off + k]
+    let ys = b[b_off .. b_off + k]
+    let acc = std.simd.i32x8.splat(0)
+    let p: u64 = 0u64
+    while p + 16u64 <= k {
+        let x = std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(xs, p))
+        let y = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(ys, p))
+        acc = std.simd.i32x8.wrapping_add(acc, std.simd.i16x16.madd(x, y))
+        p += 16u64
+    }
+    let t = std.simd.i32x8.reduce_add(acc)
+    while p < k {
+        t += xs[p].to_i32() * ys[p].to_i32()
+        p += 1u64
+    }
+    t
+}
+
+@overflow(wrap)
+priv fn dot_i8_i8_widen(a: [i8], a_off: u64, b: [i8], b_off: u64, k: u64) -> i32 {
+    let xs = a[a_off .. a_off + k]
+    let ys = b[b_off .. b_off + k]
+    let acc = std.simd.i32x8.splat(0)
+    let p: u64 = 0u64
+    while p + 16u64 <= k {
+        let x = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(xs, p))
+        let y = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(ys, p))
+        acc = std.simd.i32x8.wrapping_add(acc, std.simd.i16x16.madd(x, y))
+        p += 16u64
+    }
+    let t = std.simd.i32x8.reduce_add(acc)
+    while p < k {
+        t += xs[p].to_i32() * ys[p].to_i32()
+        p += 1u64
+    }
+    t
+}
+
+@overflow(wrap)
+priv fn row_sum_u8(src: [u8], a_off: u64, k: u64) -> i32 {
+    let xs = src[a_off .. a_off + k]
+    let acc = std.simd.i32x8.splat(0)
+    let ones = std.simd.i16x16.splat(1i16)
+    let p: u64 = 0u64
+    while p + 16u64 <= k {
+        let x = std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(xs, p))
+        acc = std.simd.i32x8.wrapping_add(acc, std.simd.i16x16.madd(x, ones))
+        p += 16u64
+    }
+    let t = std.simd.i32x8.reduce_add(acc)
+    while p < k {
+        t += xs[p].to_i32()
+        p += 1u64
+    }
+    t
+}
+
+@overflow(wrap)
+priv fn row_sum_i8(src: [i8], a_off: u64, k: u64) -> i32 {
+    let xs = src[a_off .. a_off + k]
+    let acc = std.simd.i32x8.splat(0)
+    let ones = std.simd.i16x16.splat(1i16)
+    let p: u64 = 0u64
+    while p + 16u64 <= k {
+        let x = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(xs, p))
+        acc = std.simd.i32x8.wrapping_add(acc, std.simd.i16x16.madd(x, ones))
+        p += 16u64
+    }
+    let t = std.simd.i32x8.reduce_add(acc)
+    while p < k {
+        t += xs[p].to_i32()
+        p += 1u64
+    }
+    t
+}
+
+@overflow(wrap)
+priv fn int8_packed_finish(
+    dot: i32,
+    azp: i32,
+    sum_b: i32,
+    bzp: i32,
+    sum_a_minus_azp: i32,
+) -> i32 {
+    dot - azp * sum_b - bzp * sum_a_minus_azp
+}
+
+/// Four activation rows against two packed weight columns at once. Pre-widened
+/// `xbuf0..3` and adjusted row sums `sa0..3` are passed in so column tiling
+/// never reallocates or re-widens the activation block.
+@overflow(wrap)
+priv fn packed_u8_block4_k_tail(
+    s0: [u8],
+    s1: [u8],
+    s2: [u8],
+    s3: [u8],
+    w0: [i8],
+    w1: [i8],
+    k16: u64,
+    k: u64,
+) -> (i32, i32, i32, i32, i32, i32, i32, i32) {
+    let t00 = 0i32; let t01 = 0i32
+    let t10 = 0i32; let t11 = 0i32
+    let t20 = 0i32; let t21 = 0i32
+    let t30 = 0i32; let t31 = 0i32
+    let pt = k16
+    while pt < k {
+        let xv0 = s0[pt].to_i32()
+        let xv1 = s1[pt].to_i32()
+        let xv2 = s2[pt].to_i32()
+        let xv3 = s3[pt].to_i32()
+        let yv0 = w0[pt].to_i32()
+        let yv1 = w1[pt].to_i32()
+        t00 += xv0 * yv0; t01 += xv0 * yv1
+        t10 += xv1 * yv0; t11 += xv1 * yv1
+        t20 += xv2 * yv0; t21 += xv2 * yv1
+        t30 += xv3 * yv0; t31 += xv3 * yv1
+        pt += 1u64
+    }
+    (t00, t01, t10, t11, t20, t21, t30, t31)
+}
+
+@overflow(wrap)
+priv fn packed_u8_block4(
+    src: [u8],
+    a_row0: u64,
+    k: u64,
+    k16: u64,
+    xbuf0: [i16],
+    xbuf1: [i16],
+    xbuf2: [i16],
+    xbuf3: [i16],
+    sa0: i32,
+    sa1: i32,
+    sa2: i32,
+    sa3: i32,
+    packed_data: [i8],
+    packed_sum_b: [i32],
+    bzp: [i32],
+    azp: i32,
+    c0: u64,
+    cn: u64,
+    mut out: [i32],
+    out_row0: u64,
+    out_stride: u64,
+) {
+    if k16 > k || xbuf0.len() < k16 || xbuf1.len() < k16 || xbuf2.len() < k16 || xbuf3.len() < k16 { return }
+    let a0 = a_row0 * k
+    let a1 = (a_row0 + 1u64) * k
+    let a2 = (a_row0 + 2u64) * k
+    let a3 = (a_row0 + 3u64) * k
+    let s0 = src[a0 .. a0 + k]
+    let s1 = src[a1 .. a1 + k]
+    let s2 = src[a2 .. a2 + k]
+    let s3 = src[a3 .. a3 + k]
+    let or0 = out_row0 * out_stride
+    let or1 = (out_row0 + 1u64) * out_stride
+    let or2 = (out_row0 + 2u64) * out_stride
+    let or3 = (out_row0 + 3u64) * out_stride
+    let c: u64 = 0u64
+    while c + 2u64 <= cn {
+        let abs0 = c0 + c
+        let abs1 = abs0 + 1u64
+        let b0 = abs0 * k
+        let b1 = abs1 * k
+        let w0 = packed_data[b0 .. b0 + k]
+        let w1 = packed_data[b1 .. b1 + k]
+        let acc00 = std.simd.i32x8.splat(0)
+        let acc01 = std.simd.i32x8.splat(0)
+        let acc10 = std.simd.i32x8.splat(0)
+        let acc11 = std.simd.i32x8.splat(0)
+        let acc20 = std.simd.i32x8.splat(0)
+        let acc21 = std.simd.i32x8.splat(0)
+        let acc30 = std.simd.i32x8.splat(0)
+        let acc31 = std.simd.i32x8.splat(0)
+        let p: u64 = 0u64
+        while p + 16u64 <= k16 {
+            let x0 = std.simd.i16x16.load_slice(xbuf0, p)
+            let x1 = std.simd.i16x16.load_slice(xbuf1, p)
+            let x2 = std.simd.i16x16.load_slice(xbuf2, p)
+            let x3 = std.simd.i16x16.load_slice(xbuf3, p)
+            let y0 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(w0, p))
+            let y1 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(w1, p))
+            acc00 = std.simd.i32x8.wrapping_add(acc00, std.simd.i16x16.madd(x0, y0))
+            acc01 = std.simd.i32x8.wrapping_add(acc01, std.simd.i16x16.madd(x0, y1))
+            acc10 = std.simd.i32x8.wrapping_add(acc10, std.simd.i16x16.madd(x1, y0))
+            acc11 = std.simd.i32x8.wrapping_add(acc11, std.simd.i16x16.madd(x1, y1))
+            acc20 = std.simd.i32x8.wrapping_add(acc20, std.simd.i16x16.madd(x2, y0))
+            acc21 = std.simd.i32x8.wrapping_add(acc21, std.simd.i16x16.madd(x2, y1))
+            acc30 = std.simd.i32x8.wrapping_add(acc30, std.simd.i16x16.madd(x3, y0))
+            acc31 = std.simd.i32x8.wrapping_add(acc31, std.simd.i16x16.madd(x3, y1))
+            p += 16u64
+        }
+        let t00 = std.simd.i32x8.reduce_add(acc00)
+        let t01 = std.simd.i32x8.reduce_add(acc01)
+        let t10 = std.simd.i32x8.reduce_add(acc10)
+        let t11 = std.simd.i32x8.reduce_add(acc11)
+        let t20 = std.simd.i32x8.reduce_add(acc20)
+        let t21 = std.simd.i32x8.reduce_add(acc21)
+        let t30 = std.simd.i32x8.reduce_add(acc30)
+        let t31 = std.simd.i32x8.reduce_add(acc31)
+        if k16 < k {
+            let (d00, d01, d10, d11, d20, d21, d30, d31) = packed_u8_block4_k_tail(s0, s1, s2, s3, w0, w1, k16, k)
+            t00 += d00; t01 += d01
+            t10 += d10; t11 += d11
+            t20 += d20; t21 += d21
+            t30 += d30; t31 += d31
+        }
+        let sb0 = packed_sum_b[abs0]
+        let sb1 = packed_sum_b[abs1]
+        let bz0 = bzp[abs0]
+        let bz1 = bzp[abs1]
+        out[or0 + c] = int8_packed_finish(t00, azp, sb0, bz0, sa0)
+        out[or0 + c + 1u64] = int8_packed_finish(t01, azp, sb1, bz1, sa0)
+        out[or1 + c] = int8_packed_finish(t10, azp, sb0, bz0, sa1)
+        out[or1 + c + 1u64] = int8_packed_finish(t11, azp, sb1, bz1, sa1)
+        out[or2 + c] = int8_packed_finish(t20, azp, sb0, bz0, sa2)
+        out[or2 + c + 1u64] = int8_packed_finish(t21, azp, sb1, bz1, sa2)
+        out[or3 + c] = int8_packed_finish(t30, azp, sb0, bz0, sa3)
+        out[or3 + c + 1u64] = int8_packed_finish(t31, azp, sb1, bz1, sa3)
+        c += 2u64
+    }
+    while c < cn {
+        let abs = c0 + c
+        let b = abs * k
+        let d0 = dot_u8_i8_widen(src, a0, packed_data, b, k)
+        let d1 = dot_u8_i8_widen(src, a1, packed_data, b, k)
+        let d2 = dot_u8_i8_widen(src, a2, packed_data, b, k)
+        let d3 = dot_u8_i8_widen(src, a3, packed_data, b, k)
+        let sb = packed_sum_b[abs]
+        let bz = bzp[abs]
+        out[or0 + c] = int8_packed_finish(d0, azp, sb, bz, sa0)
+        out[or1 + c] = int8_packed_finish(d1, azp, sb, bz, sa1)
+        out[or2 + c] = int8_packed_finish(d2, azp, sb, bz, sa2)
+        out[or3 + c] = int8_packed_finish(d3, azp, sb, bz, sa3)
+        c += 1u64
+    }
+}
+
+/// Two activation rows against four packed weight columns.
+@overflow(wrap)
+priv fn packed_u8_block2(
+    src: [u8],
+    a_row0: u64,
+    k: u64,
+    packed_data: [i8],
+    packed_sum_b: [i32],
+    bzp: [i32],
+    azp: i32,
+    c0: u64,
+    cn: u64,
+    mut out: [i32],
+    out_row0: u64,
+    out_stride: u64,
+) {
+    let a0 = a_row0 * k
+    let a1 = (a_row0 + 1u64) * k
+    let s0 = src[a0 .. a0 + k]
+    let s1 = src[a1 .. a1 + k]
+    let kz = k.to_i32() * azp
+    let sa0 = row_sum_u8(src, a0, k) - kz
+    let sa1 = row_sum_u8(src, a1, k) - kz
+    let or0 = out_row0 * out_stride
+    let or1 = (out_row0 + 1u64) * out_stride
+    let c: u64 = 0u64
+    while c + 4u64 <= cn {
+        let abs0 = c0 + c
+        let b0 = abs0 * k
+        let b1 = (abs0 + 1u64) * k
+        let b2 = (abs0 + 2u64) * k
+        let b3 = (abs0 + 3u64) * k
+        let w0 = packed_data[b0 .. b0 + k]
+        let w1 = packed_data[b1 .. b1 + k]
+        let w2 = packed_data[b2 .. b2 + k]
+        let w3 = packed_data[b3 .. b3 + k]
+        let acc00 = std.simd.i32x8.splat(0)
+        let acc01 = std.simd.i32x8.splat(0)
+        let acc02 = std.simd.i32x8.splat(0)
+        let acc03 = std.simd.i32x8.splat(0)
+        let acc10 = std.simd.i32x8.splat(0)
+        let acc11 = std.simd.i32x8.splat(0)
+        let acc12 = std.simd.i32x8.splat(0)
+        let acc13 = std.simd.i32x8.splat(0)
+        let p: u64 = 0u64
+        while p + 16u64 <= k {
+            let x0 = std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(s0, p))
+            let x1 = std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(s1, p))
+            let y0 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(w0, p))
+            let y1 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(w1, p))
+            let y2 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(w2, p))
+            let y3 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(w3, p))
+            acc00 = std.simd.i32x8.wrapping_add(acc00, std.simd.i16x16.madd(x0, y0))
+            acc01 = std.simd.i32x8.wrapping_add(acc01, std.simd.i16x16.madd(x0, y1))
+            acc02 = std.simd.i32x8.wrapping_add(acc02, std.simd.i16x16.madd(x0, y2))
+            acc03 = std.simd.i32x8.wrapping_add(acc03, std.simd.i16x16.madd(x0, y3))
+            acc10 = std.simd.i32x8.wrapping_add(acc10, std.simd.i16x16.madd(x1, y0))
+            acc11 = std.simd.i32x8.wrapping_add(acc11, std.simd.i16x16.madd(x1, y1))
+            acc12 = std.simd.i32x8.wrapping_add(acc12, std.simd.i16x16.madd(x1, y2))
+            acc13 = std.simd.i32x8.wrapping_add(acc13, std.simd.i16x16.madd(x1, y3))
+            p += 16u64
+        }
+        let t00 = std.simd.i32x8.reduce_add(acc00)
+        let t01 = std.simd.i32x8.reduce_add(acc01)
+        let t02 = std.simd.i32x8.reduce_add(acc02)
+        let t03 = std.simd.i32x8.reduce_add(acc03)
+        let t10 = std.simd.i32x8.reduce_add(acc10)
+        let t11 = std.simd.i32x8.reduce_add(acc11)
+        let t12 = std.simd.i32x8.reduce_add(acc12)
+        let t13 = std.simd.i32x8.reduce_add(acc13)
+        let pt = p
+        while pt < k {
+            let xv0 = s0[pt].to_i32()
+            let xv1 = s1[pt].to_i32()
+            let yv0 = w0[pt].to_i32()
+            let yv1 = w1[pt].to_i32()
+            let yv2 = w2[pt].to_i32()
+            let yv3 = w3[pt].to_i32()
+            t00 += xv0 * yv0
+            t01 += xv0 * yv1
+            t02 += xv0 * yv2
+            t03 += xv0 * yv3
+            t10 += xv1 * yv0
+            t11 += xv1 * yv1
+            t12 += xv1 * yv2
+            t13 += xv1 * yv3
+            pt += 1u64
+        }
+        let sb0 = packed_sum_b[abs0]
+        let sb1 = packed_sum_b[abs0 + 1u64]
+        let sb2 = packed_sum_b[abs0 + 2u64]
+        let sb3 = packed_sum_b[abs0 + 3u64]
+        let bz0 = bzp[abs0]
+        let bz1 = bzp[abs0 + 1u64]
+        let bz2 = bzp[abs0 + 2u64]
+        let bz3 = bzp[abs0 + 3u64]
+        out[or0 + c] = int8_packed_finish(t00, azp, sb0, bz0, sa0)
+        out[or0 + c + 1u64] = int8_packed_finish(t01, azp, sb1, bz1, sa0)
+        out[or0 + c + 2u64] = int8_packed_finish(t02, azp, sb2, bz2, sa0)
+        out[or0 + c + 3u64] = int8_packed_finish(t03, azp, sb3, bz3, sa0)
+        out[or1 + c] = int8_packed_finish(t10, azp, sb0, bz0, sa1)
+        out[or1 + c + 1u64] = int8_packed_finish(t11, azp, sb1, bz1, sa1)
+        out[or1 + c + 2u64] = int8_packed_finish(t12, azp, sb2, bz2, sa1)
+        out[or1 + c + 3u64] = int8_packed_finish(t13, azp, sb3, bz3, sa1)
+        c += 4u64
+    }
+    while c < cn {
+        let abs = c0 + c
+        let b = abs * k
+        let d0 = dot_u8_i8_widen(src, a0, packed_data, b, k)
+        let d1 = dot_u8_i8_widen(src, a1, packed_data, b, k)
+        let sb = packed_sum_b[abs]
+        let bz = bzp[abs]
+        out[or0 + c] = int8_packed_finish(d0, azp, sb, bz, sa0)
+        out[or1 + c] = int8_packed_finish(d1, azp, sb, bz, sa1)
+        c += 1u64
+    }
+}
+
+/// One activation row against eight packed weight columns.
+@overflow(wrap)
+priv fn packed_u8_row(
+    src: [u8],
+    a_row: u64,
+    k: u64,
+    packed_data: [i8],
+    packed_sum_b: [i32],
+    bzp: [i32],
+    azp: i32,
+    c0: u64,
+    cn: u64,
+    mut out: [i32],
+    out_row: u64,
+    out_stride: u64,
+) {
+    let a0 = a_row * k
+    let s0 = src[a0 .. a0 + k]
+    let sa = row_sum_u8(src, a0, k) - k.to_i32() * azp
+    let orow = out_row * out_stride
+    let c: u64 = 0u64
+    while c + 8u64 <= cn {
+        let abs0 = c0 + c
+        let w0 = packed_data[(abs0 + 0u64) * k .. (abs0 + 1u64) * k]
+        let w1 = packed_data[(abs0 + 1u64) * k .. (abs0 + 2u64) * k]
+        let w2 = packed_data[(abs0 + 2u64) * k .. (abs0 + 3u64) * k]
+        let w3 = packed_data[(abs0 + 3u64) * k .. (abs0 + 4u64) * k]
+        let w4 = packed_data[(abs0 + 4u64) * k .. (abs0 + 5u64) * k]
+        let w5 = packed_data[(abs0 + 5u64) * k .. (abs0 + 6u64) * k]
+        let w6 = packed_data[(abs0 + 6u64) * k .. (abs0 + 7u64) * k]
+        let w7 = packed_data[(abs0 + 7u64) * k .. (abs0 + 8u64) * k]
+        let acc0 = std.simd.i32x8.splat(0)
+        let acc1 = std.simd.i32x8.splat(0)
+        let acc2 = std.simd.i32x8.splat(0)
+        let acc3 = std.simd.i32x8.splat(0)
+        let acc4 = std.simd.i32x8.splat(0)
+        let acc5 = std.simd.i32x8.splat(0)
+        let acc6 = std.simd.i32x8.splat(0)
+        let acc7 = std.simd.i32x8.splat(0)
+        let p: u64 = 0u64
+        while p + 16u64 <= k {
+            let x = std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(s0, p))
+            let y0 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(w0, p))
+            let y1 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(w1, p))
+            let y2 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(w2, p))
+            let y3 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(w3, p))
+            let y4 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(w4, p))
+            let y5 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(w5, p))
+            let y6 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(w6, p))
+            let y7 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(w7, p))
+            acc0 = std.simd.i32x8.wrapping_add(acc0, std.simd.i16x16.madd(x, y0))
+            acc1 = std.simd.i32x8.wrapping_add(acc1, std.simd.i16x16.madd(x, y1))
+            acc2 = std.simd.i32x8.wrapping_add(acc2, std.simd.i16x16.madd(x, y2))
+            acc3 = std.simd.i32x8.wrapping_add(acc3, std.simd.i16x16.madd(x, y3))
+            acc4 = std.simd.i32x8.wrapping_add(acc4, std.simd.i16x16.madd(x, y4))
+            acc5 = std.simd.i32x8.wrapping_add(acc5, std.simd.i16x16.madd(x, y5))
+            acc6 = std.simd.i32x8.wrapping_add(acc6, std.simd.i16x16.madd(x, y6))
+            acc7 = std.simd.i32x8.wrapping_add(acc7, std.simd.i16x16.madd(x, y7))
+            p += 16u64
+        }
+        let t0 = std.simd.i32x8.reduce_add(acc0)
+        let t1 = std.simd.i32x8.reduce_add(acc1)
+        let t2 = std.simd.i32x8.reduce_add(acc2)
+        let t3 = std.simd.i32x8.reduce_add(acc3)
+        let t4 = std.simd.i32x8.reduce_add(acc4)
+        let t5 = std.simd.i32x8.reduce_add(acc5)
+        let t6 = std.simd.i32x8.reduce_add(acc6)
+        let t7 = std.simd.i32x8.reduce_add(acc7)
+        let pt = p
+        while pt < k {
+            let xv = s0[pt].to_i32()
+            t0 += xv * w0[pt].to_i32()
+            t1 += xv * w1[pt].to_i32()
+            t2 += xv * w2[pt].to_i32()
+            t3 += xv * w3[pt].to_i32()
+            t4 += xv * w4[pt].to_i32()
+            t5 += xv * w5[pt].to_i32()
+            t6 += xv * w6[pt].to_i32()
+            t7 += xv * w7[pt].to_i32()
+            pt += 1u64
+        }
+        let sb0 = packed_sum_b[abs0 + 0u64]
+        let sb1 = packed_sum_b[abs0 + 1u64]
+        let sb2 = packed_sum_b[abs0 + 2u64]
+        let sb3 = packed_sum_b[abs0 + 3u64]
+        let sb4 = packed_sum_b[abs0 + 4u64]
+        let sb5 = packed_sum_b[abs0 + 5u64]
+        let sb6 = packed_sum_b[abs0 + 6u64]
+        let sb7 = packed_sum_b[abs0 + 7u64]
+        let bz0 = bzp[abs0 + 0u64]
+        let bz1 = bzp[abs0 + 1u64]
+        let bz2 = bzp[abs0 + 2u64]
+        let bz3 = bzp[abs0 + 3u64]
+        let bz4 = bzp[abs0 + 4u64]
+        let bz5 = bzp[abs0 + 5u64]
+        let bz6 = bzp[abs0 + 6u64]
+        let bz7 = bzp[abs0 + 7u64]
+        out[orow + c + 0u64] = int8_packed_finish(t0, azp, sb0, bz0, sa)
+        out[orow + c + 1u64] = int8_packed_finish(t1, azp, sb1, bz1, sa)
+        out[orow + c + 2u64] = int8_packed_finish(t2, azp, sb2, bz2, sa)
+        out[orow + c + 3u64] = int8_packed_finish(t3, azp, sb3, bz3, sa)
+        out[orow + c + 4u64] = int8_packed_finish(t4, azp, sb4, bz4, sa)
+        out[orow + c + 5u64] = int8_packed_finish(t5, azp, sb5, bz5, sa)
+        out[orow + c + 6u64] = int8_packed_finish(t6, azp, sb6, bz6, sa)
+        out[orow + c + 7u64] = int8_packed_finish(t7, azp, sb7, bz7, sa)
+        c += 8u64
+    }
+    while c < cn {
+        let abs = c0 + c
+        let dot = dot_u8_i8_widen(src, a0, packed_data, abs * k, k)
+        out[orow + c] = int8_packed_finish(dot, azp, packed_sum_b[abs], bzp[abs], sa)
+        c += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn packed_u8_rows(
+    src: [u8],
+    a_row0: u64,
+    count: u64,
+    k: u64,
+    packed_data: [i8],
+    packed_sum_b: [i32],
+    bzp: [i32],
+    azp: i32,
+    c0: u64,
+    cn: u64,
+    mut out: [i32],
+) {
+    let k16 = k & ~15u64
+    let kz = k.to_i32() * azp
+    let a16: Vec<i16> = Vec.filled(if count >= 4u64 { k16 * 4u64 } else { 0u64 }, 0i16)
+    let r: u64 = 0u64
+    while r + 4u64 <= count {
+        let a0 = (a_row0 + r) * k
+        let a1 = a0 + k
+        let a2 = a1 + k
+        let a3 = a2 + k
+        let s0 = src[a0 .. a0 + k]
+        let s1 = src[a1 .. a1 + k]
+        let s2 = src[a2 .. a2 + k]
+        let s3 = src[a3 .. a3 + k]
+        let sa0 = row_sum_u8(src, a0, k) - kz
+        let sa1 = row_sum_u8(src, a1, k) - kz
+        let sa2 = row_sum_u8(src, a2, k) - kz
+        let sa3 = row_sum_u8(src, a3, k) - kz
+        let a16v = a16.view_of_mut()
+        let pw: u64 = 0u64
+        while pw < k16 {
+            std.simd.i16x16.store_slice(std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(s0, pw)), mut a16v, pw)
+            std.simd.i16x16.store_slice(std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(s1, pw)), mut a16v, k16 + pw)
+            std.simd.i16x16.store_slice(std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(s2, pw)), mut a16v, k16 * 2u64 + pw)
+            std.simd.i16x16.store_slice(std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(s3, pw)), mut a16v, k16 * 3u64 + pw)
+            pw += 16u64
+        }
+        let xbuf0 = a16v[0 .. k16]
+        let xbuf1 = a16v[k16 .. k16 * 2u64]
+        let xbuf2 = a16v[k16 * 2u64 .. k16 * 3u64]
+        let xbuf3 = a16v[k16 * 3u64 .. k16 * 4u64]
+        packed_u8_block4(src, a_row0 + r, k, k16, xbuf0, xbuf1, xbuf2, xbuf3, sa0, sa1, sa2, sa3, packed_data, packed_sum_b, bzp, azp, c0, cn, mut out, r, cn)
+        r += 4u64
+    }
+    while r + 2u64 <= count {
+        packed_u8_block2(src, a_row0 + r, k, packed_data, packed_sum_b, bzp, azp, c0, cn, mut out, r, cn)
+        r += 2u64
+    }
+    while r < count {
+        packed_u8_row(src, a_row0 + r, k, packed_data, packed_sum_b, bzp, azp, c0, cn, mut out, r, cn)
+        r += 1u64
+    }
+}
+
+@overflow(wrap)
+pub fn matmul_integer_packed(
+    a: bonnx_core.Tensor,
+    b: bonnx_core.Tensor,
+    a_zero_point: Option<view bonnx_core.Tensor>,
+    b_zero_point: Option<view bonnx_core.Tensor>,
+    packed: PackedI8,
+) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    if a.rank() == 0u64 { fail Error.InvalidNode { what: "matmul integer A needs rank >= 1" } }
+    if b.dtype() != bonnx_core.DType.I8 && b.dtype() != bonnx_core.DType.U8 {
+        fail Error.UnsupportedDType { dtype: b.dtype().to_onnx() }
+    }
+    if !zero_point_is_scalar(a_zero_point) { fail Error.InvalidNode { what: "packed matmul needs scalar A zero point" } }
+    let ar = a.rank()
+    let ad = a.shape.dims()
+    let k = ad[ar - 1u64]
+    let n = packed.n
+    if k != packed.k { fail Error.InvalidNode { what: "matmul integer inner dimension mismatch" } }
+    let rows: u64 = 1u64
+    let out_dims: Vec<u64> = Vec.with_capacity(ar)
+    for i in 0..ar {
+        if i + 1u64 < ar { rows *= ad[i]; out_dims.push(ad[i]) }
+        else { out_dims.push(n) }
+    }
+    let out_shape = bonnx_core.Shape.new(out_dims)
+    let azp = zero_point_at(a_zero_point, 0u64)?
+    let bzp: Vec<i32> = zero_point_vec(b_zero_point, n)?
+    if packed.shift != 0i32 {
+        for i in 0..bzp.len() { bzp[i] -= packed.shift }
+    }
+    let out: Vec<i32> = Vec.filled(rows * n, 0i32)
+    match a.storage {
+        .U8 { data: av } => {
+            packed_u8_rows(
+                av.view_of(),
+                0u64,
+                rows,
+                k,
+                packed.data.view_of(),
+                packed.sum_b.view_of(),
+                bzp.view_of(),
+                azp,
+                0u64,
+                n,
+                mut out.view_of_mut(),
+            )
+        },
+        .I8 { data: av } => {
+            let src = av.view_of()
+            for r in 0..rows {
+                let arow = r * k
+                let sum_a_adj = row_sum_i8(src, arow, k) - k.to_i32() * azp
+                let c: u64 = 0u64
+                while c < n {
+                    let dot = dot_i8_i8_widen(src, arow, packed.data.view_of(), c * k, k)
+                    out[r * n + c] = int8_packed_finish(dot, azp, packed.sum_b[c], bzp[c], sum_a_adj)
+                    c += 1u64
+                }
+            }
+        },
+        _ => fail Error.UnsupportedDType { dtype: a.dtype().to_onnx() },
+    }
+    bonnx_core.Tensor.i32(out_shape, out)?
+}
+
+priv fn packed_u8_parallel_tiles(
+    src: [u8],
+    rows: u64,
+    k: u64,
+    n: u64,
+    packed_data: [i8],
+    packed_sum_b: [i32],
+    bzp: [i32],
+    azp: i32,
+    width: u64,
+) -> Vec<Vec<i32>> needs { std.tasks.Tasks } {
+    let max_tiles = if n < 8u64 { 1u64 } else { n / 8u64 }
+    let workers = std.num.min(width, std.num.min(max_tiles, std.num.min(rows + 1u64, 16u64)))
+    let cols_per = ((n + workers - 1u64) / workers + 7u64) & ~7u64
+    let tiles_n = if cols_per == 0u64 { 0u64 } else { (n + cols_per - 1u64) / cols_per }
+    if width <= 1u64 || tiles_n <= 1u64 || rows == 0u64 || n == 0u64 || k == 0u64 {
+        let tile: Vec<i32> = Vec.filled(rows * n, 0i32)
+        packed_u8_rows(src, 0u64, rows, k, packed_data, packed_sum_b, bzp, azp, 0u64, n, mut tile.view_of_mut())
+        let out: Vec<Vec<i32>> = Vec.with_capacity(1u64)
+        out.push(move tile)
+        return out
+    }
+    let cols = cols_per
+    std.tasks.run_workers<Vec<i32>>(tiles_n, { wi: u64 => {
+        let c0 = wi * cols
+        let cn = if c0 < n { std.num.min(cols, n - c0) } else { 0u64 }
+        let tile: Vec<i32> = Vec.filled(rows * cn, 0i32)
+        if cn > 0u64 {
+            packed_u8_rows(src, 0u64, rows, k, packed_data, packed_sum_b, bzp, azp, c0, cn, mut tile.view_of_mut())
+        }
+        tile
+    } })
+}
+
+/// Parallel MatMulInteger using column tiles so four-row weight reuse is
+/// preserved on each worker and small row counts still scale across columns.
+pub fn matmul_integer_packed_parallel(
+    a: bonnx_core.Tensor,
+    b: bonnx_core.Tensor,
+    a_zero_point: Option<view bonnx_core.Tensor>,
+    b_zero_point: Option<view bonnx_core.Tensor>,
+    packed: PackedI8,
+) -> bonnx_core.Tensor needs { std.tasks.Tasks } fails { Error, bonnx_core.Error } {
+    if a.rank() == 0u64 { fail Error.InvalidNode { what: "matmul integer A needs rank >= 1" } }
+    if b.dtype() != bonnx_core.DType.I8 && b.dtype() != bonnx_core.DType.U8 {
+        fail Error.UnsupportedDType { dtype: b.dtype().to_onnx() }
+    }
+    if !zero_point_is_scalar(a_zero_point) { fail Error.InvalidNode { what: "packed matmul needs scalar A zero point" } }
+    let ar = a.rank()
+    let ad = a.shape.dims()
+    let k = ad[ar - 1u64]
+    let n = packed.n
+    if k != packed.k { fail Error.InvalidNode { what: "matmul integer inner dimension mismatch" } }
+    let rows: u64 = 1u64
+    let out_dims: Vec<u64> = Vec.with_capacity(ar)
+    for i in 0..ar {
+        if i + 1u64 < ar { rows *= ad[i]; out_dims.push(ad[i]) }
+        else { out_dims.push(n) }
+    }
+    let out_shape = bonnx_core.Shape.new(out_dims)
+    let azp = zero_point_at(a_zero_point, 0u64)?
+    let bzp: Vec<i32> = zero_point_vec(b_zero_point, n)?
+    if packed.shift != 0i32 {
+        for i in 0..bzp.len() { bzp[i] -= packed.shift }
+    }
+    let work = rows * k * n
+    let width = std.tasks.Tasks.width()
+    match a.storage {
+        .U8 { data: av } => {
+            let out: Vec<i32> = Vec.filled(rows * n, 0i32)
+            if width > 1u64 && rows >= width * 4u64 && n >= 16u64 && k > 0u64 && work >= 2_000_000u64 {
+                // Zero-copy parallel row chunks aligned to 2-row microkernel groups
+                // so small sequence lengths keep all workers busy (e.g. 22 -> 6+6+6+4).
+                let rows_per = ((rows + width - 1u64) / width + 1u64) & ~1u64
+                let chunk_len = rows_per * n
+                std.tasks.par_for_chunks_mut<i32>(mut out.view_of_mut(), chunk_len, { chunk_idx: u64, mut part: [i32] => {
+                    let row0 = chunk_idx * rows_per
+                    if row0 < rows {
+                        let count = std.num.min(rows_per, rows - row0)
+                        packed_u8_rows(
+                            av.view_of(),
+                            row0,
+                            count,
+                            k,
+                            packed.data.view_of(),
+                            packed.sum_b.view_of(),
+                            bzp.view_of(),
+                            azp,
+                            0u64,
+                            n,
+                            mut part,
+                        )
+                    }
+                } })
+            } else if width > 1u64 && rows > 0u64 && n >= 16u64 && k > 0u64 && work >= 10_000_000u64 {
+                let tiles = packed_u8_parallel_tiles(
+                    av.view_of(),
+                    rows,
+                    k,
+                    n,
+                    packed.data.view_of(),
+                    packed.sum_b.view_of(),
+                    bzp.view_of(),
+                    azp,
+                    width,
+                )
+                if tiles.len() == 1u64 {
+                    std.slice.copy_from(mut out.view_of_mut(), tiles[0].view_of())
+                } else {
+                    for wi in 0..tiles.len() {
+                        let c0 = wi * (((n + tiles.len() - 1u64) / tiles.len() + 7u64) & ~7u64)
+                        let tile = tiles[wi]
+                        if c0 >= n { continue }
+                        let cn = tile.len() / rows
+                        for r in 0..rows {
+                            let dst_row = r * n + c0
+                            let src_row = r * cn
+                            for c in 0..cn { out[dst_row + c] = tile[src_row + c] }
+                        }
+                    }
+                }
+            } else {
+                packed_u8_rows(
+                    av.view_of(),
+                    0u64,
+                    rows,
+                    k,
+                    packed.data.view_of(),
+                    packed.sum_b.view_of(),
+                    bzp.view_of(),
+                    azp,
+                    0u64,
+                    n,
+                    mut out.view_of_mut(),
+                )
+            }
+            bonnx_core.Tensor.i32(out_shape, out)?
+        },
+        _ => matmul_integer_packed(a, b, a_zero_point, b_zero_point, packed)?,
+    }
+}
+
+@overflow(wrap)
+pub fn matmul_integer_generic(
+    a: bonnx_core.Tensor,
+    b: bonnx_core.Tensor,
+    a_zero_point: Option<view bonnx_core.Tensor>,
+    b_zero_point: Option<view bonnx_core.Tensor>,
+) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    if a.rank() < 2u64 || b.rank() != 2u64 {
+        fail Error.UnsupportedLayout { what: "MatMulInteger currently supports A rank >= 2 with 2-D B" }
+    }
+    let ad = a.shape.dims()
+    let bd = b.shape.dims()
+    let ar = ad.len()
+    let k = ad[ar - 1u64]
+    let n = bd[1]
+    if bd[0] != k { fail Error.InvalidNode { what: "matmul integer inner dimension mismatch" } }
+    let rows: u64 = 1u64
+    let out_dims: Vec<u64> = Vec.with_capacity(ar)
+    for i in 0..ar {
+        if i + 1u64 < ar { rows *= ad[i]; out_dims.push(ad[i]) }
+        else { out_dims.push(n) }
+    }
+    let out_shape = bonnx_core.Shape.new(out_dims)
+    let av = tensor_i64_values(a)?
+    let bv = tensor_i64_values(b)?
+    let azp_vec: Vec<i32> = if zero_point_is_scalar(a_zero_point) {
+        let v = zero_point_at(a_zero_point, 0u64)?
+        Vec.filled(rows, v)
+    } else {
+        let z = zero_point_vec(a_zero_point, rows)?
+        z
+    }
+    let bzp = zero_point_vec(b_zero_point, n)?
+    let out: Vec<i32> = Vec.filled(rows * n, 0i32)
+    for r in 0..rows {
+        let az = azp_vec[r]
+        for c in 0..n {
+            let bz = bzp[c]
+            let acc = 0i32
+            for p in 0..k {
+                let x = av[r * k + p].to_i32() - az
+                let y = bv[p * n + c].to_i32() - bz
+                acc += x * y
+            }
+            out[r * n + c] = acc
+        }
+    }
+    bonnx_core.Tensor.i32(out_shape, out)?
+}
+
+pub fn matmul_integer(
+    a: bonnx_core.Tensor,
+    b: bonnx_core.Tensor,
+    a_zero_point: Option<view bonnx_core.Tensor>,
+    b_zero_point: Option<view bonnx_core.Tensor>,
+    packed: Option<PackedI8>,
+) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    match packed {
+        .Some(p) if b.rank() == 2u64 && zero_point_is_scalar(a_zero_point) => {
+            matmul_integer_packed(a, b, a_zero_point, b_zero_point, p)?
+        },
+        _ => matmul_integer_generic(a, b, a_zero_point, b_zero_point)?,
+    }
+}
+
+/// Fused quantized linear kernel: computes `f32(MatMulInteger(a, W, azp, bzp)) * scale + bias`
+/// directly into the output `f32` buffer with zero intermediate `i32` / `f32` tensor allocations.
+/// Keeps `r`-outer / `c`-inner order so `a16_s` (4 rows, 3-12 KB) stays strictly in L1d and
+/// output writes stream sequentially across `n`, while fusing `sum_a` into `a16` widening and
+/// eliminating the `out4` intermediate write/read-back pass.
+@overflow(wrap)
+priv fn fused_epilogue_write(
+    dot: i32,
+    neg_azp_sb: i32,
+    bz: i32,
+    sa: i32,
+    sc: f32,
+    bi: f32,
+    has_bias: bool,
+) -> f32 {
+    let v = (dot + neg_azp_sb - bz * sa).to_f32()
+    if has_bias { std.f32.fma(v, sc, bi) } else { v * sc }
+}
+
+@cold
+@overflow(wrap)
+priv fn packed_u8_block4_f32_k_tail(
+    src: [u8],
+    a_row0: u64,
+    w0: [i8],
+    w1: [i8],
+    k16: u64,
+    k: u64,
+) -> (i32, i32, i32, i32, i32, i32, i32, i32) {
+    let t00 = 0i32; let t01 = 0i32
+    let t10 = 0i32; let t11 = 0i32
+    let t20 = 0i32; let t21 = 0i32
+    let t30 = 0i32; let t31 = 0i32
+    let a0 = a_row0 * k
+    let pt = k16
+    while pt < k {
+        let xv0 = src[a0 + pt].to_i32()
+        let xv1 = src[a0 + k + pt].to_i32()
+        let xv2 = src[a0 + 2u64 * k + pt].to_i32()
+        let xv3 = src[a0 + 3u64 * k + pt].to_i32()
+        let yv0 = w0[pt].to_i32()
+        let yv1 = w1[pt].to_i32()
+        t00 += xv0 * yv0; t01 += xv0 * yv1
+        t10 += xv1 * yv0; t11 += xv1 * yv1
+        t20 += xv2 * yv0; t21 += xv2 * yv1
+        t30 += xv3 * yv0; t31 += xv3 * yv1
+        pt += 1u64
+    }
+    (t00, t01, t10, t11, t20, t21, t30, t31)
+}
+
+@cold
+@overflow(wrap)
+priv fn packed_u8_block4_f32_col_tail(
+    src: [u8],
+    a_row0: u64,
+    k: u64,
+    sa0: i32,
+    sa1: i32,
+    sa2: i32,
+    sa3: i32,
+    packed_data: [i8],
+    packed_sum_b: [i32],
+    bzp: [i32],
+    has_bzp: bool,
+    azp: i32,
+    scalar_scale: f32,
+    eff_scale: [f32],
+    per_ch_scale: bool,
+    bias: [f32],
+    has_bias: bool,
+    n: u64,
+    mut out: [f32],
+    out_row0: u64,
+    c_start: u64,
+) {
+    let or0 = out_row0 * n
+    let or1 = or0 + n
+    let or2 = or1 + n
+    let or3 = or2 + n
+    let a0 = a_row0 * k
+    let c = c_start
+    while c < n {
+        let b = c * k
+        let neg_azp_sb = -(azp * packed_sum_b[c])
+        let bz = if has_bzp { bzp[c] } else { 0i32 }
+        let sc = if per_ch_scale { eff_scale[c] } else { scalar_scale }
+        let bi = if has_bias { bias[c] } else { 0.0f32 }
+        out[or0 + c] = fused_epilogue_write(dot_u8_i8_widen(src, a0, packed_data, b, k), neg_azp_sb, bz, sa0, sc, bi, has_bias)
+        out[or1 + c] = fused_epilogue_write(dot_u8_i8_widen(src, a0 + k, packed_data, b, k), neg_azp_sb, bz, sa1, sc, bi, has_bias)
+        out[or2 + c] = fused_epilogue_write(dot_u8_i8_widen(src, a0 + 2u64 * k, packed_data, b, k), neg_azp_sb, bz, sa2, sc, bi, has_bias)
+        out[or3 + c] = fused_epilogue_write(dot_u8_i8_widen(src, a0 + 3u64 * k, packed_data, b, k), neg_azp_sb, bz, sa3, sc, bi, has_bias)
+        c += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn packed_u8_block4_f32(
+    src: [u8],
+    a_row0: u64,
+    k: u64,
+    k16: u64,
+    has_tail: bool,
+    xbuf0: [i16],
+    xbuf1: [i16],
+    xbuf2: [i16],
+    xbuf3: [i16],
+    sa0: i32,
+    sa1: i32,
+    sa2: i32,
+    sa3: i32,
+    packed_data: [i8],
+    packed_sum_b: [i32],
+    bzp: [i32],
+    has_bzp: bool,
+    azp: i32,
+    scalar_scale: f32,
+    eff_scale: [f32],
+    per_ch_scale: bool,
+    bias: [f32],
+    has_bias: bool,
+    n: u64,
+    mut out: [f32],
+    out_row0: u64,
+) {
+    if k16 > k || xbuf0.len() < k16 || xbuf1.len() < k16 || xbuf2.len() < k16 || xbuf3.len() < k16 { return }
+    let or0 = out_row0 * n
+    let or1 = or0 + n
+    let or2 = or1 + n
+    let or3 = or2 + n
+    if packed_sum_b.len() < n
+        || (has_bzp && bzp.len() < n)
+        || (per_ch_scale && eff_scale.len() < n)
+        || (has_bias && bias.len() < n)
+        || packed_data.len() < n * k
+        || or0 + n > out.len()
+        || or1 + n > out.len()
+        || or2 + n > out.len()
+        || or3 + n > out.len() { return }
+    let c: u64 = 0u64
+    while c + 2u64 <= n {
+        let b0 = c * k
+        let b1 = (c + 1u64) * k
+        let w0 = packed_data[b0 .. b0 + k]
+        let w1 = packed_data[b1 .. b1 + k]
+        let acc00 = std.simd.i32x8.splat(0)
+        let acc01 = std.simd.i32x8.splat(0)
+        let acc10 = std.simd.i32x8.splat(0)
+        let acc11 = std.simd.i32x8.splat(0)
+        let acc20 = std.simd.i32x8.splat(0)
+        let acc21 = std.simd.i32x8.splat(0)
+        let acc30 = std.simd.i32x8.splat(0)
+        let acc31 = std.simd.i32x8.splat(0)
+        let p: u64 = 0u64
+        while p + 16u64 <= k16 {
+            let x0 = std.simd.i16x16.load_slice(xbuf0, p)
+            let x1 = std.simd.i16x16.load_slice(xbuf1, p)
+            let x2 = std.simd.i16x16.load_slice(xbuf2, p)
+            let x3 = std.simd.i16x16.load_slice(xbuf3, p)
+            let y0 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(w0, p))
+            let y1 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(w1, p))
+            acc00 = std.simd.i32x8.wrapping_add(acc00, std.simd.i16x16.madd(x0, y0))
+            acc01 = std.simd.i32x8.wrapping_add(acc01, std.simd.i16x16.madd(x0, y1))
+            acc10 = std.simd.i32x8.wrapping_add(acc10, std.simd.i16x16.madd(x1, y0))
+            acc11 = std.simd.i32x8.wrapping_add(acc11, std.simd.i16x16.madd(x1, y1))
+            acc20 = std.simd.i32x8.wrapping_add(acc20, std.simd.i16x16.madd(x2, y0))
+            acc21 = std.simd.i32x8.wrapping_add(acc21, std.simd.i16x16.madd(x2, y1))
+            acc30 = std.simd.i32x8.wrapping_add(acc30, std.simd.i16x16.madd(x3, y0))
+            acc31 = std.simd.i32x8.wrapping_add(acc31, std.simd.i16x16.madd(x3, y1))
+            p += 16u64
+        }
+        let t00 = std.simd.i32x8.reduce_add(acc00)
+        let t01 = std.simd.i32x8.reduce_add(acc01)
+        let t10 = std.simd.i32x8.reduce_add(acc10)
+        let t11 = std.simd.i32x8.reduce_add(acc11)
+        let t20 = std.simd.i32x8.reduce_add(acc20)
+        let t21 = std.simd.i32x8.reduce_add(acc21)
+        let t30 = std.simd.i32x8.reduce_add(acc30)
+        let t31 = std.simd.i32x8.reduce_add(acc31)
+        if has_tail {
+            let (d00, d01, d10, d11, d20, d21, d30, d31) = packed_u8_block4_f32_k_tail(src, a_row0, w0, w1, k16, k)
+            t00 += d00; t01 += d01
+            t10 += d10; t11 += d11
+            t20 += d20; t21 += d21
+            t30 += d30; t31 += d31
+        }
+        let neg_azp_sb0 = -(azp * packed_sum_b[c])
+        let neg_azp_sb1 = -(azp * packed_sum_b[c + 1u64])
+        let bz0 = if has_bzp { bzp[c] } else { 0i32 }
+        let bz1 = if has_bzp { bzp[c + 1u64] } else { 0i32 }
+        let sc0 = if per_ch_scale { eff_scale[c] } else { scalar_scale }
+        let sc1 = if per_ch_scale { eff_scale[c + 1u64] } else { scalar_scale }
+        let bi0 = if has_bias { bias[c] } else { 0.0f32 }
+        let bi1 = if has_bias { bias[c + 1u64] } else { 0.0f32 }
+        out[or0 + c] = fused_epilogue_write(t00, neg_azp_sb0, bz0, sa0, sc0, bi0, has_bias)
+        out[or0 + c + 1u64] = fused_epilogue_write(t01, neg_azp_sb1, bz1, sa0, sc1, bi1, has_bias)
+        out[or1 + c] = fused_epilogue_write(t10, neg_azp_sb0, bz0, sa1, sc0, bi0, has_bias)
+        out[or1 + c + 1u64] = fused_epilogue_write(t11, neg_azp_sb1, bz1, sa1, sc1, bi1, has_bias)
+        out[or2 + c] = fused_epilogue_write(t20, neg_azp_sb0, bz0, sa2, sc0, bi0, has_bias)
+        out[or2 + c + 1u64] = fused_epilogue_write(t21, neg_azp_sb1, bz1, sa2, sc1, bi1, has_bias)
+        out[or3 + c] = fused_epilogue_write(t30, neg_azp_sb0, bz0, sa3, sc0, bi0, has_bias)
+        out[or3 + c + 1u64] = fused_epilogue_write(t31, neg_azp_sb1, bz1, sa3, sc1, bi1, has_bias)
+        c += 2u64
+    }
+    if c < n {
+        packed_u8_block4_f32_col_tail(src, a_row0, k, sa0, sa1, sa2, sa3, packed_data, packed_sum_b, bzp, has_bzp, azp, scalar_scale, eff_scale, per_ch_scale, bias, has_bias, n, mut out, out_row0, c)
+    }
+}
+
+@overflow(wrap)
+priv fn packed_u8_row_f32(
+    src: [u8],
+    a_row: u64,
+    k: u64,
+    packed_data: [i8],
+    packed_sum_b: [i32],
+    bzp: [i32],
+    has_bzp: bool,
+    azp: i32,
+    scalar_scale: f32,
+    eff_scale: [f32],
+    per_ch_scale: bool,
+    bias: [f32],
+    has_bias: bool,
+    n: u64,
+    mut out: [f32],
+    out_row: u64,
+) {
+    let a0 = a_row * k
+    let s0 = src[a0 .. a0 + k]
+    let sa = row_sum_u8(src, a0, k) - k.to_i32() * azp
+    let orow = out_row * n
+    let k16 = k & ~15u64
+    let has_tail = k16 < k
+    let c: u64 = 0u64
+    while c + 4u64 <= n {
+        let w0 = packed_data[c * k .. (c + 1u64) * k]
+        let w1 = packed_data[(c + 1u64) * k .. (c + 2u64) * k]
+        let w2 = packed_data[(c + 2u64) * k .. (c + 3u64) * k]
+        let w3 = packed_data[(c + 3u64) * k .. (c + 4u64) * k]
+        let acc0 = std.simd.i32x8.splat(0)
+        let acc1 = std.simd.i32x8.splat(0)
+        let acc2 = std.simd.i32x8.splat(0)
+        let acc3 = std.simd.i32x8.splat(0)
+        let p: u64 = 0u64
+        if k16 <= k {
+            while p + 16u64 <= k16 {
+                let x = std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(s0, p))
+                acc0 = std.simd.i32x8.wrapping_add(acc0, std.simd.i16x16.madd(x, std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(w0, p))))
+                acc1 = std.simd.i32x8.wrapping_add(acc1, std.simd.i16x16.madd(x, std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(w1, p))))
+                acc2 = std.simd.i32x8.wrapping_add(acc2, std.simd.i16x16.madd(x, std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(w2, p))))
+                acc3 = std.simd.i32x8.wrapping_add(acc3, std.simd.i16x16.madd(x, std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(w3, p))))
+                p += 16u64
+            }
+        }
+        let d0 = std.simd.i32x8.reduce_add(acc0)
+        let d1 = std.simd.i32x8.reduce_add(acc1)
+        let d2 = std.simd.i32x8.reduce_add(acc2)
+        let d3 = std.simd.i32x8.reduce_add(acc3)
+        if has_tail {
+            let pt = k16
+            while pt < k {
+                let xv = s0[pt].to_i32()
+                d0 += xv * w0[pt].to_i32()
+                d1 += xv * w1[pt].to_i32()
+                d2 += xv * w2[pt].to_i32()
+                d3 += xv * w3[pt].to_i32()
+                pt += 1u64
+            }
+        }
+        for cc in 0..4u64 {
+            let col = c + cc
+            let d = if cc == 0u64 { d0 } else if cc == 1u64 { d1 } else if cc == 2u64 { d2 } else { d3 }
+            let bz = if has_bzp { bzp[col] } else { 0i32 }
+            let sc = if per_ch_scale { eff_scale[col] } else { scalar_scale }
+            let bi = if has_bias { bias[col] } else { 0.0f32 }
+            out[orow + col] = fused_epilogue_write(d, -(azp * packed_sum_b[col]), bz, sa, sc, bi, has_bias)
+        }
+        c += 4u64
+    }
+    while c < n {
+        let dot = dot_u8_i8_widen(src, a0, packed_data, c * k, k)
+        let bz = if has_bzp { bzp[c] } else { 0i32 }
+        let sc = if per_ch_scale { eff_scale[c] } else { scalar_scale }
+        let bi = if has_bias { bias[c] } else { 0.0f32 }
+        out[orow + c] = fused_epilogue_write(dot, -(azp * packed_sum_b[c]), bz, sa, sc, bi, has_bias)
+        c += 1u64
+    }
+}
+
+@cold
+@overflow(wrap)
+priv fn packed_u8_block2_f32_k_tail(
+    src: [u8],
+    a_row0: u64,
+    w0: [i8],
+    w1: [i8],
+    w2: [i8],
+    w3: [i8],
+    k16: u64,
+    k: u64,
+) -> (i32, i32, i32, i32, i32, i32, i32, i32) {
+    let a0 = a_row0 * k
+    let a1 = a0 + k
+    let d00 = 0i32; let d01 = 0i32; let d02 = 0i32; let d03 = 0i32
+    let d10 = 0i32; let d11 = 0i32; let d12 = 0i32; let d13 = 0i32
+    let pt = k16
+    while pt < k {
+        let xv0 = src[a0 + pt].to_i32()
+        let xv1 = src[a1 + pt].to_i32()
+        let y0 = w0[pt].to_i32()
+        let y1 = w1[pt].to_i32()
+        let y2 = w2[pt].to_i32()
+        let y3 = w3[pt].to_i32()
+        d00 += xv0 * y0; d01 += xv0 * y1; d02 += xv0 * y2; d03 += xv0 * y3
+        d10 += xv1 * y0; d11 += xv1 * y1; d12 += xv1 * y2; d13 += xv1 * y3
+        pt += 1u64
+    }
+    (d00, d01, d02, d03, d10, d11, d12, d13)
+}
+
+@cold
+@overflow(wrap)
+priv fn packed_u8_block2_f32_col_tail(
+    src: [u8],
+    a_row0: u64,
+    k: u64,
+    sa0: i32,
+    sa1: i32,
+    packed_data: [i8],
+    packed_sum_b: [i32],
+    bzp: [i32],
+    has_bzp: bool,
+    azp: i32,
+    scalar_scale: f32,
+    eff_scale: [f32],
+    per_ch_scale: bool,
+    bias: [f32],
+    has_bias: bool,
+    n: u64,
+    mut out: [f32],
+    out_row0: u64,
+    c_start: u64,
+) {
+    let or0 = out_row0 * n
+    let or1 = or0 + n
+    let a0 = a_row0 * k
+    let a1 = a0 + k
+    let c = c_start
+    while c < n {
+        let neg_azp_sb = -(azp * packed_sum_b[c])
+        let bz = if has_bzp { bzp[c] } else { 0i32 }
+        let sc = if per_ch_scale { eff_scale[c] } else { scalar_scale }
+        let bi = if has_bias { bias[c] } else { 0.0f32 }
+        let dot0 = dot_u8_i8_widen(src, a0, packed_data, c * k, k)
+        let dot1 = dot_u8_i8_widen(src, a1, packed_data, c * k, k)
+        out[or0 + c] = fused_epilogue_write(dot0, neg_azp_sb, bz, sa0, sc, bi, has_bias)
+        out[or1 + c] = fused_epilogue_write(dot1, neg_azp_sb, bz, sa1, sc, bi, has_bias)
+        c += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn packed_u8_block2_f32(
+    src: [u8],
+    a_row0: u64,
+    k: u64,
+    k16: u64,
+    has_tail: bool,
+    xbuf0: [i16],
+    xbuf1: [i16],
+    sa0: i32,
+    sa1: i32,
+    packed_data: [i8],
+    packed_sum_b: [i32],
+    bzp: [i32],
+    has_bzp: bool,
+    azp: i32,
+    scalar_scale: f32,
+    eff_scale: [f32],
+    per_ch_scale: bool,
+    bias: [f32],
+    has_bias: bool,
+    n: u64,
+    mut out: [f32],
+    out_row0: u64,
+) {
+    if k16 > k || xbuf0.len() < k16 || xbuf1.len() < k16 { return }
+    let or0 = out_row0 * n
+    let or1 = or0 + n
+    if packed_sum_b.len() < n
+        || (has_bzp && bzp.len() < n)
+        || (per_ch_scale && eff_scale.len() < n)
+        || (has_bias && bias.len() < n)
+        || packed_data.len() < n * k
+        || or0 + n > out.len()
+        || or1 + n > out.len() { return }
+    let c: u64 = 0u64
+    while c + 4u64 <= n {
+        let b0 = c * k
+        let b1 = (c + 1u64) * k
+        let b2 = (c + 2u64) * k
+        let b3 = (c + 3u64) * k
+        let w0 = packed_data[b0 .. b0 + k]
+        let w1 = packed_data[b1 .. b1 + k]
+        let w2 = packed_data[b2 .. b2 + k]
+        let w3 = packed_data[b3 .. b3 + k]
+        let acc00 = std.simd.i32x8.splat(0)
+        let acc01 = std.simd.i32x8.splat(0)
+        let acc02 = std.simd.i32x8.splat(0)
+        let acc03 = std.simd.i32x8.splat(0)
+        let acc10 = std.simd.i32x8.splat(0)
+        let acc11 = std.simd.i32x8.splat(0)
+        let acc12 = std.simd.i32x8.splat(0)
+        let acc13 = std.simd.i32x8.splat(0)
+        let p: u64 = 0u64
+        while p + 16u64 <= k16 {
+            let x0 = std.simd.i16x16.load_slice(xbuf0, p)
+            let x1 = std.simd.i16x16.load_slice(xbuf1, p)
+            let y0 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(w0, p))
+            let y1 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(w1, p))
+            let y2 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(w2, p))
+            let y3 = std.simd.i16x16.widen_i8(std.simd.i8x16.load_slice(w3, p))
+            acc00 = std.simd.i32x8.wrapping_add(acc00, std.simd.i16x16.madd(x0, y0))
+            acc01 = std.simd.i32x8.wrapping_add(acc01, std.simd.i16x16.madd(x0, y1))
+            acc02 = std.simd.i32x8.wrapping_add(acc02, std.simd.i16x16.madd(x0, y2))
+            acc03 = std.simd.i32x8.wrapping_add(acc03, std.simd.i16x16.madd(x0, y3))
+            acc10 = std.simd.i32x8.wrapping_add(acc10, std.simd.i16x16.madd(x1, y0))
+            acc11 = std.simd.i32x8.wrapping_add(acc11, std.simd.i16x16.madd(x1, y1))
+            acc12 = std.simd.i32x8.wrapping_add(acc12, std.simd.i16x16.madd(x1, y2))
+            acc13 = std.simd.i32x8.wrapping_add(acc13, std.simd.i16x16.madd(x1, y3))
+            p += 16u64
+        }
+        let t00 = std.simd.i32x8.reduce_add(acc00)
+        let t01 = std.simd.i32x8.reduce_add(acc01)
+        let t02 = std.simd.i32x8.reduce_add(acc02)
+        let t03 = std.simd.i32x8.reduce_add(acc03)
+        let t10 = std.simd.i32x8.reduce_add(acc10)
+        let t11 = std.simd.i32x8.reduce_add(acc11)
+        let t12 = std.simd.i32x8.reduce_add(acc12)
+        let t13 = std.simd.i32x8.reduce_add(acc13)
+        if has_tail {
+            let (d00, d01, d02, d03, d10, d11, d12, d13) = packed_u8_block2_f32_k_tail(src, a_row0, w0, w1, w2, w3, k16, k)
+            t00 += d00; t01 += d01; t02 += d02; t03 += d03
+            t10 += d10; t11 += d11; t12 += d12; t13 += d13
+        }
+        let neg_azp_sb0 = -(azp * packed_sum_b[c])
+        let neg_azp_sb1 = -(azp * packed_sum_b[c + 1u64])
+        let neg_azp_sb2 = -(azp * packed_sum_b[c + 2u64])
+        let neg_azp_sb3 = -(azp * packed_sum_b[c + 3u64])
+        let bz0 = if has_bzp { bzp[c] } else { 0i32 }
+        let bz1 = if has_bzp { bzp[c + 1u64] } else { 0i32 }
+        let bz2 = if has_bzp { bzp[c + 2u64] } else { 0i32 }
+        let bz3 = if has_bzp { bzp[c + 3u64] } else { 0i32 }
+        let sc0 = if per_ch_scale { eff_scale[c] } else { scalar_scale }
+        let sc1 = if per_ch_scale { eff_scale[c + 1u64] } else { scalar_scale }
+        let sc2 = if per_ch_scale { eff_scale[c + 2u64] } else { scalar_scale }
+        let sc3 = if per_ch_scale { eff_scale[c + 3u64] } else { scalar_scale }
+        let bi0 = if has_bias { bias[c] } else { 0.0f32 }
+        let bi1 = if has_bias { bias[c + 1u64] } else { 0.0f32 }
+        let bi2 = if has_bias { bias[c + 2u64] } else { 0.0f32 }
+        let bi3 = if has_bias { bias[c + 3u64] } else { 0.0f32 }
+        out[or0 + c] = fused_epilogue_write(t00, neg_azp_sb0, bz0, sa0, sc0, bi0, has_bias)
+        out[or0 + c + 1u64] = fused_epilogue_write(t01, neg_azp_sb1, bz1, sa0, sc1, bi1, has_bias)
+        out[or0 + c + 2u64] = fused_epilogue_write(t02, neg_azp_sb2, bz2, sa0, sc2, bi2, has_bias)
+        out[or0 + c + 3u64] = fused_epilogue_write(t03, neg_azp_sb3, bz3, sa0, sc3, bi3, has_bias)
+        out[or1 + c] = fused_epilogue_write(t10, neg_azp_sb0, bz0, sa1, sc0, bi0, has_bias)
+        out[or1 + c + 1u64] = fused_epilogue_write(t11, neg_azp_sb1, bz1, sa1, sc1, bi1, has_bias)
+        out[or1 + c + 2u64] = fused_epilogue_write(t12, neg_azp_sb2, bz2, sa1, sc2, bi2, has_bias)
+        out[or1 + c + 3u64] = fused_epilogue_write(t13, neg_azp_sb3, bz3, sa1, sc3, bi3, has_bias)
+        c += 4u64
+    }
+    if c < n {
+        packed_u8_block2_f32_col_tail(src, a_row0, k, sa0, sa1, packed_data, packed_sum_b, bzp, has_bzp, azp, scalar_scale, eff_scale, per_ch_scale, bias, has_bias, n, mut out, out_row0, c)
+    }
+}
+
+@overflow(wrap)
+priv fn widen_row_u8_to_i16(
+    src: [u8],
+    a_off: u64,
+    k: u64,
+    k16: u64,
+    has_tail: bool,
+    kz: i32,
+    mut dst: [i16],
+) -> i32 {
+    if k16 > k || dst.len() < k16 || a_off + k > src.len() { return 0i32 }
+    let s = src[a_off .. a_off + k]
+    let ones = std.simd.i16x16.splat(1i16)
+    let sacc = std.simd.i32x8.splat(0)
+    let pw: u64 = 0u64
+    while pw + 16u64 <= k16 {
+        let v = std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(s, pw))
+        std.simd.i16x16.store_slice(v, mut dst, pw)
+        sacc = std.simd.i32x8.wrapping_add(sacc, std.simd.i16x16.madd(v, ones))
+        pw += 16u64
+    }
+    let sa = std.simd.i32x8.reduce_add(sacc) - kz
+    if has_tail {
+        let pt = k16
+        while pt < k {
+            sa += s[pt].to_i32()
+            pt += 1u64
+        }
+    }
+    sa
+}
+
+@overflow(wrap)
+priv fn packed_u8_fused_rows_prewidened(
+    src: [u8],
+    xbuf_all: [i16],
+    sa_all: [i32],
+    rows: u64,
+    k: u64,
+    k16: u64,
+    has_tail: bool,
+    packed_data: [i8],
+    packed_sum_b: [i32],
+    bzp: [i32],
+    has_bzp: bool,
+    azp: i32,
+    a_scale: f32,
+    w_scale: [f32],
+    bias: [f32],
+    has_bias: bool,
+    n: u64,
+    mut out: [f32],
+) {
+    if rows == 0u64 || n == 0u64 { return }
+    let per_ch_scale = w_scale.len() == n
+    let scalar_scale = if per_ch_scale { a_scale } else { a_scale * w_scale[0] }
+    let a_scale_v = std.simd.f32x8.splat(a_scale)
+    provide { std.mem.Arena } {
+        let eff_scale = if per_ch_scale { std.slice.new<f32>(n, 0.0f32) } else { std.slice.new<f32>(0u64, 0.0f32) }
+        if per_ch_scale {
+            let si: u64 = 0u64
+            while si + 8u64 <= n {
+                let sv = std.simd.f32x8.mul(std.simd.f32x8.load_slice(w_scale, si), a_scale_v)
+                std.simd.f32x8.store_slice(sv, mut eff_scale, si)
+                si += 8u64
+            }
+            while si < n { eff_scale[si] = w_scale[si] * a_scale; si += 1u64 }
+        }
+        let r: u64 = 0u64
+        while r + 4u64 <= rows {
+            let x0 = xbuf_all[r * k16 .. (r + 1u64) * k16]
+            let x1 = xbuf_all[(r + 1u64) * k16 .. (r + 2u64) * k16]
+            let x2 = xbuf_all[(r + 2u64) * k16 .. (r + 3u64) * k16]
+            let x3 = xbuf_all[(r + 3u64) * k16 .. (r + 4u64) * k16]
+            packed_u8_block4_f32(src, r, k, k16, has_tail, x0, x1, x2, x3, sa_all[r], sa_all[r + 1u64], sa_all[r + 2u64], sa_all[r + 3u64], packed_data, packed_sum_b, bzp, has_bzp, azp, scalar_scale, eff_scale, per_ch_scale, bias, has_bias, n, mut out, r)
+            r += 4u64
+        }
+        if r + 2u64 <= rows {
+            let x0 = xbuf_all[r * k16 .. (r + 1u64) * k16]
+            let x1 = xbuf_all[(r + 1u64) * k16 .. (r + 2u64) * k16]
+            packed_u8_block2_f32(src, r, k, k16, has_tail, x0, x1, sa_all[r], sa_all[r + 1u64], packed_data, packed_sum_b, bzp, has_bzp, azp, scalar_scale, eff_scale, per_ch_scale, bias, has_bias, n, mut out, r)
+            r += 2u64
+        }
+        while r < rows {
+            packed_u8_row_f32(src, r, k, packed_data, packed_sum_b, bzp, has_bzp, azp, scalar_scale, eff_scale, per_ch_scale, bias, has_bias, n, mut out, r)
+            r += 1u64
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn packed_u8_fused_rows(
+    src: [u8],
+    a_row0: u64,
+    count: u64,
+    k: u64,
+    packed_data: [i8],
+    packed_sum_b: [i32],
+    bzp: [i32],
+    azp: i32,
+    a_scale: f32,
+    w_scale: [f32],
+    bias: [f32],
+    has_bias: bool,
+    n: u64,
+    mut out: [f32],
+) {
+    if count == 0u64 || n == 0u64 { return }
+    let k16 = k & ~15u64
+    let has_tail = k16 < k
+    let kz = k.to_i32() * azp
+    let has_bzp = bzp.len() == n
+    let per_ch_scale = w_scale.len() == n
+    let scalar_scale = if per_ch_scale { a_scale } else { a_scale * w_scale[0] }
+    let a_scale_v = std.simd.f32x8.splat(a_scale)
+    provide { std.mem.Arena } {
+        let xbuf0 = if count >= 2u64 { std.slice.new<i16>(k16, 0i16) } else { std.slice.new<i16>(0u64, 0i16) }
+        let xbuf1 = if count >= 2u64 { std.slice.new<i16>(k16, 0i16) } else { std.slice.new<i16>(0u64, 0i16) }
+        let xbuf2 = if count >= 4u64 { std.slice.new<i16>(k16, 0i16) } else { std.slice.new<i16>(0u64, 0i16) }
+        let xbuf3 = if count >= 4u64 { std.slice.new<i16>(k16, 0i16) } else { std.slice.new<i16>(0u64, 0i16) }
+        let eff_scale = if per_ch_scale { std.slice.new<f32>(n, 0.0f32) } else { std.slice.new<f32>(0u64, 0.0f32) }
+        if per_ch_scale {
+            let si: u64 = 0u64
+            while si + 8u64 <= n {
+                let sv = std.simd.f32x8.mul(std.simd.f32x8.load_slice(w_scale, si), a_scale_v)
+                std.simd.f32x8.store_slice(sv, mut eff_scale, si)
+                si += 8u64
+            }
+            while si < n { eff_scale[si] = w_scale[si] * a_scale; si += 1u64 }
+        }
+        let r: u64 = 0u64
+        let ones = std.simd.i16x16.splat(1i16)
+        while r + 4u64 <= count {
+            let a0 = (a_row0 + r) * k
+            let a1 = a0 + k
+            let a2 = a1 + k
+            let a3 = a2 + k
+            let s0 = src[a0 .. a0 + k]
+            let s1 = src[a1 .. a1 + k]
+            let s2 = src[a2 .. a2 + k]
+            let s3 = src[a3 .. a3 + k]
+            let sacc0 = std.simd.i32x8.splat(0)
+            let sacc1 = std.simd.i32x8.splat(0)
+            let sacc2 = std.simd.i32x8.splat(0)
+            let sacc3 = std.simd.i32x8.splat(0)
+            let pw: u64 = 0u64
+            if k16 <= k && xbuf0.len() >= k16 && xbuf1.len() >= k16 && xbuf2.len() >= k16 && xbuf3.len() >= k16 {
+                while pw + 16u64 <= k16 {
+                    let v0 = std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(s0, pw))
+                    let v1 = std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(s1, pw))
+                    let v2 = std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(s2, pw))
+                    let v3 = std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(s3, pw))
+                    std.simd.i16x16.store_slice(v0, mut xbuf0, pw)
+                    std.simd.i16x16.store_slice(v1, mut xbuf1, pw)
+                    std.simd.i16x16.store_slice(v2, mut xbuf2, pw)
+                    std.simd.i16x16.store_slice(v3, mut xbuf3, pw)
+                    sacc0 = std.simd.i32x8.wrapping_add(sacc0, std.simd.i16x16.madd(v0, ones))
+                    sacc1 = std.simd.i32x8.wrapping_add(sacc1, std.simd.i16x16.madd(v1, ones))
+                    sacc2 = std.simd.i32x8.wrapping_add(sacc2, std.simd.i16x16.madd(v2, ones))
+                    sacc3 = std.simd.i32x8.wrapping_add(sacc3, std.simd.i16x16.madd(v3, ones))
+                    pw += 16u64
+                }
+            }
+            let sa0 = std.simd.i32x8.reduce_add(sacc0) - kz
+            let sa1 = std.simd.i32x8.reduce_add(sacc1) - kz
+            let sa2 = std.simd.i32x8.reduce_add(sacc2) - kz
+            let sa3 = std.simd.i32x8.reduce_add(sacc3) - kz
+            if has_tail {
+                let pt = k16
+                while pt < k {
+                    sa0 += s0[pt].to_i32()
+                    sa1 += s1[pt].to_i32()
+                    sa2 += s2[pt].to_i32()
+                    sa3 += s3[pt].to_i32()
+                    pt += 1u64
+                }
+            }
+            packed_u8_block4_f32(src, a_row0 + r, k, k16, has_tail, xbuf0, xbuf1, xbuf2, xbuf3, sa0, sa1, sa2, sa3, packed_data, packed_sum_b, bzp, has_bzp, azp, scalar_scale, eff_scale, per_ch_scale, bias, has_bias, n, mut out, r)
+            r += 4u64
+        }
+        if r + 2u64 <= count {
+            let sa0 = widen_row_u8_to_i16(src, (a_row0 + r) * k, k, k16, has_tail, kz, mut xbuf0)
+            let sa1 = widen_row_u8_to_i16(src, (a_row0 + r + 1u64) * k, k, k16, has_tail, kz, mut xbuf1)
+            packed_u8_block2_f32(src, a_row0 + r, k, k16, has_tail, xbuf0, xbuf1, sa0, sa1, packed_data, packed_sum_b, bzp, has_bzp, azp, scalar_scale, eff_scale, per_ch_scale, bias, has_bias, n, mut out, r)
+            r += 2u64
+        }
+        while r < count {
+            packed_u8_row_f32(src, a_row0 + r, k, packed_data, packed_sum_b, bzp, has_bzp, azp, scalar_scale, eff_scale, per_ch_scale, bias, has_bias, n, mut out, r)
+            r += 1u64
+        }
+    }
+}
+
+pub fn matmul_integer_fused_f32_serial(
+    a: bonnx_core.Tensor,
+    azp: i32,
+    a_scale: f32,
+    w_scale: [f32],
+    bzp: [i32],
+    bias: [f32],
+    has_bias: bool,
+    packed: PackedI8,
+) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    matmul_integer_fused_f32_serial_into(a, azp, a_scale, w_scale, bzp, bias, has_bias, packed, Vec.new<f32>())?
+}
+
+pub fn matmul_integer_fused_f32_serial_into(
+    a: bonnx_core.Tensor,
+    azp: i32,
+    a_scale: f32,
+    w_scale: [f32],
+    bzp: [i32],
+    bias: [f32],
+    has_bias: bool,
+    packed: PackedI8,
+    move buf: Vec<f32>,
+) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    if a.rank() == 0u64 { fail Error.InvalidNode { what: "fused quant linear A needs rank >= 1" } }
+    let ar = a.rank()
+    let ad = a.shape.dims()
+    let k = ad[ar - 1u64]
+    let n = packed.n
+    if k != packed.k { fail Error.InvalidNode { what: "fused quant linear inner dim mismatch" } }
+    let rows: u64 = 1u64
+    let out_dims: Vec<u64> = Vec.with_capacity(ar)
+    for i in 0..ar {
+        if i + 1u64 < ar { rows *= ad[i]; out_dims.push(ad[i]) }
+        else { out_dims.push(n) }
+    }
+    let out_shape = bonnx_core.Shape.new(out_dims)
+    let need = rows * n
+    let out: Vec<f32> = if buf.len() == need { buf } else { Vec.filled(need, 0.0f32) }
+    let av = a.u8_view() ?? fail Error.UnsupportedDType { dtype: a.dtype().to_onnx() }
+    packed_u8_fused_rows(av, 0u64, rows, k, packed.data.view_of(), packed.sum_b.view_of(), bzp, azp, a_scale, w_scale, bias, has_bias, n, mut out.view_of_mut())
+    bonnx_core.Tensor.f32(out_shape, out)?
+}
+
+pub fn matmul_integer_fused_f32(
+    a: bonnx_core.Tensor,
+    azp: i32,
+    a_scale: f32,
+    w_scale: [f32],
+    bzp: [i32],
+    bias: [f32],
+    has_bias: bool,
+    packed: PackedI8,
+) -> bonnx_core.Tensor needs { std.tasks.Tasks } fails { Error, bonnx_core.Error } {
+    matmul_integer_fused_f32_into(a, azp, a_scale, w_scale, bzp, bias, has_bias, packed, Vec.new<f32>())?
+}
+
+pub fn matmul_integer_fused_f32_into(
+    a: bonnx_core.Tensor,
+    azp: i32,
+    a_scale: f32,
+    w_scale: [f32],
+    bzp: [i32],
+    bias: [f32],
+    has_bias: bool,
+    packed: PackedI8,
+    move buf: Vec<f32>,
+) -> bonnx_core.Tensor needs { std.tasks.Tasks } fails { Error, bonnx_core.Error } {
+    if a.rank() == 0u64 { fail Error.InvalidNode { what: "fused quant linear A needs rank >= 1" } }
+    let ar = a.rank()
+    let ad = a.shape.dims()
+    let k = ad[ar - 1u64]
+    let n = packed.n
+    if k != packed.k { fail Error.InvalidNode { what: "fused quant linear inner dim mismatch" } }
+    let rows: u64 = 1u64
+    let out_dims: Vec<u64> = Vec.with_capacity(ar)
+    for i in 0..ar {
+        if i + 1u64 < ar { rows *= ad[i]; out_dims.push(ad[i]) }
+        else { out_dims.push(n) }
+    }
+    let out_shape = bonnx_core.Shape.new(out_dims)
+    let need = rows * n
+    let out: Vec<f32> = if buf.len() == need { buf } else { Vec.filled(need, 0.0f32) }
+    let av = a.u8_view() ?? fail Error.UnsupportedDType { dtype: a.dtype().to_onnx() }
+    let work = rows * k * n
+    let width = std.tasks.Tasks.width()
+    if width > 1u64 && rows >= width * 2u64 && n >= 16u64 && k > 0u64 && work >= 2_000_000u64 {
+        let rows_per = ((rows + width - 1u64) / width + 1u64) & ~1u64
+        let chunk_len = rows_per * n
+        std.tasks.par_for_chunks_mut<f32>(mut out.view_of_mut(), chunk_len, { chunk_idx: u64, mut part: [f32] => {
+            let row0 = chunk_idx * rows_per
+            if row0 < rows {
+                let count = std.num.min(rows_per, rows - row0)
+                packed_u8_fused_rows(av, row0, count, k, packed.data.view_of(), packed.sum_b.view_of(), bzp, azp, a_scale, w_scale, bias, has_bias, n, mut part)
+            }
+        } })
+    } else {
+        packed_u8_fused_rows(av, 0u64, rows, k, packed.data.view_of(), packed.sum_b.view_of(), bzp, azp, a_scale, w_scale, bias, has_bias, n, mut out.view_of_mut())
+    }
+    bonnx_core.Tensor.f32(out_shape, out)?
+}

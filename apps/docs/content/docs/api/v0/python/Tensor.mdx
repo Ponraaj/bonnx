@@ -1,0 +1,435 @@
+---
+title: "Tensor"
+---
+
+First-class dense row-major tensor passed to or returned from `Session.run`.
+
+## Attributes
+
+<PyAttributes>
+  <PyAttribute name="__slots__" value="('dtype', 'shape', 'data')" />
+
+  <PyAttribute name="dtype" type="str" value="dtype" />
+
+  <PyAttribute name="shape" type="Tuple[int, ...]" value="tuple(int(d) for d in shape)" />
+
+  <PyAttribute name="data" type="Any" value="data" />
+
+  <PyAttribute name="size" type="int" />
+</PyAttributes>
+
+## Functions
+
+<PyFunction name="__init__" type="(dtype, shape, data) -> None" kind="constructor">
+  <PySourceCode>
+    ```python
+    def __init__(self, dtype: str, shape: Sequence[int], data: Any) -> None:
+        if dtype not in DTYPE_CODES:
+            raise ValueError(f"unsupported tensor dtype: {dtype!r}")
+        self.dtype = dtype
+        self.shape = tuple(int(d) for d in shape)
+        self.data = data
+    ```
+  </PySourceCode>
+
+  <div>
+    <PyParameter name="dtype" type="str" />
+
+    <PyParameter name="shape" type="Sequence[int]" />
+
+    <PyParameter name="data" type="Any" />
+  </div>
+
+  <PyFunctionReturn type="None" />
+</PyFunction>
+
+<PyFunction name="tolist" type="() -> List[Any]">
+  <PySourceCode>
+    ```python
+    def tolist(self) -> List[Any]:
+        if isinstance(self.data, array.array):
+            if self.dtype == "bool":
+                return [bool(x) for x in self.data]
+            return self.data.tolist()
+        if isinstance(self.data, (bytes, bytearray)):
+            return [bool(x) for x in self.data] if self.dtype == "bool" else list(self.data)
+        return list(self.data)
+    ```
+  </PySourceCode>
+
+  <PyFunctionReturn type="typing.List[typing.Any]" />
+</PyFunction>
+
+<PyFunction name="to_numpy" type="() -> Any">
+  Convert to a NumPy ndarray (requires optional `numpy` package).
+
+  <PySourceCode>
+    ```python
+    def to_numpy(self) -> Any:
+        """Convert to a NumPy ndarray (requires optional `numpy` package)."""
+        import numpy as np  # type: ignore[import-not-found]
+        np_map = {
+            "f32": np.float32, "f64": np.float64, "i64": np.int64, "u64": np.uint64,
+            "i32": np.int32, "u32": np.uint32, "i16": np.int16, "u16": np.uint16,
+            "i8": np.int8, "u8": np.uint8, "bool": np.bool_, "f16": np.float16,
+        }
+        if self.dtype == "string":
+            return np.array(self.tolist(), dtype=object).reshape(self.shape)
+        if self.dtype in np_map:
+            return np.asarray(self.data, dtype=np_map[self.dtype]).reshape(self.shape)
+        return np.asarray(self.data).reshape(self.shape)
+    ```
+  </PySourceCode>
+
+  <PyFunctionReturn type="typing.Any" />
+</PyFunction>
+
+<PyFunction name="f32" type="(data, shape) -> Tensor">
+  <PySourceCode>
+    ```python
+    @classmethod
+    def f32(cls, data: Sequence[float], shape: Sequence[int]) -> Tensor:
+        return cls("f32", shape, array.array("f", data))
+    ```
+  </PySourceCode>
+
+  <div>
+    <PyParameter name="data" type="Sequence[float]" />
+
+    <PyParameter name="shape" type="Sequence[int]" />
+  </div>
+
+  <PyFunctionReturn type="bonnx.Tensor" />
+</PyFunction>
+
+<PyFunction name="f64" type="(data, shape) -> Tensor">
+  <PySourceCode>
+    ```python
+    @classmethod
+    def f64(cls, data: Sequence[float], shape: Sequence[int]) -> Tensor:
+        return cls("f64", shape, array.array("d", data))
+    ```
+  </PySourceCode>
+
+  <div>
+    <PyParameter name="data" type="Sequence[float]" />
+
+    <PyParameter name="shape" type="Sequence[int]" />
+  </div>
+
+  <PyFunctionReturn type="bonnx.Tensor" />
+</PyFunction>
+
+<PyFunction name="i64" type="(data, shape) -> Tensor">
+  <PySourceCode>
+    ```python
+    @classmethod
+    def i64(cls, data: Sequence[int], shape: Sequence[int]) -> Tensor:
+        return cls("i64", shape, array.array("q", data))
+    ```
+  </PySourceCode>
+
+  <div>
+    <PyParameter name="data" type="Sequence[int]" />
+
+    <PyParameter name="shape" type="Sequence[int]" />
+  </div>
+
+  <PyFunctionReturn type="bonnx.Tensor" />
+</PyFunction>
+
+<PyFunction name="i32" type="(data, shape) -> Tensor">
+  <PySourceCode>
+    ```python
+    @classmethod
+    def i32(cls, data: Sequence[int], shape: Sequence[int]) -> Tensor:
+        return cls("i32", shape, array.array("i", data))
+    ```
+  </PySourceCode>
+
+  <div>
+    <PyParameter name="data" type="Sequence[int]" />
+
+    <PyParameter name="shape" type="Sequence[int]" />
+  </div>
+
+  <PyFunctionReturn type="bonnx.Tensor" />
+</PyFunction>
+
+<PyFunction name="f16" type="(data, shape) -> Tensor">
+  Create an IEEE FP16 tensor from raw uint16 code units or little-endian bytes.
+
+  <PySourceCode>
+    ```python
+    @classmethod
+    def f16(cls, data: Union[bytes, bytearray, Sequence[int]], shape: Sequence[int]) -> Tensor:
+        """Create an IEEE FP16 tensor from raw uint16 code units or little-endian bytes."""
+        return cls("f16", shape, data if isinstance(data, (bytes, bytearray)) else array.array("H", data))
+    ```
+  </PySourceCode>
+
+  <div>
+    <PyParameter name="data" type="Union[bytes, bytearray, Sequence[int]]" />
+
+    <PyParameter name="shape" type="Sequence[int]" />
+  </div>
+
+  <PyFunctionReturn type="bonnx.Tensor" />
+</PyFunction>
+
+<PyFunction name="bf16" type="(data, shape) -> Tensor">
+  Create a bfloat16 tensor from raw uint16 code units or little-endian bytes.
+
+  <PySourceCode>
+    ```python
+    @classmethod
+    def bf16(cls, data: Union[bytes, bytearray, Sequence[int]], shape: Sequence[int]) -> Tensor:
+        """Create a bfloat16 tensor from raw uint16 code units or little-endian bytes."""
+        return cls("bf16", shape, data if isinstance(data, (bytes, bytearray)) else array.array("H", data))
+    ```
+  </PySourceCode>
+
+  <div>
+    <PyParameter name="data" type="Union[bytes, bytearray, Sequence[int]]" />
+
+    <PyParameter name="shape" type="Sequence[int]" />
+  </div>
+
+  <PyFunctionReturn type="bonnx.Tensor" />
+</PyFunction>
+
+<PyFunction name="i16" type="(data, shape) -> Tensor">
+  <PySourceCode>
+    ```python
+    @classmethod
+    def i16(cls, data: Sequence[int], shape: Sequence[int]) -> Tensor:
+        return cls("i16", shape, array.array("h", data))
+    ```
+  </PySourceCode>
+
+  <div>
+    <PyParameter name="data" type="Sequence[int]" />
+
+    <PyParameter name="shape" type="Sequence[int]" />
+  </div>
+
+  <PyFunctionReturn type="bonnx.Tensor" />
+</PyFunction>
+
+<PyFunction name="u16" type="(data, shape) -> Tensor">
+  <PySourceCode>
+    ```python
+    @classmethod
+    def u16(cls, data: Sequence[int], shape: Sequence[int]) -> Tensor:
+        return cls("u16", shape, array.array("H", data))
+    ```
+  </PySourceCode>
+
+  <div>
+    <PyParameter name="data" type="Sequence[int]" />
+
+    <PyParameter name="shape" type="Sequence[int]" />
+  </div>
+
+  <PyFunctionReturn type="bonnx.Tensor" />
+</PyFunction>
+
+<PyFunction name="u32" type="(data, shape) -> Tensor">
+  <PySourceCode>
+    ```python
+    @classmethod
+    def u32(cls, data: Sequence[int], shape: Sequence[int]) -> Tensor:
+        return cls("u32", shape, array.array("I", data))
+    ```
+  </PySourceCode>
+
+  <div>
+    <PyParameter name="data" type="Sequence[int]" />
+
+    <PyParameter name="shape" type="Sequence[int]" />
+  </div>
+
+  <PyFunctionReturn type="bonnx.Tensor" />
+</PyFunction>
+
+<PyFunction name="u64" type="(data, shape) -> Tensor">
+  <PySourceCode>
+    ```python
+    @classmethod
+    def u64(cls, data: Sequence[int], shape: Sequence[int]) -> Tensor:
+        return cls("u64", shape, array.array("Q", data))
+    ```
+  </PySourceCode>
+
+  <div>
+    <PyParameter name="data" type="Sequence[int]" />
+
+    <PyParameter name="shape" type="Sequence[int]" />
+  </div>
+
+  <PyFunctionReturn type="bonnx.Tensor" />
+</PyFunction>
+
+<PyFunction name="i8" type="(data, shape) -> Tensor">
+  <PySourceCode>
+    ```python
+    @classmethod
+    def i8(cls, data: Sequence[int], shape: Sequence[int]) -> Tensor:
+        return cls("i8", shape, array.array("b", data))
+    ```
+  </PySourceCode>
+
+  <div>
+    <PyParameter name="data" type="Sequence[int]" />
+
+    <PyParameter name="shape" type="Sequence[int]" />
+  </div>
+
+  <PyFunctionReturn type="bonnx.Tensor" />
+</PyFunction>
+
+<PyFunction name="u8" type="(data, shape) -> Tensor">
+  <PySourceCode>
+    ```python
+    @classmethod
+    def u8(cls, data: Union[bytes, bytearray, Sequence[int]], shape: Sequence[int]) -> Tensor:
+        return cls("u8", shape, data if isinstance(data, (bytes, bytearray)) else bytes(data))
+    ```
+  </PySourceCode>
+
+  <div>
+    <PyParameter name="data" type="Union[bytes, bytearray, Sequence[int]]" />
+
+    <PyParameter name="shape" type="Sequence[int]" />
+  </div>
+
+  <PyFunctionReturn type="bonnx.Tensor" />
+</PyFunction>
+
+<PyFunction name="bool" type="(data, shape) -> Tensor">
+  <PySourceCode>
+    ```python
+    @classmethod
+    def bool(cls, data: Sequence[bool], shape: Sequence[int]) -> Tensor:
+        return cls("bool", shape, bytes(1 if v else 0 for v in data))
+    ```
+  </PySourceCode>
+
+  <div>
+    <PyParameter name="data" type="Sequence[bool]" />
+
+    <PyParameter name="shape" type="Sequence[int]" />
+  </div>
+
+  <PyFunctionReturn type="bonnx.Tensor" />
+</PyFunction>
+
+<PyFunction name="string" type="(data, shape) -> Tensor">
+  <PySourceCode>
+    ```python
+    @classmethod
+    def string(cls, data: Sequence[str], shape: Sequence[int]) -> Tensor:
+        return cls("string", shape, list(data))
+    ```
+  </PySourceCode>
+
+  <div>
+    <PyParameter name="data" type="Sequence[str]" />
+
+    <PyParameter name="shape" type="Sequence[int]" />
+  </div>
+
+  <PyFunctionReturn type="bonnx.Tensor" />
+</PyFunction>
+
+<PyFunction name="empty" type="(dtype, shape) -> Tensor">
+  Allocate a zero-initialized tensor for any supported ONNX dtype and shape.
+
+  <PySourceCode>
+    ```python
+    @classmethod
+    def empty(cls, dtype: str, shape: Sequence[int]) -> Tensor:
+        """Allocate a zero-initialized tensor for any supported ONNX dtype and shape."""
+        if dtype not in DTYPE_CODES:
+            raise ValueError(f"unsupported tensor dtype: {dtype!r}")
+        dims: List[int] = []
+        size = 1
+        for d in shape:
+            di = int(d)
+            if di < 0:
+                raise ValueError(f"Tensor.empty: invalid dimension {d!r}")
+            dims.append(di)
+            size *= di
+        if dtype == "string":
+            return cls(dtype, dims, [""] * size)
+        if dtype in _BYTE_DTYPES:
+            return cls(dtype, dims, bytes(size))
+        elem_count = size * 2 if dtype in ("complex64", "complex128") else size
+        tc = _ARRAY_TYPECODE[dtype]
+        itemsize = array.array(tc).itemsize
+        arr = array.array(tc)
+        arr.frombytes(bytes(elem_count * itemsize))
+        return cls(dtype, dims, arr)
+    ```
+  </PySourceCode>
+
+  <div>
+    <PyParameter name="dtype" type="str" />
+
+    <PyParameter name="shape" type="Sequence[int]" />
+  </div>
+
+  <PyFunctionReturn type="bonnx.Tensor" />
+</PyFunction>
+
+<PyFunction name="from_numpy" type="(arr) -> Tensor">
+  Create a Tensor from a NumPy ndarray (requires optional `numpy` package).
+
+  <PySourceCode>
+    ```python
+    @classmethod
+    def from_numpy(cls, arr: Any) -> Tensor:
+        """Create a Tensor from a NumPy ndarray (requires optional `numpy` package)."""
+        import numpy as np  # type: ignore[import-not-found]
+        a = np.ascontiguousarray(arr)
+        np_map = {
+            np.dtype("float32"): "f32", np.dtype("float64"): "f64",
+            np.dtype("int64"): "i64", np.dtype("uint64"): "u64",
+            np.dtype("int32"): "i32", np.dtype("uint32"): "u32",
+            np.dtype("int16"): "i16", np.dtype("uint16"): "u16",
+            np.dtype("int8"): "i8", np.dtype("uint8"): "u8",
+            np.dtype("bool"): "bool", np.dtype("float16"): "f16",
+            np.dtype("complex64"): "complex64", np.dtype("complex128"): "complex128",
+        }
+        if a.dtype in np_map:
+            dt = np_map[a.dtype]
+            if dt in _BYTE_DTYPES:
+                return cls(dt, a.shape, a.tobytes())
+            if dt == "f16":
+                return cls("f16", a.shape, a.tobytes())
+            out = array.array(_ARRAY_TYPECODE[dt])
+            out.frombytes(a.tobytes())
+            return cls(dt, a.shape, out)
+        if a.dtype.kind in ("U", "S", "O"):
+            return cls("string", a.shape, [str(x) for x in a.ravel().tolist()])
+        raise TypeError(f"unsupported NumPy dtype: {a.dtype!r}")
+    ```
+  </PySourceCode>
+
+  <div>
+    <PyParameter name="arr" type="Any" />
+  </div>
+
+  <PyFunctionReturn type="bonnx.Tensor" />
+</PyFunction>
+
+<PyFunction name="__repr__" type="() -> str">
+  <PySourceCode>
+    ```python
+    def __repr__(self) -> str:
+        return f"Tensor(dtype={self.dtype!r}, shape={self.shape!r}, size={self.size})"
+    ```
+  </PySourceCode>
+
+  <PyFunctionReturn type="str" />
+</PyFunction>

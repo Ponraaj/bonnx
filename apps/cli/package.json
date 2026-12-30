@@ -1,0 +1,48 @@
+{
+  "name": "@ponraaj/bonnx",
+  "version": "0.1.0",
+  "private": false,
+  "description": "Pure-Blood ONNX runtime, protobuf codec, tokenizer suite, and CLI.",
+  "license": "MIT",
+  "keywords": [
+    "onnx",
+    "embeddings",
+    "reranker",
+    "cli",
+    "wasm",
+    "blood",
+    "bonnx"
+  ],
+  "homepage": "https://bonnx.ponraaj.com",
+  "bugs": {
+    "url": "https://github.com/Ponraaj/bonnx/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Ponraaj/bonnx.git",
+    "directory": "apps/cli"
+  },
+  "bin": {
+    "bonnx": "./bin/bonnx"
+  },
+  "files": [
+    "bin/bonnx",
+    "postinstall.mjs",
+    "README.md"
+  ],
+  "type": "module",
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "postinstall": "node ./postinstall.mjs"
+  },
+  "optionalDependencies": {
+    "@ponraaj/bonnx-darwin-arm64": "0.1.0",
+    "@ponraaj/bonnx-linux-arm64": "0.1.0",
+    "@ponraaj/bonnx-linux-x64": "0.1.0"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

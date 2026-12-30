@@ -1,0 +1,18 @@
+Workspace {
+    members: [
+        "packages/core",
+        "packages/model",
+        "packages/tools",
+        "packages/wordpiece",
+        "packages/tokenizers",
+        "packages/engine",
+        "packages/runtime",
+        "packages/pipelines",
+        "packages/cache",
+        "packages/embed",
+        "packages/embed_cli",
+        "packages/lib",
+        "packages/cli",
+        "packages/bench",
+    ]
+}

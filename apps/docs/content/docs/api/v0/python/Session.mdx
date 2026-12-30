@@ -1,0 +1,369 @@
+---
+title: "Session"
+---
+
+Generic session capable of running ANY supported ONNX model (context-manager safe).
+
+## Attributes
+
+<PyAttributes>
+  <PyAttribute name="inputs" type="List[TensorInfo]" value="[_normalize_tensor_info(x) for x in self._read_meta(lib.bonnx_session_inputs_json, 'inputs')]" />
+
+  <PyAttribute name="outputs" type="List[TensorInfo]" value="[_normalize_tensor_info(x) for x in self._read_meta(lib.bonnx_session_outputs_json, 'outputs')]" />
+
+  <PyAttribute name="metadata" type="ModelMetadata" value="_normalize_model_metadata(self._read_meta_obj(lib.bonnx_session_metadata_json, 'metadata'))" />
+
+  <PyAttribute name="input_names" type="List[str]">
+    Declared graph input names in model order.
+  </PyAttribute>
+
+  <PyAttribute name="output_names" type="List[str]">
+    Declared graph output names in model order.
+  </PyAttribute>
+</PyAttributes>
+
+## Functions
+
+<PyFunction name="__init__" type="(lib, handle) -> None" kind="constructor">
+  <PySourceCode>
+    ```python
+    def __init__(self, lib: ctypes.CDLL, handle: int) -> None:
+        self._lib = lib
+        self._handle = handle
+        self._closed = False
+        self.inputs = [_normalize_tensor_info(x) for x in self._read_meta(lib.bonnx_session_inputs_json, "inputs")]
+        self.outputs = [_normalize_tensor_info(x) for x in self._read_meta(lib.bonnx_session_outputs_json, "outputs")]
+        self.metadata = _normalize_model_metadata(self._read_meta_obj(lib.bonnx_session_metadata_json, "metadata"))
+    ```
+  </PySourceCode>
+
+  <div>
+    <PyParameter name="lib" type="ctypes.CDLL" />
+
+    <PyParameter name="handle" type="int" />
+  </div>
+
+  <PyFunctionReturn type="None" />
+</PyFunction>
+
+<PyFunction name="_read_meta_obj" type="(fn, label) -> Dict[str, Any]">
+  <PySourceCode>
+    ```python
+    def _read_meta_obj(self, fn: Callable[..., int], label: str) -> Dict[str, Any]:
+        cap = 4096
+        while True:
+            buf = ctypes.create_string_buffer(cap)
+            rc = int(fn(self._handle, buf, cap))
+            if rc == -2 and cap < 4 * 1024 * 1024:
+                cap *= 2
+                continue
+            if rc < 0:
+                raise BonnxError(rc, label)
+            return json.loads(buf.raw[:rc].decode("utf-8"))
+    ```
+  </PySourceCode>
+
+  <div>
+    <PyParameter name="fn" type="Callable[..., int]" />
+
+    <PyParameter name="label" type="str" />
+  </div>
+
+  <PyFunctionReturn type="typing.Dict[str, typing.Any]" />
+</PyFunction>
+
+<PyFunction name="_read_meta" type="(fn, label) -> List[Dict[str, Any]]">
+  <PySourceCode>
+    ```python
+    def _read_meta(self, fn: Callable[..., int], label: str) -> List[Dict[str, Any]]:
+        return cast(List[Dict[str, Any]], self._read_meta_obj(fn, label))
+    ```
+  </PySourceCode>
+
+  <div>
+    <PyParameter name="fn" type="Callable[..., int]" />
+
+    <PyParameter name="label" type="str" />
+  </div>
+
+  <PyFunctionReturn type="typing.List[typing.Dict[str, typing.Any]]" />
+</PyFunction>
+
+<PyFunction name="input" type="(name) -> Optional[TensorInfo]">
+  Look up a declared graph input by exact name.
+
+  <PySourceCode>
+    ```python
+    def input(self, name: str) -> Optional[TensorInfo]:
+        """Look up a declared graph input by exact name."""
+        for info in self.inputs:
+            if info["name"] == name:
+                return info
+        return None
+    ```
+  </PySourceCode>
+
+  <div>
+    <PyParameter name="name" type="str" />
+  </div>
+
+  <PyFunctionReturn type="typing.Optional[bonnx.TensorInfo]" />
+</PyFunction>
+
+<PyFunction name="output" type="(name) -> Optional[TensorInfo]">
+  Look up a declared graph output by exact name.
+
+  <PySourceCode>
+    ```python
+    def output(self, name: str) -> Optional[TensorInfo]:
+        """Look up a declared graph output by exact name."""
+        for info in self.outputs:
+            if info["name"] == name:
+                return info
+        return None
+    ```
+  </PySourceCode>
+
+  <div>
+    <PyParameter name="name" type="str" />
+  </div>
+
+  <PyFunctionReturn type="typing.Optional[bonnx.TensorInfo]" />
+</PyFunction>
+
+<PyFunction name="from_hub" type="(repo_id, *, revision='main', dtype='auto', model_file=None, subfolder=None, prefer_bundle=True, token=None, endpoint=None, cache_dir=None, headers=None, options=None, lib_path=None) -> Session">
+  Download any ONNX or `.bonnx` model from Hugging Face Hub and open a generic session.
+
+  <PySourceCode>
+    ```python
+    @classmethod
+    def from_hub(
+        cls,
+        repo_id: str,
+        *,
+        revision: str = "main",
+        dtype: HubDType = "auto",
+        model_file: Optional[str] = None,
+        subfolder: Optional[str] = None,
+        prefer_bundle: bool = True,
+        token: Optional[str] = None,
+        endpoint: Optional[str] = None,
+        cache_dir: Optional[PathLike] = None,
+        headers: Optional[Mapping[str, str]] = None,
+        options: Optional[SessionOptions] = None,
+        lib_path: Optional[PathLike] = None,
+    ) -> Session:
+        """Download any ONNX or `.bonnx` model from Hugging Face Hub and open a generic session."""
+        hf = load_from_hub(
+            repo_id,
+            revision=revision,
+            dtype=dtype,
+            model_file=model_file,
+            subfolder=subfolder,
+            prefer_bundle=prefer_bundle,
+            include_tokenizer=False,
+            token=token,
+            endpoint=endpoint,
+            cache_dir=cache_dir,
+            headers=headers,
+        )
+        return cls.open(hf["model"], external=hf.get("external"), options=options, lib_path=lib_path)
+    ```
+  </PySourceCode>
+
+  <div>
+    <PyParameter name="repo_id" type="str" />
+
+    <PyParameter name="revision" type="str" value="'main'" />
+
+    <PyParameter name="dtype" type="HubDType" value="'auto'" />
+
+    <PyParameter name="model_file" type="Optional[str]" value="None" />
+
+    <PyParameter name="subfolder" type="Optional[str]" value="None" />
+
+    <PyParameter name="prefer_bundle" type="bool" value="True" />
+
+    <PyParameter name="token" type="Optional[str]" value="None" />
+
+    <PyParameter name="endpoint" type="Optional[str]" value="None" />
+
+    <PyParameter name="cache_dir" type="Optional[PathLike]" value="None" />
+
+    <PyParameter name="headers" type="Optional[Mapping[str, str]]" value="None" />
+
+    <PyParameter name="options" type="Optional[SessionOptions]" value="None" />
+
+    <PyParameter name="lib_path" type="Optional[PathLike]" value="None" />
+  </div>
+
+  <PyFunctionReturn type="bonnx.Session" />
+</PyFunction>
+
+<PyFunction name="open" type="(source, *, external=None, options=None, lib_path=None) -> Session">
+  Open any `.onnx` / `.onnx.gz` / `.onnx.zst` / `.bonnx` model.
+
+  <PySourceCode>
+    ```python
+    @classmethod
+    def open(
+        cls,
+        source: BytesOrPath,
+        *,
+        external: Optional[ExternalWeightsInput] = None,
+        options: Optional[SessionOptions] = None,
+        lib_path: Optional[PathLike] = None,
+    ) -> Session:
+        """Open any `.onnx` / `.onnx.gz` / `.onnx.zst` / `.bonnx` model."""
+        lib = _load_lib(lib_path)
+        data = _read_bytes(source)
+        blobs = _normalize_external_weights(external)
+        if len(blobs) > 1:
+            pack = encode_external_pack(blobs)
+            h = int(lib.bonnx_session_open_external_pack(data, len(data), pack, len(pack)))
+        elif len(blobs) == 1:
+            nb = blobs[0][0].encode("utf-8")
+            eb = blobs[0][1]
+            h = int(lib.bonnx_session_open_external(data, len(data), nb, len(nb), eb, len(eb)))
+        elif data[:4] == b"BONX":
+            h = int(lib.bonnx_session_open_bundle(data, len(data)))
+        else:
+            h = int(lib.bonnx_session_open(data, len(data)))
+        if h == 0:
+            raise BonnxError(-3, "Session.open")
+        if options is not None:
+            cfg = json.dumps({"parallel": options.execution_mode == "parallel"}).encode("utf-8")
+            rc = int(lib.bonnx_session_set_options(h, cfg, len(cfg)))
+            if rc < 0:
+                lib.bonnx_session_free(h)
+                raise BonnxError(rc, "Session.open(set_options)")
+        return cls(lib, h)
+    ```
+  </PySourceCode>
+
+  <div>
+    <PyParameter name="source" type="BytesOrPath" />
+
+    <PyParameter name="external" type="Optional[ExternalWeightsInput]" value="None" />
+
+    <PyParameter name="options" type="Optional[SessionOptions]" value="None" />
+
+    <PyParameter name="lib_path" type="Optional[PathLike]" value="None" />
+  </div>
+
+  <PyFunctionReturn type="bonnx.Session" />
+</PyFunction>
+
+<PyFunction name="run" type="(inputs, outputs=None) -> Dict[str, Tensor]">
+  Run the model on arbitrary named dense tensors and return requested (or all) outputs.
+
+  <PySourceCode>
+    ```python
+    def run(
+        self,
+        inputs: Mapping[str, TensorInput],
+        outputs: Optional[Sequence[str]] = None,
+    ) -> Dict[str, Tensor]:
+        """Run the model on arbitrary named dense tensors and return requested (or all) outputs."""
+        if self._closed:
+            raise BonnxError(-8, "session is closed")
+        req = encode_tensor_pack(inputs)
+        if outputs:
+            name_bytes = encode_name_list(outputs)
+            out_len = int(self._lib.bonnx_session_run_outputs(self._handle, req, len(req), name_bytes, len(name_bytes)))
+        else:
+            out_len = int(self._lib.bonnx_session_run(self._handle, req, len(req)))
+        if out_len < 0:
+            raise BonnxError(out_len, "run")
+        buf = ctypes.create_string_buffer(max(1, out_len))
+        rc = int(self._lib.bonnx_session_read_output(self._handle, buf, out_len))
+        if rc < 0:
+            raise BonnxError(rc, "read_output")
+        return decode_tensor_pack(buf.raw[:rc])
+    ```
+  </PySourceCode>
+
+  <div>
+    <PyParameter name="inputs" type="Mapping[str, TensorInput]" />
+
+    <PyParameter name="outputs" type="Optional[Sequence[str]]" value="None" />
+  </div>
+
+  <PyFunctionReturn type="typing.Dict[str, bonnx.Tensor]" />
+</PyFunction>
+
+<PyFunction name="run_values" type="(inputs) -> Dict[str, Any]">
+  Run the model on tagged ONNX values (tensors, strings, sequences, optionals, maps).
+
+  <PySourceCode>
+    ```python
+    def run_values(self, inputs: Mapping[str, Any]) -> Dict[str, Any]:
+        """Run the model on tagged ONNX values (tensors, strings, sequences, optionals, maps)."""
+        if self._closed:
+            raise BonnxError(-8, "session is closed")
+        req = encode_value_pack(inputs)
+        out_len = int(self._lib.bonnx_session_run_values(self._handle, req, len(req)))
+        if out_len < 0:
+            raise BonnxError(out_len, "run_values")
+        buf = ctypes.create_string_buffer(max(1, out_len))
+        rc = int(self._lib.bonnx_session_read_output(self._handle, buf, out_len))
+        if rc < 0:
+            raise BonnxError(rc, "read_output")
+        return decode_value_pack(buf.raw[:rc])
+    ```
+  </PySourceCode>
+
+  <div>
+    <PyParameter name="inputs" type="Mapping[str, Any]" />
+  </div>
+
+  <PyFunctionReturn type="typing.Dict[str, typing.Any]" />
+</PyFunction>
+
+<PyFunction name="close" type="() -> None">
+  <PySourceCode>
+    ```python
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            self._lib.bonnx_session_free(self._handle)
+    ```
+  </PySourceCode>
+
+  <PyFunctionReturn type="None" />
+</PyFunction>
+
+<PyFunction name="__enter__" type="() -> Session">
+  <PySourceCode>
+    ```python
+    def __enter__(self) -> Session:
+        return self
+    ```
+  </PySourceCode>
+
+  <PyFunctionReturn type="bonnx.Session" />
+</PyFunction>
+
+<PyFunction name="__exit__" type="(exc_type, exc_val, exc_tb) -> None">
+  <PySourceCode>
+    ```python
+    def __exit__(
+        self,
+        exc_type: Optional[type[BaseException]],
+        exc_val: Optional[BaseException],
+        exc_tb: Optional[TracebackType],
+    ) -> None:
+        self.close()
+    ```
+  </PySourceCode>
+
+  <div>
+    <PyParameter name="exc_type" type="Optional[type[BaseException]]" />
+
+    <PyParameter name="exc_val" type="Optional[BaseException]" />
+
+    <PyParameter name="exc_tb" type="Optional[TracebackType]" />
+  </div>
+
+  <PyFunctionReturn type="None" />
+</PyFunction>

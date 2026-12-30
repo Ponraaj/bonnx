@@ -1,0 +1,77 @@
+namespace bonnx_engine
+
+/// A dense tensor of UTF-8/byte strings (ONNX TensorProto.STRING).
+@derive(Eq, Show)
+pub struct StringTensor {
+    pub shape: bonnx_core.Shape
+    pub data: Vec<Vec<u8>>
+}
+
+pub fn StringTensor.new(move shape: bonnx_core.Shape, move data: Vec<Vec<u8>>) -> StringTensor fails { Error } {
+    if (shape.numel() ?? 0u64) != data.len() {
+        fail Error.InvalidNode { what: "string tensor length does not match shape" }
+    }
+    StringTensor { shape, data }
+}
+
+/// Runtime value carried between nodes: dense tensors, string tensors,
+/// sequences, optionals and maps.
+pub enum Value {
+    Tensor(bonnx_core.Tensor)
+    Strings(StringTensor)
+    Sequence(Vec<Value>)
+    Optional(Option<Box<Value>>)
+    Map { keys: Vec<Value>, values: Vec<Value> }
+}
+
+pub fn StringTensor.scalar(bytes: [u8]) -> StringTensor {
+    let data: Vec<Vec<u8>> = [bytes.to_vec()]
+    StringTensor { shape: bonnx_core.Shape.scalar(), data }
+}
+
+pub fn Value.as_tensor(move v: Value) -> bonnx_core.Tensor fails { Error } {
+    match v {
+        .Tensor(t) => t,
+        .Optional(opt) => match opt {
+            .Some(inner) => Value.as_tensor(inner.take())?,
+            .None => fail Error.InvalidNode { what: "optional value is empty" },
+        },
+        _ => fail Error.InvalidNode { what: "expected a tensor value" },
+    }
+}
+
+pub fn Value.as_strings(move v: Value) -> StringTensor fails { Error } {
+    match v {
+        .Strings(s) => s,
+        _ => fail Error.InvalidNode { what: "expected a string tensor value" },
+    }
+}
+
+pub fn Value.as_sequence(move v: Value) -> Vec<Value> fails { Error } {
+    match v {
+        .Sequence(seq) => seq,
+        _ => fail Error.InvalidNode { what: "expected a sequence value" },
+    }
+}
+
+pub fn Value.as_optional(move v: Value) -> Option<Box<Value>> fails { Error } {
+    match v {
+        .Optional(opt) => opt,
+        _ => fail Error.InvalidNode { what: "expected an optional value" },
+    }
+}
+
+pub fn StringTensor.at(s: StringTensor, index: u64) -> str {
+    if index >= s.data.len() { return "" }
+    std.text.from_utf8_slice(s.data[index].view_of()) ?? ""
+}
+
+@inline
+pub fn string_from_bytes(bytes: [u8]) -> str {
+    std.text.from_utf8_slice(bytes) ?? ""
+}
+
+@inline
+pub fn bytes_from_str(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}

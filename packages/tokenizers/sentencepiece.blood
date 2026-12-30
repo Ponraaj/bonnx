@@ -1,0 +1,117 @@
+namespace bonnx_tokenizers
+
+/// Decode a binary SentencePiece `.model` (`ModelProto`) into a `Unigram`
+/// tokenizer using Blood's `pkg/proto`.
+///
+/// Field numbers follow upstream `sentencepiece_model.proto`:
+/// - `ModelProto.pieces` = 1 (`SentencePiece { 1: piece, 2: score, 3: type }`)
+/// - `ModelProto.trainer_spec` = 2 (`byte_fallback`=35, `unk_id`=40, `bos_id`=41, `eos_id`=42, `pad_id`=43)
+/// - `ModelProto.normalizer_spec` = 3 (`add_dummy_prefix`=5)
+pub fn Unigram.from_model_bytes(
+    data: [u8],
+    max_length: u64,
+) -> Unigram fails { bonnx_wordpiece.Error, proto.Error } {
+    let r = proto.Reader.new(data, proto.Options {})?
+    let vocab: Map<str, i64> = Map.new<str, i64>()
+    let scores: Map<str, f64> = Map.new<str, f64>()
+    let id_to_token: Map<i64, str> = Map.new<i64, str>()
+    let added: Map<str, i64> = Map.new<str, i64>()
+    let byte_fallback = false
+    let metaspace = true
+    let unk_id: i64 = 0i64
+    let pad_id: i64 = 0i64
+    let has_unk_override = false
+    let has_pad_override = false
+    let next_id: i64 = 0i64
+    let max_token_bytes: u64 = 0u64
+    let min_score = 0.0f64
+    let has_score = false
+
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => {
+                let pr = r.child(data, f)?
+                let piece: str = ""
+                let score = 0.0f64
+                let ptype: i32 = 1i32
+                while pr.next(data)? is .Some(pf) {
+                    match pf.number() {
+                        1 => piece = pr.string(data, pf)?,
+                        2 => score = pr.float(data, pf)?.to_f64(),
+                        3 => ptype = pr.enum_i32(data, pf)?,
+                        _ => (),
+                    }
+                }
+                let id = next_id
+                next_id += 1i64
+                if piece.len() > 0u64 {
+                    if !has_score || score < min_score {
+                        min_score = score
+                        has_score = true
+                    }
+                    if piece.len() > max_token_bytes { max_token_bytes = piece.len() }
+                    vocab.insert(piece.clone(), id)
+                    scores.insert(piece.clone(), score)
+                    id_to_token.insert(id, piece.clone())
+                    // CONTROL (3) or USER_DEFINED (4) match greedily as added tokens.
+                    if ptype == 3i32 || ptype == 4i32 {
+                        added.insert(piece.clone(), id)
+                    }
+                    // UNKNOWN (2)
+                    if ptype == 2i32 && !has_unk_override {
+                        unk_id = id
+                    }
+                    // BYTE (6)
+                    if ptype == 6i32 {
+                        byte_fallback = true
+                    }
+                }
+            },
+            2 => {
+                let tr = r.child(data, f)?
+                while tr.next(data)? is .Some(tf) {
+                    match tf.number() {
+                        35 => byte_fallback = tr.bool(data, tf)?,
+                        40 => { unk_id = tr.int32(data, tf)?.to_i64(); has_unk_override = true },
+                        43 => {
+                            let pid = tr.int32(data, tf)?.to_i64()
+                            if pid >= 0i64 { pad_id = pid; has_pad_override = true }
+                        },
+                        _ => (),
+                    }
+                }
+            },
+            3 => {
+                let nr = r.child(data, f)?
+                while nr.next(data)? is .Some(nf) {
+                    match nf.number() {
+                        5 => metaspace = nr.bool(data, nf)?,
+                        _ => (),
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+
+    if vocab.len() == 0u64 {
+        fail bonnx_wordpiece.Error.InvalidTokenizerJson { what: "SentencePiece .model contains no pieces" }
+    }
+    let unk_token = id_to_token.lookup(unk_id) ?? "<unk>"
+    if !has_pad_override { pad_id = unk_id }
+    Unigram {
+        vocab,
+        scores,
+        id_to_token,
+        added,
+        unk_id,
+        unk_token,
+        byte_fallback,
+        metaspace,
+        max_token_bytes: if max_token_bytes == 0u64 { 1u64 } else { max_token_bytes },
+        min_score: if has_score { min_score } else { -10.0f64 },
+        opts: UnigramConfig { max_length, pad_id },
+        prefix_special: Vec.new<(str, i64)>(),
+        suffix_special: Vec.new<(str, i64)>(),
+    }
+}

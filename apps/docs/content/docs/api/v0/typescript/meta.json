@@ -1,0 +1,13 @@
+{
+  "title": "TypeScript (v0)",
+  "defaultOpen": true,
+  "pagesIndex": "index",
+  "pages": [
+    "wasm",
+    "main",
+    "hub",
+    "worker",
+    "pipelines",
+    "pack"
+  ]
+}

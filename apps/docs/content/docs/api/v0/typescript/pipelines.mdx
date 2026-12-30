@@ -1,0 +1,221 @@
+---
+title: "Pipelines (@ponraaj/bonnx-sdk/pipelines)"
+description: "Zero-dependency generation, WAV/log-Mel audio, and classification helpers."
+---
+
+<Callout type="info">
+`@ponraaj/bonnx-sdk/pipelines` · `@ponraaj/bonnx-sdk` **v0.1.0**
+</Callout>
+
+## Interfaces
+
+### `RunnableSession` [#iface-runnablesession]
+
+Minimal session contract accepted by generate.
+
+<auto-type-table path="../../../../../../../sdk/ts/pipelines.ts" name="RunnableSession" />
+
+### `GenerateOptions` [#iface-generateoptions]
+
+Options controlling autoregressive token generation for causal or encoder-decoder LLMs / SLMs / STT.
+
+<auto-type-table path="../../../../../../../sdk/ts/pipelines.ts" name="GenerateOptions" />
+
+### `GenerateResult` [#iface-generateresult]
+
+Result returned by generate.
+
+<auto-type-table path="../../../../../../../sdk/ts/pipelines.ts" name="GenerateResult" />
+
+### `DecodedAudio` [#iface-decodedaudio]
+
+Decoded mono or multi-channel PCM audio buffer (`[-1, 1]` float32).
+
+<auto-type-table path="../../../../../../../sdk/ts/pipelines.ts" name="DecodedAudio" />
+
+### `LogMelOptions` [#iface-logmeloptions]
+
+Options for Whisper-compatible computeLogMelSpectrogram.
+
+<auto-type-table path="../../../../../../../sdk/ts/pipelines.ts" name="LogMelOptions" />
+
+### `LogMelResult` [#iface-logmelresult]
+
+Output tensor-ready log-Mel spectrogram (`[1, nMels, nFrames]`).
+
+<auto-type-table path="../../../../../../../sdk/ts/pipelines.ts" name="LogMelResult" />
+
+### `Prediction` [#iface-prediction]
+
+Ranked prediction entry returned by topPredictions.
+
+<auto-type-table path="../../../../../../../sdk/ts/pipelines.ts" name="Prediction" />
+
+## Functions
+
+### `generateStream` [#fn-generatestream]
+
+<ApiFunction name="generateStream" badge="func">
+
+```ts
+export function generateStream(
+  session: RunnableSession,
+  options: GenerateOptions,
+): AsyncGenerator<number, GenerateResult, any>;
+```
+
+Stream generated token IDs from any causal LLM / SLM or encoder-decoder ONNX `Session` (or `WorkerSession`). Yields each token ID immediately after it is sampled and returns GenerateResult when done. Supports early `break` and `AbortSignal` cancellation without running extra steps.
+
+<div>
+<ApiParam name="session" type={"RunnableSession"} />
+<ApiParam name="options" type={"GenerateOptions"} />
+</div>
+
+<ApiReturn type={"AsyncGenerator<number, GenerateResult, any>"} />
+</ApiFunction>
+
+### `generate` [#fn-generate]
+
+<ApiFunction name="generate" badge="func">
+
+```ts
+export function generate(
+  session: RunnableSession,
+  options: GenerateOptions,
+): Promise<GenerateResult>;
+```
+
+Run autoregressive decoding on any causal LLM / SLM or encoder-decoder ONNX `Session` (or `WorkerSession`). Automatically wires `input_ids`, `attention_mask`, `position_ids`, and `past_key_values.*` ↔ `present.*` KV cache tensors when declared. Use generateStream for `for await` token streaming.
+
+<div>
+<ApiParam name="session" type={"RunnableSession"} />
+<ApiParam name="options" type={"GenerateOptions"} />
+</div>
+
+<ApiReturn type={"Promise<GenerateResult>"} />
+</ApiFunction>
+
+### `decodeWav` [#fn-decodewav]
+
+<ApiFunction name="decodeWav" badge="func">
+
+```ts
+export function decodeWav(bytes: Uint8Array, mono?: boolean): DecodedAudio;
+```
+
+Decode a PCM 16-bit integer or 32-bit IEEE float WAV file into normalized `[-1, 1]` `Float32Array` samples (optionally downmixed to mono for STT models).
+
+<div>
+<ApiParam name="bytes" type={"Uint8Array"} />
+<ApiParam name="mono" type={"boolean"} />
+</div>
+
+<ApiReturn type={"DecodedAudio"} />
+</ApiFunction>
+
+### `encodeWav` [#fn-encodewav]
+
+<ApiFunction name="encodeWav" badge="func">
+
+```ts
+export function encodeWav(
+  samples: Float32Array<ArrayBufferLike>,
+  sampleRate: number,
+  channels?: number,
+): Uint8Array;
+```
+
+Encode mono or interleaved `[-1, 1]` `Float32Array` PCM samples (e.g. from a TTS ONNX vocoder) into a playable 16-bit PCM WAV byte buffer.
+
+<div>
+<ApiParam name="samples" type={"Float32Array<ArrayBufferLike>"} />
+<ApiParam name="sampleRate" type={"number"} />
+<ApiParam name="channels" type={"number"} />
+</div>
+
+<ApiReturn type={"Uint8Array"} />
+</ApiFunction>
+
+### `resampleAudio` [#fn-resampleaudio]
+
+<ApiFunction name="resampleAudio" badge="func">
+
+```ts
+export function resampleAudio(
+  samples: Float32Array<ArrayBufferLike>,
+  fromRate: number,
+  toRate: number,
+): Float32Array<ArrayBufferLike>;
+```
+
+Linearly resample a mono `Float32Array` audio buffer (e.g., `48000 Hz` browser microphone capture to `16000 Hz` for Whisper / Wav2Vec2 / Moonshine STT models).
+
+<div>
+<ApiParam name="samples" type={"Float32Array<ArrayBufferLike>"} />
+<ApiParam name="fromRate" type={"number"} />
+<ApiParam name="toRate" type={"number"} />
+</div>
+
+<ApiReturn type={"Float32Array<ArrayBufferLike>"} />
+</ApiFunction>
+
+### `computeLogMelSpectrogram` [#fn-computelogmelspectrogram]
+
+<ApiFunction name="computeLogMelSpectrogram" badge="func">
+
+```ts
+export function computeLogMelSpectrogram(
+  pcm: Float32Array<ArrayBufferLike>,
+  options?: LogMelOptions,
+): LogMelResult;
+```
+
+Compute a Whisper-compatible Slaney log-Mel spectrogram from mono `Float32Array` audio (`[-1, 1]`), ready to feed directly as `input_features` (`[1, nMels, nFrames]`).
+
+<div>
+<ApiParam name="pcm" type={"Float32Array<ArrayBufferLike>"} />
+<ApiParam name="options" type={"LogMelOptions"} />
+</div>
+
+<ApiReturn type={"LogMelResult"} />
+</ApiFunction>
+
+### `softmax` [#fn-softmax]
+
+<ApiFunction name="softmax" badge="func">
+
+```ts
+export function softmax(logits: Float32Array<ArrayBufferLike>): Float32Array<ArrayBufferLike>;
+```
+
+Compute numerically stable softmax probabilities over a logits vector.
+
+<div>
+<ApiParam name="logits" type={"Float32Array<ArrayBufferLike>"} />
+</div>
+
+<ApiReturn type={"Float32Array<ArrayBufferLike>"} />
+</ApiFunction>
+
+### `topPredictions` [#fn-toppredictions]
+
+<ApiFunction name="topPredictions" badge="func">
+
+```ts
+export function topPredictions(
+  logits: Float32Array<ArrayBufferLike>,
+  k?: number,
+  labels?: readonly string[] | undefined,
+): Prediction[];
+```
+
+Convert raw classification logits into the top-K softmax-normalized predictions with optional human-readable labels.
+
+<div>
+<ApiParam name="logits" type={"Float32Array<ArrayBufferLike>"} />
+<ApiParam name="k" type={"number"} />
+<ApiParam name="labels" type={"readonly string[] | undefined"} />
+</div>
+
+<ApiReturn type={"Prediction[]"} />
+</ApiFunction>

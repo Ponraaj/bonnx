@@ -1,0 +1,309 @@
+---
+title: "Generic ONNX Sessions"
+description: "Open and run any supported ONNX model with metadata, ValueInfo, tensor_pack, and container value_pack ABIs."
+---
+
+<Callout type="info">
+**13** exported C functions (`bonnx.h`, **v0.1.0**).
+</Callout>
+
+## `bonnx_session_free` [#c-bonnx-session-free]
+
+<ApiFunction name="bonnx_session_free" badge="export" label="extern C">
+
+```c
+int32_t bonnx_session_free(uint64_t handle);
+```
+
+Free a handle returned by `bonnx_session_open*`.
+
+<div>
+<ApiParam name="handle" type="uint64_t" />
+</div>
+
+<ApiReturn type="int32_t" />
+</ApiFunction>
+
+## `bonnx_session_inputs_json` [#c-bonnx-session-inputs-json]
+
+<ApiFunction name="bonnx_session_inputs_json" badge="export" label="extern C">
+
+```c
+int64_t bonnx_session_inputs_json(
+  uint64_t handle,
+  uint8_t *out_ptr,
+  size_t out_len
+);
+```
+
+Write JSON metadata describing the model's declared inputs.
+
+<div>
+<ApiParam name="handle" type="uint64_t" />
+<ApiParam name="out_ptr" type="uint8_t *" />
+<ApiParam name="out_len" type="size_t" />
+</div>
+
+<ApiReturn type="int64_t" />
+</ApiFunction>
+
+## `bonnx_session_metadata_json` [#c-bonnx-session-metadata-json]
+
+<ApiFunction name="bonnx_session_metadata_json" badge="export" label="extern C">
+
+```c
+int64_t bonnx_session_metadata_json(
+  uint64_t handle,
+  uint8_t *out_ptr,
+  size_t out_len
+);
+```
+
+Write JSON metadata describing the loaded ONNX `ModelProto` (IR version, producer, domain, model version, doc_string, graph name, opset imports, and custom metadata properties).
+
+<div>
+<ApiParam name="handle" type="uint64_t" />
+<ApiParam name="out_ptr" type="uint8_t *" />
+<ApiParam name="out_len" type="size_t" />
+</div>
+
+<ApiReturn type="int64_t" />
+</ApiFunction>
+
+## `bonnx_session_open` [#c-bonnx-session-open]
+
+<ApiFunction name="bonnx_session_open" badge="export" label="extern C">
+
+```c
+uint64_t bonnx_session_open(
+  const uint8_t *model_bytes_ptr,
+  size_t model_bytes_len
+);
+```
+
+Open any ONNX model (`.onnx`, `.onnx.gz`, or `.onnx.zst`) for generic tensor inference. Returns a non-zero opaque handle, or `0` on failure.
+
+<div>
+<ApiParam name="model_bytes_ptr" type="const uint8_t *" />
+<ApiParam name="model_bytes_len" type="size_t" />
+</div>
+
+<ApiReturn type="uint64_t" />
+</ApiFunction>
+
+## `bonnx_session_open_bundle` [#c-bonnx-session-open-bundle]
+
+<ApiFunction name="bonnx_session_open_bundle" badge="export" label="extern C">
+
+```c
+uint64_t bonnx_session_open_bundle(
+  const uint8_t *bundle_bytes_ptr,
+  size_t bundle_bytes_len
+);
+```
+
+Open a `.bonnx` bundle for generic tensor inference (uses pre-packed weight snapshot when present; does not require or run a tokenizer).
+
+<div>
+<ApiParam name="bundle_bytes_ptr" type="const uint8_t *" />
+<ApiParam name="bundle_bytes_len" type="size_t" />
+</div>
+
+<ApiReturn type="uint64_t" />
+</ApiFunction>
+
+## `bonnx_session_open_external` [#c-bonnx-session-open-external]
+
+<ApiFunction name="bonnx_session_open_external" badge="export" label="extern C">
+
+```c
+uint64_t bonnx_session_open_external(
+  const uint8_t *model_bytes_ptr,
+  size_t model_bytes_len,
+  const uint8_t *blob_name_ptr,
+  size_t blob_name_len,
+  const uint8_t *blob_bytes_ptr,
+  size_t blob_bytes_len
+);
+```
+
+Open any ONNX model whose initializers live in one external data blob.
+
+<div>
+<ApiParam name="model_bytes_ptr" type="const uint8_t *" />
+<ApiParam name="model_bytes_len" type="size_t" />
+<ApiParam name="blob_name_ptr" type="const uint8_t *" />
+<ApiParam name="blob_name_len" type="size_t" />
+<ApiParam name="blob_bytes_ptr" type="const uint8_t *" />
+<ApiParam name="blob_bytes_len" type="size_t" />
+</div>
+
+<ApiReturn type="uint64_t" />
+</ApiFunction>
+
+## `bonnx_session_open_external_pack` [#c-bonnx-session-open-external-pack]
+
+<ApiFunction name="bonnx_session_open_external_pack" badge="export" label="extern C">
+
+```c
+uint64_t bonnx_session_open_external_pack(
+  const uint8_t *model_bytes_ptr,
+  size_t model_bytes_len,
+  const uint8_t *pack_bytes_ptr,
+  size_t pack_bytes_len
+);
+```
+
+Open any ONNX model whose initializers live across multiple external data blobs packed as (`u32 count`, repeat `u32 name_len, name, u64 data_len, raw`).
+
+<div>
+<ApiParam name="model_bytes_ptr" type="const uint8_t *" />
+<ApiParam name="model_bytes_len" type="size_t" />
+<ApiParam name="pack_bytes_ptr" type="const uint8_t *" />
+<ApiParam name="pack_bytes_len" type="size_t" />
+</div>
+
+<ApiReturn type="uint64_t" />
+</ApiFunction>
+
+## `bonnx_session_outputs_json` [#c-bonnx-session-outputs-json]
+
+<ApiFunction name="bonnx_session_outputs_json" badge="export" label="extern C">
+
+```c
+int64_t bonnx_session_outputs_json(
+  uint64_t handle,
+  uint8_t *out_ptr,
+  size_t out_len
+);
+```
+
+Write JSON metadata describing the model's declared outputs.
+
+<div>
+<ApiParam name="handle" type="uint64_t" />
+<ApiParam name="out_ptr" type="uint8_t *" />
+<ApiParam name="out_len" type="size_t" />
+</div>
+
+<ApiReturn type="int64_t" />
+</ApiFunction>
+
+## `bonnx_session_read_output` [#c-bonnx-session-read-output]
+
+<ApiFunction name="bonnx_session_read_output" badge="export" label="extern C">
+
+```c
+int64_t bonnx_session_read_output(
+  uint64_t handle,
+  uint8_t *out_bytes_ptr,
+  size_t out_bytes_len
+);
+```
+
+Move and copy the packed outputs produced by the last `bonnx_session_run*` call into `out_bytes`.
+
+<div>
+<ApiParam name="handle" type="uint64_t" />
+<ApiParam name="out_bytes_ptr" type="uint8_t *" />
+<ApiParam name="out_bytes_len" type="size_t" />
+</div>
+
+<ApiReturn type="int64_t" />
+</ApiFunction>
+
+## `bonnx_session_run` [#c-bonnx-session-run]
+
+<ApiFunction name="bonnx_session_run" badge="export" label="extern C">
+
+```c
+int64_t bonnx_session_run(
+  uint64_t handle,
+  const uint8_t *req_bytes_ptr,
+  size_t req_bytes_len
+);
+```
+
+Execute any ONNX model on a packed little-endian tensor map (`req_bytes`). Stores the packed output tensor map on `handle` and returns its exact byte length (or a negative error code). Call `bonnx_session_read_output` to copy it.
+
+<div>
+<ApiParam name="handle" type="uint64_t" />
+<ApiParam name="req_bytes_ptr" type="const uint8_t *" />
+<ApiParam name="req_bytes_len" type="size_t" />
+</div>
+
+<ApiReturn type="int64_t" />
+</ApiFunction>
+
+## `bonnx_session_run_outputs` [#c-bonnx-session-run-outputs]
+
+<ApiFunction name="bonnx_session_run_outputs" badge="export" label="extern C">
+
+```c
+int64_t bonnx_session_run_outputs(
+  uint64_t handle,
+  const uint8_t *req_bytes_ptr,
+  size_t req_bytes_len,
+  const uint8_t *out_names_bytes_ptr,
+  size_t out_names_bytes_len
+);
+```
+
+Execute any ONNX model on a packed tensor map (`req_bytes`), returning only the requested outputs encoded in `out_names_bytes` (`u32 count`, repeat `u32 len, utf8`; empty = all declared graph outputs).
+
+<div>
+<ApiParam name="handle" type="uint64_t" />
+<ApiParam name="req_bytes_ptr" type="const uint8_t *" />
+<ApiParam name="req_bytes_len" type="size_t" />
+<ApiParam name="out_names_bytes_ptr" type="const uint8_t *" />
+<ApiParam name="out_names_bytes_len" type="size_t" />
+</div>
+
+<ApiReturn type="int64_t" />
+</ApiFunction>
+
+## `bonnx_session_run_values` [#c-bonnx-session-run-values]
+
+<ApiFunction name="bonnx_session_run_values" badge="export" label="extern C">
+
+```c
+int64_t bonnx_session_run_values(
+  uint64_t handle,
+  const uint8_t *req_bytes_ptr,
+  size_t req_bytes_len
+);
+```
+
+Execute any ONNX model on a tagged `value_pack` buffer supporting dense tensors, string tensors, `Sequence`, `Optional`, and `Map` containers. Read the encoded output bytes with `bonnx_session_read_output`.
+
+<div>
+<ApiParam name="handle" type="uint64_t" />
+<ApiParam name="req_bytes_ptr" type="const uint8_t *" />
+<ApiParam name="req_bytes_len" type="size_t" />
+</div>
+
+<ApiReturn type="int64_t" />
+</ApiFunction>
+
+## `bonnx_session_set_options` [#c-bonnx-session-set-options]
+
+<ApiFunction name="bonnx_session_set_options" badge="export" label="extern C">
+
+```c
+int64_t bonnx_session_set_options(
+  uint64_t handle,
+  const uint8_t *opts_json_ptr,
+  size_t opts_json_len
+);
+```
+
+Update runtime session options from a JSON object (`\{"parallel": true|false\}`).
+
+<div>
+<ApiParam name="handle" type="uint64_t" />
+<ApiParam name="opts_json_ptr" type="const uint8_t *" />
+<ApiParam name="opts_json_len" type="size_t" />
+</div>
+
+<ApiReturn type="int64_t" />
+</ApiFunction>

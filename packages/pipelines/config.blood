@@ -1,0 +1,162 @@
+namespace bonnx_pipelines
+
+/// Parsed subset of HuggingFace `config.json` metadata for model directories.
+@derive(Eq, Show)
+pub struct ModelConfig {
+    pub model_type: Option<str>
+    pub hidden_size: Option<u64>
+    pub num_hidden_layers: Option<u64>
+    pub num_attention_heads: Option<u64>
+    pub intermediate_size: Option<u64>
+    pub max_position_embeddings: Option<u64>
+    pub vocab_size: Option<u64>
+    pub num_labels: Option<u64>
+    pub pad_token_id: Option<i64>
+    pub bos_token_id: Option<i64>
+    pub eos_token_id: Option<i64>
+    pub id2label: Map<i64, str>
+    pub label2id: Map<str, i64>
+}
+
+priv fn opt_pos_u64(root: std.json.Cursor, name: str) -> Option<u64> fails { std.json.Bad } {
+    if root.opt_i64(name)? is .Some(v) && v >= 0i64 {
+        return Option.Some(v.to_u64())
+    }
+    Option.None
+}
+
+/// Parse a HuggingFace `config.json` document into a `ModelConfig`.
+pub fn ModelConfig.from_json(text: str) -> ModelConfig fails { std.json.Bad } {
+    let raw: Vec<u8> = std.bytes.of_str(text)
+    let root: std.json.Cursor = std.json.Cursor.new(raw.view_of())
+    let model_type = root.opt_str("model_type")?
+    let hidden_size = opt_pos_u64(root, "hidden_size")?
+    let num_hidden_layers = opt_pos_u64(root, "num_hidden_layers")?
+    let num_attention_heads = opt_pos_u64(root, "num_attention_heads")?
+    let intermediate_size = opt_pos_u64(root, "intermediate_size")?
+    let max_position_embeddings = opt_pos_u64(root, "max_position_embeddings")?
+    let vocab_size = opt_pos_u64(root, "vocab_size")?
+    let num_labels = opt_pos_u64(root, "num_labels")?
+    let pad_token_id = root.opt_i64("pad_token_id")?
+    let bos_token_id = root.opt_i64("bos_token_id")?
+    let eos_token_id = root.opt_i64("eos_token_id")?
+
+    let id2label: Map<i64, str> = Map.new<i64, str>()
+    if root.opt_field("id2label")? is .Some(c0) {
+        let c = c0
+        loop {
+            match c.next_field()? {
+                .None => break,
+                .Some(f) => {
+                    let key_s = f.key_str()?
+                    let val_s = f.value.as_str()?
+                    let id = std.num.parse_i64(key_s) ?? -1i64
+                    if id >= 0i64 {
+                        id2label.insert(id, val_s)
+                    }
+                },
+            }
+        }
+    }
+
+    let label2id: Map<str, i64> = Map.new<str, i64>()
+    if root.opt_field("label2id")? is .Some(c0) {
+        let c = c0
+        loop {
+            match c.next_field()? {
+                .None => break,
+                .Some(f) => {
+                    let key_s = f.key_str()?
+                    let id = f.value.as_i64()?
+                    label2id.insert(key_s, id)
+                },
+            }
+        }
+    }
+
+    ModelConfig {
+        model_type,
+        hidden_size,
+        num_hidden_layers,
+        num_attention_heads,
+        intermediate_size,
+        max_position_embeddings,
+        vocab_size,
+        num_labels,
+        pad_token_id,
+        bos_token_id,
+        eos_token_id,
+        id2label,
+        label2id,
+    }
+}
+
+/// Resolve the preferred ONNX model file inside a local HuggingFace-style
+/// model directory (preferring quantized and compressed artifacts), or return
+/// `model_dir` directly if it already points at an `.onnx` / `.gz` / `.zst`
+/// file.
+pub fn resolve_model_file(model_dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if model_dir.ends_with(".onnx") || model_dir.ends_with(".onnx.zst") || model_dir.ends_with(".onnx.gz") {
+        return model_dir.clone()
+    }
+    let candidates: [str; 9] = [
+        "onnx/model_quantized.onnx.zst",
+        "onnx/model_quantized.onnx.gz",
+        "onnx/model_quantized.onnx",
+        "onnx/model.onnx.zst",
+        "onnx/model.onnx.gz",
+        "onnx/model.onnx",
+        "model.onnx.zst",
+        "model.onnx.gz",
+        "model.onnx",
+    ]
+    for rel in candidates {
+        let path = std.path.join(model_dir, rel)
+        if std.sys.Fs.exists(path)? { return path }
+    }
+    std.path.join(model_dir, "model.onnx")
+}
+
+/// Summary combining a loaded ONNX session's graph metadata with an optional
+/// HuggingFace `ModelConfig`.
+@derive(Eq, Show)
+pub struct ModelSummary {
+    pub producer_name: str
+    pub producer_version: str
+    pub opset: i64
+    pub node_count: u64
+    pub initializer_count: u64
+    pub input_names: Vec<str>
+    pub output_names: Vec<str>
+    pub metadata: Map<str, str>
+    pub config: Option<ModelConfig>
+}
+
+pub fn summarize_session(
+    session: bonnx_runtime.Session,
+    move config: Option<ModelConfig>,
+) -> ModelSummary {
+    let input_names: Vec<str> = Vec.with_capacity(session.model.graph.inputs.len())
+    for inp in session.model.graph.inputs {
+        input_names.push(inp.name.clone())
+    }
+    let output_names: Vec<str> = Vec.with_capacity(session.model.graph.outputs.len())
+    for outp in session.model.graph.outputs {
+        output_names.push(outp.name.clone())
+    }
+    let metadata: Map<str, str> = Map.new<str, str>()
+    for entry in session.model.metadata {
+        metadata.insert(entry.key.clone(), entry.value.clone())
+    }
+    ModelSummary {
+        producer_name: session.model.producer_name.clone(),
+        producer_version: session.model.producer_version.clone(),
+        opset: session.opset_version(),
+        node_count: session.model.graph.nodes.len(),
+        initializer_count: session.model.graph.initializers.len(),
+        input_names,
+        output_names,
+        metadata,
+        config,
+    }
+}

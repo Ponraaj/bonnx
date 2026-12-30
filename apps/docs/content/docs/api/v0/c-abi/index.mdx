@@ -1,0 +1,29 @@
+---
+title: C ABI & Wasm Reference
+description: All 37 bonnx_* C functions and WebAssembly export tables.
+---
+
+`bonnx.h` **v0.1.0** · `bonnx.wasm` (42 exports) · `bonnx_embed.wasm` (17 exports).
+
+## Return codes
+
+| Code | Meaning |
+| --- | --- |
+| `-1` | Malformed UTF-8 or JSON input |
+| `-2` | Output buffer too small |
+| `-3` | Malformed ONNX protobuf or `.bonnx` bundle |
+| `-4` | Unsupported operator or dtype |
+| `-5` | Runtime or tensor error |
+| `-6` | Tokenizer error |
+| `-7` | Missing expected output tensor |
+| `-8` | Invalid, stale, or already-freed handle |
+
+## Sections
+
+<Cards>
+  <Card title="Generic ONNX Sessions (13)" href="/docs/api/v0/c-abi/sessions" description="Open and run any supported ONNX model with metadata, ValueInfo, tensor_pack, and container value_pack ABIs." />
+  <Card title="Metadata, Tokenizers & Search (8)" href="/docs/api/v0/c-abi/metadata" description="Version queries, ONNX inspect/check, bundle metadata, tokenize/decode, and SIMD cosine top-K." />
+  <Card title="Embedding Adapters (9)" href="/docs/api/v0/c-abi/embeddings" description="Optional WordPiece/BPE/Unigram embedding helpers and one-shot embedding calls." />
+  <Card title="Reranker Adapters (7)" href="/docs/api/v0/c-abi/rerankers" description="Optional cross-encoder query/document scoring helpers and one-shot reranking calls." />
+  <Card title="WebAssembly Exports" href="/docs/api/v0/c-abi/wasm-exports" description="Compare every export of bonnx.wasm and bonnx_embed.wasm (0 imports)." />
+</Cards>

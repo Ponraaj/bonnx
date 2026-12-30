@@ -1,0 +1,89 @@
+{
+  "name": "@ponraaj/bonnx-sdk",
+  "version": "0.1.0",
+  "description": "Zero-dependency TypeScript and WebAssembly SDK for bonnx, a pure-Blood ONNX runtime.",
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "types": "./dist/bonnx.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/bonnx.d.ts",
+      "bun": "./dist/bonnx.js",
+      "default": "./dist/bonnx.js"
+    },
+    "./wasm": {
+      "types": "./dist/wasm.d.ts",
+      "workerd": "./dist/wasm.js",
+      "browser": "./dist/wasm.js",
+      "default": "./dist/wasm.js"
+    },
+    "./hub": {
+      "types": "./dist/hub.d.ts",
+      "workerd": "./dist/hub.js",
+      "browser": "./dist/hub.js",
+      "default": "./dist/hub.js"
+    },
+    "./worker": {
+      "types": "./dist/worker.d.ts",
+      "browser": "./dist/worker.js",
+      "default": "./dist/worker.js"
+    },
+    "./pipelines": {
+      "types": "./dist/pipelines.d.ts",
+      "workerd": "./dist/pipelines.js",
+      "browser": "./dist/pipelines.js",
+      "default": "./dist/pipelines.js"
+    },
+    "./pack": {
+      "types": "./pack.ts",
+      "default": "./pack.ts"
+    },
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "bonnx-pack": "./pack.ts"
+  },
+  "optionalDependencies": {
+    "wasmshake": "^0.10.4"
+  },
+  "files": [
+    "dist",
+    "bonnx.ts",
+    "wasm.ts",
+    "hub.ts",
+    "worker.ts",
+    "pipelines.ts",
+    "pack.ts",
+    "bun-ffi.d.ts",
+    "tsconfig.json",
+    "tsconfig.build.json",
+    "README.md"
+  ],
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "build": "tsc -p tsconfig.build.json",
+    "prepublishOnly": "npm run typecheck && npm run build"
+  },
+  "keywords": [
+    "onnx",
+    "embeddings",
+    "reranker",
+    "wasm",
+    "blood",
+    "cloudflare-workers",
+    "bonnx"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Ponraaj/bonnx.git",
+    "directory": "sdk/ts"
+  },
+  "homepage": "https://bonnx.ponraaj.com",
+  "bugs": {
+    "url": "https://github.com/Ponraaj/bonnx/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

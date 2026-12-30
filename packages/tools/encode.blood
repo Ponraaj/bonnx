@@ -1,0 +1,313 @@
+namespace bonnx_tools
+
+/// Protected-proto tags are valid ONNX wire fields; encode uses proto.Writer.
+pub fn encode_model(m: bonnx_model.Model) -> Vec<u8> {
+    let w: proto.Writer = proto.Writer.new()
+    write_model_body(mut w, m)
+    w.finish()
+}
+
+pub fn encode_model_compressed(m: bonnx_model.Model) -> Vec<u8> {
+    let raw = encode_model(m)
+    std.compress.zstd.compress(raw.view_of())
+}
+
+priv fn write_string_entry(mut w: proto.Writer, field: proto.FieldNumber, e: bonnx_model.StringEntry) {
+    let kv = w.begin_message(field)
+    w.string(1, e.key)
+    w.string(2, e.value)
+    w.end_message(field, kv)
+}
+
+priv fn write_string_entries(mut w: proto.Writer, field: proto.FieldNumber, entries: [bonnx_model.StringEntry]) {
+    for e in entries { write_string_entry(mut w, field, e) }
+}
+
+priv fn write_opset(mut w: proto.Writer, field: proto.FieldNumber, o: bonnx_model.OpsetImport) {
+    let kv = w.begin_message(field)
+    w.string(1, o.domain)
+    w.int64(2, o.version)
+    w.end_message(field, kv)
+}
+
+priv fn write_dim(mut w: proto.Writer, d: bonnx_model.Dim) {
+    let kv = w.begin_message(1)
+    if d.value is .Some(value) { w.int64(1, value) }
+    if d.param is .Some(param) { w.string(2, param) }
+    if d.denotation is .Some(denotation) { w.string(3, denotation) }
+    w.end_message(1, kv)
+}
+
+priv fn write_shape_body(mut w: proto.Writer, s: bonnx_model.TensorShape) {
+    for d in s.dims { write_dim(mut w, d) }
+    if s.unknown_rank { w.bool(3, true) }
+}
+
+priv fn write_tensor_type_body(mut w: proto.Writer, elem_type: i32, shape: bonnx_model.TensorShape) {
+    w.int32(1, elem_type)
+    if shape.present {
+        let kv = w.begin_message(2)
+        write_shape_body(mut w, shape)
+        w.end_message(2, kv)
+    }
+}
+
+/// Write a bonnx_model.TypeProto body (field contents) for oneof kind and denotation.
+priv fn write_type_proto_body(mut w: proto.Writer, t: bonnx_model.TypeProto) {
+    match t.kind {
+        .Tensor { elem_type, shape } => {
+            let kv = w.begin_message(1)
+            write_tensor_type_body(mut w, elem_type, shape)
+            w.end_message(1, kv)
+        },
+        .Sequence { elem } => {
+            let kv = w.begin_message(4)
+            let ekv = w.begin_message(1)
+            write_type_proto_body(mut w, elem.view())
+            w.end_message(1, ekv)
+            w.end_message(4, kv)
+        },
+        .Map { key_type, value } => {
+            let kv = w.begin_message(5)
+            w.int32(1, key_type)
+            let vkv = w.begin_message(2)
+            write_type_proto_body(mut w, value.view())
+            w.end_message(2, vkv)
+            w.end_message(5, kv)
+        },
+        .Optional { elem } => {
+            let kv = w.begin_message(9)
+            let ekv = w.begin_message(1)
+            write_type_proto_body(mut w, elem.view())
+            w.end_message(1, ekv)
+            w.end_message(9, kv)
+        },
+        .SparseTensor { elem_type, shape } => {
+            let kv = w.begin_message(8)
+            write_tensor_type_body(mut w, elem_type, shape)
+            w.end_message(8, kv)
+        },
+        .Opaque { domain, name } => {
+            let kv = w.begin_message(7)
+            w.string(1, domain)
+            w.string(2, name)
+            w.end_message(7, kv)
+        },
+        .Unknown => (),
+    }
+    w.string(6, t.denotation)
+}
+
+priv fn write_type_proto(mut w: proto.Writer, field: proto.FieldNumber, t: bonnx_model.TypeProto) {
+    let kv = w.begin_message(field)
+    write_type_proto_body(mut w, t)
+    w.end_message(field, kv)
+}
+
+priv fn write_value_info(mut w: proto.Writer, field: proto.FieldNumber, v: bonnx_model.ValueInfo) {
+    let kv = w.begin_message(field)
+    w.string(1, v.name)
+    if v.type_proto is .Some(tp) {
+        write_type_proto(mut w, 2, tp)
+    } else if v.elem_type is .Some(elem_type) {
+        let outer = w.begin_message(2)
+        let inner = w.begin_message(1)
+        write_tensor_type_body(mut w, elem_type, v.shape)
+        w.end_message(1, inner)
+        w.end_message(2, outer)
+    }
+    w.string(3, v.doc_string)
+    write_string_entries(mut w, 4, v.metadata_props.view_of())
+    w.end_message(field, kv)
+}
+
+priv fn write_segment(mut w: proto.Writer, s: bonnx_model.TensorSegment) {
+    let kv = w.begin_message(3)
+    w.int64(1, s.begin)
+    w.int64(2, s.end)
+    w.end_message(3, kv)
+}
+
+priv fn write_tensor(mut w: proto.Writer, field: proto.FieldNumber, t: bonnx_model.Tensor) {
+    let kv = w.begin_message(field)
+    w.packed_int64(1, t.dims.view_of())
+    w.int32(2, t.data_type)
+    if t.segment is .Some(s) { write_segment(mut w, s) }
+    w.packed_float(4, t.float_data.view_of())
+    w.packed_int32(5, t.int32_data.view_of())
+    for s in t.string_data { w.present_bytes(6, s) }
+    w.packed_int64(7, t.int64_data.view_of())
+    w.string(8, t.name)
+    w.bytes(9, t.raw_data.view_of())
+    w.packed_double(10, t.double_data.view_of())
+    w.packed_uint64(11, t.uint64_data.view_of())
+    w.string(12, t.doc_string)
+    write_string_entries(mut w, 13, t.external_data.view_of())
+    w.enum_i32(14, t.data_location)
+    write_string_entries(mut w, 16, t.metadata_props.view_of())
+    w.end_message(field, kv)
+}
+
+priv fn write_sparse_tensor(mut w: proto.Writer, field: proto.FieldNumber, s: bonnx_model.SparseTensor) {
+    let kv = w.begin_message(field)
+    if s.values is .Some(t) { write_tensor(mut w, 1, t) }
+    if s.indices is .Some(t) { write_tensor(mut w, 2, t) }
+    w.packed_int64(3, s.dims.view_of())
+    w.end_message(field, kv)
+}
+
+priv fn write_attr_value_bytes(mut w: proto.Writer, field: proto.FieldNumber, value: Option<Vec<u8>>) {
+    if value is .Some(bytes) { w.present_bytes(field, bytes) }
+}
+
+priv fn write_attribute(mut w: proto.Writer, field: proto.FieldNumber, a: bonnx_model.Attribute) {
+    let kv = w.begin_message(field)
+    w.string(1, a.name)
+    if a.f is .Some(v) { w.present_float(2, v) }
+    if a.i is .Some(v) { w.present_int64(3, v) }
+    write_attr_value_bytes(mut w, 4, a.s)
+    if a.tensor is .Some(t) { write_tensor(mut w, 5, t) }
+    if a.graph is .Some(g) { write_graph(mut w, 6, g.view()) }
+    w.packed_float(7, a.floats.view_of())
+    w.packed_int64(8, a.ints.view_of())
+    for s in a.strings { w.present_bytes(9, s) }
+    for t in a.tensors { write_tensor(mut w, 10, t) }
+    for g in a.graphs { write_graph(mut w, 11, g.view()) }
+    w.string(13, a.doc_string)
+    if a.type_proto is .Some(tp) { write_type_proto(mut w, 14, tp) }
+    for tp in a.type_protos { write_type_proto(mut w, 15, tp) }
+    w.enum_i32(20, a.attr_type)
+    w.string(21, a.ref_attr_name)
+    if a.sparse_tensor is .Some(st) { write_sparse_tensor(mut w, 22, st) }
+    for st in a.sparse_tensors { write_sparse_tensor(mut w, 23, st) }
+    w.end_message(field, kv)
+}
+
+priv fn write_int_int_entry(mut w: proto.Writer, field: proto.FieldNumber, e: bonnx_model.IntIntEntry) {
+    let kv = w.begin_message(field)
+    w.int64(1, e.key)
+    w.packed_int64(2, e.value.view_of())
+    w.end_message(field, kv)
+}
+
+priv fn write_simple_sharded_dim(mut w: proto.Writer, field: proto.FieldNumber, d: bonnx_model.SimpleShardedDim) {
+    let kv = w.begin_message(field)
+    if d.dim_value is .Some(v) { w.present_int64(1, v) }
+    if d.dim_param is .Some(v) { w.present_string(2, v) }
+    w.int64(3, d.num_shards)
+    w.end_message(field, kv)
+}
+
+priv fn write_sharded_dim(mut w: proto.Writer, field: proto.FieldNumber, d: bonnx_model.ShardedDim) {
+    let kv = w.begin_message(field)
+    w.int64(1, d.axis)
+    for sd in d.simple_sharding { write_simple_sharded_dim(mut w, 2, sd) }
+    w.end_message(field, kv)
+}
+
+priv fn write_sharding_spec(mut w: proto.Writer, field: proto.FieldNumber, s: bonnx_model.ShardingSpec) {
+    let kv = w.begin_message(field)
+    w.string(1, s.tensor_name)
+    w.packed_int64(2, s.devices.view_of())
+    for entry in s.index_to_device_group_map { write_int_int_entry(mut w, 3, entry) }
+    for d in s.sharded_dims { write_sharded_dim(mut w, 4, d) }
+    w.end_message(field, kv)
+}
+
+priv fn write_node_device_configuration(mut w: proto.Writer, field: proto.FieldNumber, c: bonnx_model.NodeDeviceConfiguration) {
+    let kv = w.begin_message(field)
+    w.string(1, c.configuration_id)
+    for s in c.sharding_spec { write_sharding_spec(mut w, 2, s) }
+    w.int32(3, c.pipeline_stage)
+    w.end_message(field, kv)
+}
+
+priv fn write_node(mut w: proto.Writer, field: proto.FieldNumber, n: bonnx_model.Node) {
+    let kv = w.begin_message(field)
+    for input in n.inputs { w.present_string(1, input) }
+    for output in n.outputs { w.present_string(2, output) }
+    w.string(3, n.name)
+    w.string(4, n.op_type)
+    for a in n.attributes { write_attribute(mut w, 5, a) }
+    w.string(6, n.doc_string)
+    w.string(7, n.domain)
+    w.string(8, n.overload)
+    write_string_entries(mut w, 9, n.metadata_props.view_of())
+    for c in n.device_configurations { write_node_device_configuration(mut w, 10, c) }
+    w.end_message(field, kv)
+}
+
+priv fn write_tensor_annotation(mut w: proto.Writer, field: proto.FieldNumber, a: bonnx_model.TensorAnnotation) {
+    let kv = w.begin_message(field)
+    w.string(1, a.tensor_name)
+    write_string_entries(mut w, 2, a.quant_parameter_tensor_names.view_of())
+    w.end_message(field, kv)
+}
+
+priv fn write_graph_body(mut w: proto.Writer, g: bonnx_model.Graph) {
+    for node in g.nodes { write_node(mut w, 1, node) }
+    w.string(2, g.name)
+    for t in g.initializers { write_tensor(mut w, 5, t) }
+    w.string(10, g.doc_string)
+    for v in g.inputs { write_value_info(mut w, 11, v) }
+    for v in g.outputs { write_value_info(mut w, 12, v) }
+    for v in g.value_info { write_value_info(mut w, 13, v) }
+    for a in g.quantization_annotations { write_tensor_annotation(mut w, 14, a) }
+    for s in g.sparse_initializers { write_sparse_tensor(mut w, 15, s) }
+    write_string_entries(mut w, 16, g.metadata_props.view_of())
+}
+
+priv fn write_graph(mut w: proto.Writer, field: proto.FieldNumber, g: bonnx_model.Graph) {
+    let kv = w.begin_message(field)
+    write_graph_body(mut w, g)
+    w.end_message(field, kv)
+}
+
+priv fn write_function(mut w: proto.Writer, field: proto.FieldNumber, f: bonnx_model.Function) {
+    let kv = w.begin_message(field)
+    w.string(1, f.name)
+    for input in f.inputs { w.present_string(4, input) }
+    for output in f.outputs { w.present_string(5, output) }
+    for attr in f.attributes { w.present_string(6, attr) }
+    for node in f.nodes { write_node(mut w, 7, node) }
+    w.string(8, f.doc_string)
+    for o in f.opsets { write_opset(mut w, 9, o) }
+    w.string(10, f.domain)
+    for a in f.attribute_protos { write_attribute(mut w, 11, a) }
+    for v in f.value_info { write_value_info(mut w, 12, v) }
+    w.string(13, f.overload)
+    write_string_entries(mut w, 14, f.metadata_props.view_of())
+    w.end_message(field, kv)
+}
+
+priv fn write_training_info(mut w: proto.Writer, field: proto.FieldNumber, t: bonnx_model.TrainingInfo) {
+    let kv = w.begin_message(field)
+    if t.initialization is .Some(g) { write_graph(mut w, 1, g.view()) }
+    if t.algorithm is .Some(g) { write_graph(mut w, 2, g.view()) }
+    write_string_entries(mut w, 3, t.initialization_binding.view_of())
+    write_string_entries(mut w, 4, t.update_binding.view_of())
+    w.end_message(field, kv)
+}
+
+priv fn write_device_configuration(mut w: proto.Writer, field: proto.FieldNumber, d: bonnx_model.DeviceConfiguration) {
+    let kv = w.begin_message(field)
+    w.string(1, d.name)
+    w.int32(2, d.num_devices)
+    for dev in d.devices { w.present_string(3, dev) }
+    w.end_message(field, kv)
+}
+
+priv fn write_model_body(mut w: proto.Writer, m: bonnx_model.Model) {
+    w.int64(1, m.ir_version)
+    for o in m.opsets { write_opset(mut w, 8, o) }
+    w.string(2, m.producer_name)
+    w.string(3, m.producer_version)
+    w.string(4, m.domain)
+    w.int64(5, m.model_version)
+    w.string(6, m.doc_string)
+    write_graph(mut w, 7, m.graph)
+    write_string_entries(mut w, 14, m.metadata.view_of())
+    for t in m.training_info { write_training_info(mut w, 20, t) }
+    for f in m.functions { write_function(mut w, 25, f) }
+    for c in m.configurations { write_device_configuration(mut w, 26, c) }
+}

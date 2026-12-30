@@ -1,0 +1,31 @@
+{
+  "name": "@ponraaj/bonnx-linux-x64",
+  "version": "0.1.0",
+  "description": "Prebuilt bonnx CLI and libbonnx.so for linux x64 (glibc).",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Ponraaj/bonnx.git",
+    "directory": "packages/executables/linux-x64"
+  },
+  "bin": {
+    "bonnx": "bin/bonnx"
+  },
+  "files": [
+    "bin",
+    "lib",
+    "include"
+  ],
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "libc": [
+    "glibc"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}

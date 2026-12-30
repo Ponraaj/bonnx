@@ -1,0 +1,140 @@
+namespace bonnx_runtime
+
+test "extended unary activations logsoftmax and hardmax" {
+    let x = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(3u64), [2.0f32, -1.0, 0.0])?
+    let r = bonnx_engine.unary_f32(x, .Reciprocal)?
+    let rv = r.f32_view() ?? []
+    assert std.f32.abs(rv[0] - 0.5f32) < 1e-6f32 && std.f32.abs(rv[1] + 1.0f32) < 1e-6f32
+    let s = bonnx_engine.unary_f32(x, .Sign)?
+    assert s.f32_view() == Option.Some([1.0f32, -1.0, 0.0])
+    let gelu = bonnx_engine.activation_f32(x, .Gelu, Option.None, Option.None, Option.None)?
+    let gv = gelu.f32_view() ?? []
+    assert std.f32.abs(gv[0] - 1.9544997f32) < 1e-4f32
+    let hs = bonnx_engine.activation_f32(bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(1u64), [0.0f32])?, .HardSigmoid, Option.None, Option.None, Option.None)?
+    assert std.f32.abs((hs.f32_view() ?? [])[0] - 0.5f32) < 1e-6f32
+
+    let logits = bonnx_core.Tensor.f32(bonnx_core.Shape.of_2(1u64, 3u64), [1.0f32, 2.0, 3.0])?
+    let lsm = bonnx_engine.log_softmax_axis_f32(logits, -1i64, false)?
+    let lv = lsm.f32_view() ?? []
+    let sum_exp = std.f32.exp(lv[0]) + std.f32.exp(lv[1]) + std.f32.exp(lv[2])
+    assert std.f32.abs(sum_exp - 1.0f32) < 1e-5f32
+    assert lv[0] < lv[1] && lv[1] < lv[2]
+    let hm = bonnx_engine.hardmax_axis_f32(logits, -1i64, false)?
+    assert hm.f32_view() == Option.Some([0.0f32, 0.0, 1.0])
+}
+
+test "comparisons logical ops and where" {
+    let a = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(3u64), [1.0f32, 2.0, 3.0])?
+    let b = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(3u64), [2.0f32, 2.0, 1.0])?
+    assert bonnx_engine.compare_tensor(a, b, .Less)?.bool_view() == Option.Some([true, false, false])
+    assert bonnx_engine.compare_tensor(a, b, .Equal)?.bool_view() == Option.Some([false, true, false])
+    let t = bonnx_core.Tensor.bool(bonnx_core.Shape.of_1(3u64), [true, true, false])?
+    let f = bonnx_core.Tensor.bool(bonnx_core.Shape.of_1(3u64), [true, false, false])?
+    assert bonnx_engine.logical_binary(t, f, .And)?.bool_view() == Option.Some([true, false, false])
+    assert bonnx_engine.logical_binary(t, f, .Xor)?.bool_view() == Option.Some([false, true, false])
+    assert bonnx_engine.logical_not(t)?.bool_view() == Option.Some([false, false, true])
+    let cond = bonnx_core.Tensor.bool(bonnx_core.Shape.of_1(2u64), [true, false])?
+    let x = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(2u64), [1.0f32, 2.0])?
+    let y = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(2u64), [3.0f32, 4.0])?
+    assert bonnx_engine.where_tensor(cond, x, y)?.f32_view() == Option.Some([1.0f32, 4.0])
+}
+
+test "reduce variants and arg extreme" {
+    let x = bonnx_core.Tensor.f32(bonnx_core.Shape.of_2(2u64, 3u64), [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0])?
+    let axes: Option<Vec<i64>> = Option.Some([1i64])
+    assert bonnx_engine.reduce_f32(x, axes, bonnx_engine.ReduceOptions { keepdims: true, noop_with_empty_axes: false }, .Sum)?.f32_view() == Option.Some([6.0f32, 15.0f32])
+    assert bonnx_engine.reduce_f32(x, Option.Some([1i64]), bonnx_engine.ReduceOptions { keepdims: true, noop_with_empty_axes: false }, .Prod)?.f32_view() == Option.Some([6.0f32, 120.0f32])
+    assert bonnx_engine.reduce_f32(x, Option.Some([1i64]), bonnx_engine.ReduceOptions { keepdims: true, noop_with_empty_axes: false }, .Max)?.f32_view() == Option.Some([3.0f32, 6.0f32])
+    assert bonnx_engine.reduce_f32(x, Option.Some([1i64]), bonnx_engine.ReduceOptions { keepdims: true, noop_with_empty_axes: false }, .Min)?.f32_view() == Option.Some([1.0f32, 4.0f32])
+    let l2 = bonnx_engine.reduce_f32(x, Option.Some([1i64]), bonnx_engine.ReduceOptions { keepdims: true, noop_with_empty_axes: false }, .L2)?.f32_view() ?? []
+    assert std.f32.abs(l2[0] - std.f32.sqrt(14.0f32)) < 1e-5f32
+    let lse = bonnx_engine.reduce_f32(x, Option.Some([1i64]), bonnx_engine.ReduceOptions { keepdims: true, noop_with_empty_axes: false }, .LogSumExp)?.f32_view() ?? []
+    let expect0 = 3.0f32 + std.f32.ln(1.0f32 + std.f32.exp(-1.0f32) + std.f32.exp(-2.0f32))
+    assert std.f32.abs(lse[0] - expect0) < 1e-5f32
+    let ties = bonnx_core.Tensor.f32(bonnx_core.Shape.of_2(2u64, 3u64), [1.0f32, 3.0, 3.0, 2.0, 1.0, 0.0])?
+    assert bonnx_engine.arg_extreme(ties, Option.Some(1i64), bonnx_engine.ArgOptions { keepdims: false, select_last: false, is_max: true })?.i64_view() == Option.Some([1i64, 0i64])
+    assert bonnx_engine.arg_extreme(ties, Option.Some(1i64), bonnx_engine.ArgOptions { keepdims: true, select_last: true, is_max: true })?.i64_view() == Option.Some([2i64, 0i64])
+    assert bonnx_engine.arg_extreme(ties, Option.Some(1i64), bonnx_engine.ArgOptions { keepdims: false, select_last: false, is_max: false })?.i64_view() == Option.Some([0i64, 2i64])
+}
+
+test "expand tile flatten split pad and generic transpose" {
+    let row = bonnx_core.Tensor.f32(bonnx_core.Shape.of_2(1u64, 2u64), [1.0f32, 2.0])?
+    let ex = bonnx_engine.expand_tensor(row, [2i64, 2i64])?
+    assert ex.shape == bonnx_core.Shape.of_2(2u64, 2u64)
+    assert ex.f32_view() == Option.Some([1.0f32, 2.0, 1.0, 2.0])
+    let tl = bonnx_engine.tile_tensor(row, [2i64, 1i64])?
+    assert tl.f32_view() == Option.Some([1.0f32, 2.0, 1.0, 2.0])
+    let cube = bonnx_core.Tensor.f32(bonnx_core.Shape.of_3(2u64, 2u64, 2u64), [
+        1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0,
+    ])?
+    let fl = bonnx_engine.flatten_tensor(cube, 1i64)?
+    assert fl.shape == bonnx_core.Shape.of_2(2u64, 4u64)
+    assert fl.f32_view() == Option.Some([1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0])
+    let v = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(4u64), [10.0f32, 11.0, 12.0, 13.0])?
+    let parts = bonnx_engine.split_tensor(v, Option.Some([1i64, 3i64]), 0i64, Option.None)?
+    assert parts.len() == 2u64
+    assert parts[0].f32_view() == Option.Some([10.0f32])
+    assert parts[1].f32_view() == Option.Some([11.0f32, 12.0, 13.0])
+    let pd = bonnx_engine.pad_constant_tensor(row, [1i64, 1i64, 1i64, 1i64], Option.Some(bonnx_core.Tensor.f32(bonnx_core.Shape.scalar(), [9.0f32])?))?
+    assert pd.shape == bonnx_core.Shape.of_2(3u64, 4u64)
+    assert pd.f32_view() == Option.Some([9.0f32, 9.0, 9.0, 9.0, 9.0, 1.0, 2.0, 9.0, 9.0, 9.0, 9.0, 9.0])
+    let idx = bonnx_core.Tensor.i64(bonnx_core.Shape.of_2(2u64, 3u64), [1i64, 2, 3, 4, 5, 6])?
+    let tr = bonnx_engine.transpose_tensor(idx, [1i64, 0i64])?
+    assert tr.shape == bonnx_core.Shape.of_2(3u64, 2u64)
+    assert tr.i64_view() == Option.Some([1i64, 4, 2, 5, 3, 6])
+}
+
+test "gemm layer norm batch norm instance norm and dropout" {
+    let a = bonnx_core.Tensor.f32(bonnx_core.Shape.of_2(2u64, 2u64), [1.0f32, 2.0, 3.0, 4.0])?
+    let b = bonnx_core.Tensor.f32(bonnx_core.Shape.of_2(2u64, 2u64), [5.0f32, 6.0, 7.0, 8.0])?
+    assert bonnx_engine.gemm_f32(a, b, Option.None, bonnx_engine.GemmOptions { alpha: 1.0f32, beta: 1.0f32, trans_a: false, trans_b: false })?.f32_view() == Option.Some([19.0f32, 22.0, 43.0, 50.0])
+    let bias = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(2u64), [1.0f32, -1.0])?
+    let g2 = bonnx_engine.gemm_f32(a, b, Option.Some(bias), bonnx_engine.GemmOptions { alpha: 2.0f32, beta: 2.0f32, trans_a: false, trans_b: false })?
+    assert g2.f32_view() == Option.Some([40.0f32, 42.0, 88.0, 98.0])
+
+    let x = bonnx_core.Tensor.f32(bonnx_core.Shape.of_2(1u64, 4u64), [1.0f32, 2.0, 3.0, 4.0])?
+    let scale = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(4u64), [1.0f32, 1.0, 1.0, 1.0])?
+    let ln = bonnx_engine.layer_norm_f32(x, scale, Option.None, -1i64, 1.0e-5f32)?
+    let lv = ln.f32_view() ?? []
+    assert std.f32.abs(lv[0] + 1.3416f32) < 1e-3f32 && std.f32.abs(lv[3] - 1.3416f32) < 1e-3f32
+
+    let ix = bonnx_core.Tensor.f32(bonnx_core.Shape.of_3(1u64, 2u64, 2u64), [1.0f32, 3.0, 10.0, 14.0])?
+    let iscale = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(2u64), [1.0f32, 2.0])?
+    let ibias = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(2u64), [0.0f32, 1.0])?
+    let inorm = bonnx_engine.instance_norm_f32(ix, iscale, ibias, 0.0f32)?
+    let iv = inorm.f32_view() ?? []
+    assert std.f32.abs(iv[0] + 1.0f32) < 1e-4f32 && std.f32.abs(iv[1] - 1.0f32) < 1e-4f32
+
+    let bn_x = bonnx_core.Tensor.f32(bonnx_core.Shape.of_2(2u64, 2u64), [1.0f32, 2.0, 3.0, 4.0])?
+    let one = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(2u64), [1.0f32, 1.0])?
+    let zero = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(2u64), [0.0f32, 0.0])?
+    let bn = bonnx_engine.batch_norm_f32(bn_x, one, zero, zero, one, 0.0f32)?
+    assert bn.f32_view() == Option.Some([1.0f32, 2.0, 3.0, 4.0])
+
+    let (dy, dmask) = bonnx_engine.dropout_f32(bn_x, false)?
+    assert dy.f32_view() == bn_x.f32_view()
+    assert dmask.bool_view() == Option.Some([true, true, true, true])
+}
+
+test "conv2d and pooling" {
+    let x = bonnx_core.Tensor.f32(bonnx_core.Shape.new([1u64, 1u64, 3u64, 3u64]), [
+        0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0,
+    ])?
+    let ones = bonnx_core.Tensor.f32(bonnx_core.Shape.new([1u64, 1u64, 2u64, 2u64]), [1.0f32, 1.0, 1.0, 1.0])?
+    let conv = bonnx_engine.conv2d_f32(x, ones, Option.None, [1i64, 1i64], [0i64, 0i64, 0i64, 0i64], [1i64, 1i64], 1u64, "NOTSET")?
+    assert conv.shape == bonnx_core.Shape.new([1u64, 1u64, 2u64, 2u64])
+    assert conv.f32_view() == Option.Some([8.0f32, 12.0, 20.0, 24.0])
+    let cbias = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(1u64), [1.0f32])?
+    let convb = bonnx_engine.conv2d_f32(x, ones, Option.Some(cbias), [1i64, 1i64], [0i64, 0i64, 0i64, 0i64], [1i64, 1i64], 1u64, "NOTSET")?
+    assert convb.f32_view() == Option.Some([9.0f32, 13.0, 21.0, 25.0])
+
+    let (mx, idx) = bonnx_engine.pool2d_f32(x, [2i64, 2i64], [1i64, 1i64], [0i64, 0i64, 0i64, 0i64], [1i64, 1i64], bonnx_engine.PoolOptions { mode: .Max })?
+    assert mx.shape == bonnx_core.Shape.new([1u64, 1u64, 2u64, 2u64])
+    assert mx.f32_view() == Option.Some([4.0f32, 5.0, 7.0, 8.0])
+    assert idx is .Some(_)
+    let (avg, _) = bonnx_engine.pool2d_f32(x, [2i64, 2i64], [1i64, 1i64], [0i64, 0i64, 0i64, 0i64], [1i64, 1i64], bonnx_engine.PoolOptions { mode: .Average })?
+    assert avg.f32_view() == Option.Some([2.0f32, 3.0, 5.0, 6.0])
+    let gap = bonnx_engine.global_pool_f32(x, false)?
+    assert gap.shape == bonnx_core.Shape.new([1u64, 1u64, 1u64, 1u64])
+    assert std.f32.abs((gap.f32_view() ?? [])[0] - 4.0f32) < 1e-6f32
+}

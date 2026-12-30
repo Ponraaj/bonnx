@@ -1,0 +1,33 @@
+---
+title: Why bonnx?
+description: Design goals, tradeoffs, and comparison with ONNX and ONNX Runtime.
+---
+
+`bonnx` solves a deployment problem. It turns an ONNX model into a self-contained artifact that runs with zero C libraries.
+
+## Comparison
+
+| Property | ONNX Runtime | `bonnx` |
+| --- | --- | --- |
+| Implementation language | C++ | Pure Blood (`0.0.26`) |
+| External C dependencies | Many | None |
+| Wasm module imports | Host shims required | `0` imports (`{}`) |
+| Cold CLI startup (`all-MiniLM-L6-v2`) | `0.23 s` (Python + ORT) | `0.09 s` (`bonnx-embed`) |
+| Build-time Wasm shrinking | Manual custom builds | `bonnx-pack` (`wasmshake@0.10.4`, in-process) |
+| GPU and NPU execution providers | Mature | Not implemented |
+
+## When to use `bonnx`
+
+- You want a single binary or zero-import `.wasm` file.
+- You deploy to browsers, Web Workers, or Cloudflare Workers without COOP/COEP headers.
+- You want a zero-dependency Python or TypeScript SDK.
+- You need fast cold startup for small and medium CPU models.
+
+## When to use ONNX Runtime
+
+- You need CUDA, TensorRT, CoreML, DirectML, or WebGPU acceleration.
+- You run sustained high-throughput batches on large language models.
+
+<Callout type="info">
+`bonnx` follows the ONNX v1.24 specification and matches ONNX Runtime rejection behavior for deprecated fields such as `TensorProto.segment`.
+</Callout>

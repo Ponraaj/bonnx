@@ -1,0 +1,329 @@
+namespace bonnx_runtime
+
+test "shape operations: reshape, unsqueeze, squeeze, slice, concat, gather, shape" {
+    let data = bonnx_core.Tensor.f32(bonnx_core.Shape.of_3(2u64, 3u64, 4u64), [
+        0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0,
+        12.0, 13.0, 14.0, 15.0, 16.0, 17.0, 18.0, 19.0, 20.0, 21.0, 22.0, 23.0,
+    ])?
+    let r = bonnx_engine.reshape_tensor(data, [0i64, -1i64], false)?
+    assert r.shape == bonnx_core.Shape.of_2(2u64, 12u64)
+    assert r.f32_view() == Option.Some(data.f32_view() ?? [])
+
+    let sq = bonnx_core.Tensor.f32(bonnx_core.Shape.of_2(2u64, 3u64), [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0])?
+    let un = bonnx_engine.unsqueeze_tensor(sq, [1i64, -1i64])?
+    assert un.shape == bonnx_core.Shape.new([2u64, 1u64, 3u64, 1u64])
+    let sqz = bonnx_engine.squeeze_tensor(un, Option.Some([1i64, 3i64]))?
+    assert sqz.shape == bonnx_core.Shape.of_2(2u64, 3u64)
+    assert sqz.f32_view() == sq.f32_view()
+    let sqz_all = bonnx_engine.squeeze_tensor(un, Option.None)?
+    assert sqz_all.shape == bonnx_core.Shape.of_2(2u64, 3u64)
+
+    let one_d = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(5u64), [0.0f32, 1.0, 2.0, 3.0, 4.0])?
+    let sl = bonnx_engine.slice_tensor(one_d, [1i64], [5i64], Option.Some([0i64]), Option.Some([2i64]))?
+    assert sl.shape == bonnx_core.Shape.of_1(2u64)
+    assert sl.f32_view() == Option.Some([1.0f32, 3.0f32])
+    let rev = bonnx_engine.slice_tensor(one_d, [4i64], [-9223372036854775807i64], Option.Some([0i64]), Option.Some([-1i64]))?
+    assert rev.f32_view() == Option.Some([4.0f32, 3.0f32, 2.0f32, 1.0f32, 0.0f32])
+
+    let c1 = bonnx_core.Tensor.f32(bonnx_core.Shape.of_2(2u64, 2u64), [1.0f32, 2.0, 3.0, 4.0])?
+    let c2 = bonnx_core.Tensor.f32(bonnx_core.Shape.of_2(2u64, 1u64), [5.0f32, 6.0f32])?
+    let cat = bonnx_engine.concat_tensors([c1, c2], 1i64)?
+    assert cat.shape == bonnx_core.Shape.of_2(2u64, 3u64)
+    assert cat.f32_view() == Option.Some([1.0f32, 2.0, 5.0, 3.0, 4.0, 6.0])
+
+    let g = bonnx_engine.gather_tensor(sq, bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(2u64), [-1i64, 0i64])?, Option.Some(1i64))?
+    assert g.shape == bonnx_core.Shape.of_2(2u64, 2u64)
+    assert g.f32_view() == Option.Some([3.0f32, 1.0, 6.0, 4.0])
+    let gs = bonnx_engine.gather_tensor(sq, bonnx_core.Tensor.i64(bonnx_core.Shape.scalar(), [1i64])?, Option.Some(0i64))?
+    assert gs.shape == bonnx_core.Shape.of_1(3u64)
+    assert gs.f32_view() == Option.Some([4.0f32, 5.0, 6.0])
+
+    let sh = bonnx_engine.shape_tensor(sq, Option.None, Option.None)?
+    assert sh.i64_view() == Option.Some([2i64, 3i64])
+}
+
+test "cast and reduce mean" {
+    let f = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(3u64), [1.9f32, -2.9, 0.0])?
+    let i = bonnx_engine.cast_tensor(f, .I32)?
+    assert i.i32_view() == Option.Some([1i32, -2, 0])
+    let b = bonnx_engine.cast_tensor(i, .Bool)?
+    assert b.bool_view() == Option.Some([true, true, false])
+    let back = bonnx_engine.cast_tensor(b, .F32)?
+    assert back.f32_view() == Option.Some([1.0f32, 1.0, 0.0])
+
+    let m = bonnx_core.Tensor.f32(bonnx_core.Shape.of_2(2u64, 3u64), [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0])?
+    let r1 = bonnx_engine.reduce_mean_f32(m, Option.Some([-1i64]), bonnx_engine.ReduceOptions { keepdims: true, noop_with_empty_axes: false })?
+    assert r1.shape == bonnx_core.Shape.of_2(2u64, 1u64)
+    assert r1.f32_view() == Option.Some([2.0f32, 5.0f32])
+    let r2 = bonnx_engine.reduce_mean_f32(m, Option.Some([1i64]), bonnx_engine.ReduceOptions { keepdims: false, noop_with_empty_axes: false })?
+    assert r2.shape == bonnx_core.Shape.of_1(2u64)
+    assert r2.f32_view() == Option.Some([2.0f32, 5.0f32])
+    let r3 = bonnx_engine.reduce_mean_f32(m, Option.None, bonnx_engine.ReduceOptions { keepdims: false, noop_with_empty_axes: false })?
+    assert r3.shape == bonnx_core.Shape.scalar()
+    assert r3.f32_view() == Option.Some([3.5f32])
+}
+
+test "dynamic quantize and dequantize linear" {
+    let x = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(3u64), [-1.0f32, 0.0, 1.0])?
+    let (y, scale, zp) = bonnx_engine.dynamic_quantize_linear_f32(x)?
+    let sv = scale.f32_view() ?? []
+    let zv = zp.u8_view() ?? []
+    assert sv.len() == 1u64 && std.f32.abs(sv[0] - 2.0f32 / 255.0f32) < 1e-7f32
+    assert zv == [127u8]
+    assert y.u8_view() == Option.Some([0u8, 127u8, 254u8])
+    let dq = bonnx_engine.dequantize_linear_f32(y, scale, Option.Some(zp), 1i64)?
+    let dv = dq.f32_view() ?? []
+    assert dv.len() == 3u64
+    assert std.f32.abs(dv[0] + 1.0f32) < 0.01f32
+    assert std.f32.abs(dv[1]) < 0.001f32
+    assert std.f32.abs(dv[2] - 1.0f32) < 0.01f32
+
+    let q = bonnx_core.Tensor.i8(bonnx_core.Shape.of_2(2u64, 2u64), [-128i8, 127i8, 64i8, -64i8])?
+    let sc = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(2u64), [1.0f32, 0.5f32])?
+    let zpq = bonnx_core.Tensor.i8(bonnx_core.Shape.of_1(2u64), [0i8, 0i8])?
+    let out = bonnx_engine.dequantize_linear_f32(q, sc, Option.Some(zpq), 1i64)?
+    assert out.f32_view() == Option.Some([-128.0f32, 63.5, 64.0, -32.0])
+}
+
+test "batched matmul with broadcasting" {
+    let a = bonnx_core.Tensor.f32(bonnx_core.Shape.of_3(2u64, 2u64, 3u64), [
+        1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0,
+        7.0, 8.0, 9.0, 10.0, 11.0, 12.0,
+    ])?
+    let b = bonnx_core.Tensor.f32(bonnx_core.Shape.of_3(1u64, 3u64, 2u64), [
+        1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0,
+    ])?
+    let out = bonnx_engine.matmul_f32(a, b)?
+    assert out.shape == bonnx_core.Shape.of_3(2u64, 2u64, 2u64)
+    assert out.f32_view() == Option.Some([
+        22.0f32, 28.0, 49.0, 64.0,
+        76.0, 100.0, 103.0, 136.0,
+    ])
+}
+
+test "MatMulInteger packed SIMD kernel matches generic scalar path" {
+    let av: Vec<u8> = Vec.with_capacity(40u64)
+    for i in 0..40u64 { av.push(((i * 7u64 + 3u64) % 200u64).to_u8()) }
+    let bv: Vec<i8> = Vec.with_capacity(60u64)
+    for i in 0..60u64 { bv.push(((i.to_i64() * 13i64) % 100i64 - 50i64).to_i8()) }
+    let a = bonnx_core.Tensor.u8(bonnx_core.Shape.of_2(2u64, 20u64), av)?
+    let b = bonnx_core.Tensor.i8(bonnx_core.Shape.of_2(20u64, 3u64), bv)?
+    let azp = bonnx_core.Tensor.u8(bonnx_core.Shape.scalar(), [3u8])?
+    let bzp = bonnx_core.Tensor.i8(bonnx_core.Shape.of_1(3u64), [1i8, -2i8, 0i8])?
+    let generic = bonnx_engine.matmul_integer_generic(a, b, Option.Some(azp.clone()), Option.Some(bzp.clone()))?
+    let packed = bonnx_engine.pack_i8_weights(b)?
+    let fast = bonnx_engine.matmul_integer_packed(a, b, Option.Some(azp), Option.Some(bzp), packed)?
+    assert fast.shape == bonnx_core.Shape.of_2(2u64, 3u64)
+    assert fast.i32_view() == generic.i32_view()
+}
+
+test "MatMulInteger packed U8 weights and fused QuantLinear match generic oracle" {
+    let av: Vec<u8> = [5u8, 9, 17, 200, 3, 250, 11, 42]
+    let bv: Vec<u8> = [10u8, 20, 30, 40, 50, 60, 70, 80]
+    let a = bonnx_core.Tensor.u8(bonnx_core.Shape.of_2(2u64, 4u64), av)?
+    let b = bonnx_core.Tensor.u8(bonnx_core.Shape.of_2(4u64, 2u64), bv)?
+    let azp = bonnx_core.Tensor.u8(bonnx_core.Shape.scalar(), [7u8])?
+    let bzp = bonnx_core.Tensor.u8(bonnx_core.Shape.of_1(2u64), [13u8, 29u8])?
+    let packed = bonnx_engine.pack_i8_weights(b)?
+    assert packed.shift == 128i32
+    assert packed.k == 4u64 && packed.n == 2u64
+    let generic = bonnx_engine.matmul_integer_generic(a, b, Option.Some(azp.clone()), Option.Some(bzp.clone()))?
+    let fast = bonnx_engine.matmul_integer_packed(a, b, Option.Some(azp), Option.Some(bzp.clone()), packed)?
+    assert fast.i32_view() == generic.i32_view()
+
+    let ref_i32 = generic.i32_view() ?? []
+    // Fused kernel takes the weight zero points already adjusted by `-packed.shift`,
+    // matching `init_zp_vec` in fusion.
+    let bzp_arg: [i32] = [13i32 - 128i32, 29i32 - 128i32]
+    let w_scale: Vec<f32> = [0.5f32, 0.25f32]
+    let bias: Vec<f32> = [1.0f32, -2.0f32]
+    let a_scale = 0.125f32
+    let fused = bonnx_engine.matmul_integer_fused_f32_serial(a, 7i32, a_scale, w_scale.view_of(), bzp_arg, bias.view_of(), true, packed)?
+    let fv = fused.f32_view() ?? []
+    assert fv.len() == 4u64
+    for r in 0..2u64 {
+        for c in 0..2u64 {
+            let expected = ref_i32[r * 2u64 + c].to_f32() * (a_scale * w_scale[c]) + bias[c]
+            assert std.f32.abs(fv[r * 2u64 + c] - expected) < 1e-4f32
+        }
+    }
+}
+
+test "packed snapshot round-trips U8 weights and decodes v1 blobs" {
+    let model = bonnx_model.Model {
+        ir_version: 9i64,
+        opsets: [bonnx_model.OpsetImport { domain: "", version: 17i64 }],
+        graph: bonnx_model.Graph {
+            name: "packed_u8",
+            nodes: [
+                bonnx_model.Node { inputs: ["a", "w"], outputs: ["y"], op_type: "MatMulInteger" },
+            ],
+            initializers: [
+                bonnx_model.Tensor { name: "w", dims: [2i64, 2i64], data_type: 2i32, raw_data: [10u8, 20, 30, 40] },
+            ],
+            inputs: [bonnx_model.ValueInfo { name: "a" }],
+            outputs: [bonnx_model.ValueInfo { name: "y" }],
+        },
+    }
+    let bytes = bonnx_engine.build_packed_snapshot(model)?
+    let map = bonnx_engine.decode_packed_snapshot(bytes)?
+    let packed = map.get_str("w")?
+    assert packed.k == 2u64 && packed.n == 2u64 && packed.shift == 128i32
+    let pd = packed.data.view_of()
+    assert pd.len() == 4u64
+    assert pd[0] == -118i8 && pd[1] == -98i8 && pd[2] == -108i8 && pd[3] == -88i8
+    let ps = packed.sum_b.view_of()
+    assert ps.len() == 2u64 && ps[0] == -216i32 && ps[1] == -196i32
+
+    // v1 snapshot: no high flag, no shift field; column sums for [1,2,3,4,5,6] (k=2,n=3).
+    let v1: Vec<u8> = [
+        1u8, 0, 0, 0,
+        1, 0, 0, 0, 119,
+        2, 0, 0, 0, 0, 0, 0, 0,
+        3, 0, 0, 0, 0, 0, 0, 0,
+        1, 2, 3, 4, 5, 6,
+        1, 0, 0, 0,
+        2, 0, 0, 0,
+        3, 0, 0, 0,
+    ]
+    let v1_map = bonnx_engine.decode_packed_snapshot(v1)?
+    let old = v1_map.get_str("w")?
+    assert old.k == 2u64 && old.n == 3u64 && old.shift == 0i32
+    let od = old.data.view_of()
+    assert od.len() == 6u64
+    assert od[0] == 1i8 && od[1] == 2i8 && od[2] == 3i8 && od[3] == 4i8 && od[4] == 5i8 && od[5] == 6i8
+    let os = old.sum_b.view_of()
+    assert os.len() == 3u64 && os[0] == 1i32 && os[1] == 2i32 && os[2] == 3i32
+}
+
+test "session executes a multi-node LayerNorm graph and multi-output quantization" {
+    let two = bonnx_model.Attribute {
+        name: "value",
+        attr_type: 4,
+        tensor: Option.Some(bonnx_onnx_tensor_scalar(2.0f32)),
+    }
+    let eps = bonnx_model.Attribute {
+        name: "value",
+        attr_type: 4,
+        tensor: Option.Some(bonnx_onnx_tensor_scalar(1.0e-5f32)),
+    }
+    let axes = bonnx_model.Attribute {
+        name: "axes",
+        attr_type: 7,
+        ints: [-1i64],
+    }
+    let nodes: Vec<bonnx_model.Node> = [
+        bonnx_model.Node { op_type: "ReduceMean", inputs: ["x"], outputs: ["mean"], attributes: [axes.clone()] },
+        bonnx_model.Node { op_type: "Sub", inputs: ["x", "mean"], outputs: ["centered"] },
+        bonnx_model.Node { op_type: "Constant", outputs: ["two"], attributes: [two.clone()] },
+        bonnx_model.Node { op_type: "Pow", inputs: ["centered", "two"], outputs: ["sq"] },
+        bonnx_model.Node { op_type: "ReduceMean", inputs: ["sq"], outputs: ["var"], attributes: [axes.clone()] },
+        bonnx_model.Node { op_type: "Constant", outputs: ["eps"], attributes: [eps.clone()] },
+        bonnx_model.Node { op_type: "Add", inputs: ["var", "eps"], outputs: ["vareps"] },
+        bonnx_model.Node { op_type: "Sqrt", inputs: ["vareps"], outputs: ["std"] },
+        bonnx_model.Node { op_type: "Div", inputs: ["centered", "std"], outputs: ["y"] },
+    ]
+    let x_info = bonnx_model.ValueInfo {
+        name: "x",
+        elem_type: Option.Some(1i32),
+        shape: bonnx_model.TensorShape { dims: [
+            bonnx_model.Dim { value: Option.Some(1i64) },
+            bonnx_model.Dim { value: Option.Some(4i64) },
+        ]},
+    }
+    let model = bonnx_model.Model {
+        ir_version: 6i64,
+        graph: bonnx_model.Graph {
+            name: "layernorm",
+            nodes,
+            inputs: [x_info.clone()],
+            outputs: [bonnx_model.ValueInfo { name: "y", elem_type: Option.Some(1i32), shape: x_info.shape.clone() }],
+        },
+        opsets: [bonnx_model.OpsetImport { domain: "", version: 13i64 }],
+    }
+    let session = Session.load(model)?
+    let inputs: Map<str, bonnx_core.Tensor> = Map.new<str, bonnx_core.Tensor>()
+    inputs.insert("x", bonnx_core.Tensor.f32(bonnx_core.Shape.of_2(1u64, 4u64), [1.0f32, 2.0, 3.0, 4.0])?)
+    let outputs = provide { bonnx_engine.Compute.Cpu } { session.run(inputs)? }
+    let y = outputs.get_str("y")? .f32_view() ?? []
+    let expected_root = std.f32.sqrt(1.25f32 + 1.0e-5f32)
+    assert std.f32.abs(y[0] - (-1.5f32 / expected_root)) < 0.001f32
+    assert std.f32.abs(y[3] - (1.5f32 / expected_root)) < 0.001f32
+
+    let qnodes: Vec<bonnx_model.Node> = [
+        bonnx_model.Node { op_type: "DynamicQuantizeLinear", inputs: ["x"], outputs: ["q", "scale", "zp"] },
+    ]
+    let qmodel = bonnx_model.Model {
+        ir_version: 6i64,
+        graph: bonnx_model.Graph {
+            name: "quant",
+            nodes: qnodes,
+            inputs: [x_info.clone()],
+            outputs: [
+                bonnx_model.ValueInfo { name: "q", elem_type: Option.Some(2i32), shape: x_info.shape.clone() },
+                bonnx_model.ValueInfo { name: "scale", elem_type: Option.Some(1i32), shape: bonnx_model.TensorShape {} },
+                bonnx_model.ValueInfo { name: "zp", elem_type: Option.Some(2i32), shape: bonnx_model.TensorShape {} },
+            ],
+        },
+        opsets: [bonnx_model.OpsetImport { domain: "", version: 11i64 }],
+    }
+    let qsession = Session.load(qmodel)?
+    let qinputs: Map<str, bonnx_core.Tensor> = Map.new<str, bonnx_core.Tensor>()
+    qinputs.insert("x", bonnx_core.Tensor.f32(bonnx_core.Shape.of_2(1u64, 4u64), [-1.0f32, 0.0, 0.0, 1.0])?)
+    let qout = provide { bonnx_engine.Compute.Cpu } { qsession.run(qinputs)? }
+    assert qout.get_str("q")?.shape == bonnx_core.Shape.of_2(1u64, 4u64)
+    assert qout.get_str("scale")?.numel() == 1u64
+    assert qout.get_str("zp")?.numel() == 1u64
+}
+
+priv fn bonnx_onnx_tensor_scalar(v: f32) -> bonnx_model.Tensor {
+    bonnx_model.Tensor { name: "", dims: [], data_type: 1i32, float_data: [v] }
+}
+
+test "session loads external initializer data with offset and length" {
+    let w = bonnx_model.Tensor {
+        name: "w",
+        dims: [2i64],
+        data_type: 1i32,
+        external_data: [
+            bonnx_model.StringEntry { key: "location", value: "weights.bin" },
+            bonnx_model.StringEntry { key: "offset", value: "4" },
+            bonnx_model.StringEntry { key: "length", value: "8" },
+        ],
+    }
+    let model = bonnx_model.Model {
+        ir_version: 6i64,
+        graph: bonnx_model.Graph {
+            name: "ext",
+            nodes: [bonnx_model.Node { op_type: "Add", inputs: ["x", "w"], outputs: ["y"] }],
+            initializers: [w],
+            inputs: [bonnx_model.ValueInfo {
+                name: "x",
+                elem_type: Option.Some(1i32),
+                shape: bonnx_model.TensorShape { dims: [bonnx_model.Dim { value: Option.Some(2i64) }] },
+            }],
+            outputs: [bonnx_model.ValueInfo {
+                name: "y",
+                elem_type: Option.Some(1i32),
+                shape: bonnx_model.TensorShape { dims: [bonnx_model.Dim { value: Option.Some(2i64) }] },
+            }],
+        },
+        opsets: [bonnx_model.OpsetImport { domain: "", version: 13i64 }],
+    }
+    let bytes: Vec<u8> = [0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8]
+    let values: [f32; 2] = [1.5f32, -2.5f32]
+    for v in values {
+        let bits = std.f32.to_bits(v)
+        bytes.push((bits & 0xFFu32).to_u8())
+        bytes.push(((bits >> 8u32) & 0xFFu32).to_u8())
+        bytes.push(((bits >> 16u32) & 0xFFu32).to_u8())
+        bytes.push(((bits >> 24u32) & 0xFFu32).to_u8())
+    }
+    let blobs: Map<str, Vec<u8>> = Map.new<str, Vec<u8>>()
+    blobs.insert("weights.bin", bytes)
+    let session = Session.load_external(model, blobs)?
+    let inputs: Map<str, bonnx_core.Tensor> = Map.new<str, bonnx_core.Tensor>()
+    inputs.insert("x", bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(2u64), [10.0f32, 20.0f32])?)
+    let outputs = provide { bonnx_engine.Compute.Cpu } { session.run(inputs)? }
+    assert outputs.get_str("y")?.f32_view() == Option.Some([11.5f32, 17.5f32])
+}

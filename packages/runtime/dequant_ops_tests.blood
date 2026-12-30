@@ -1,0 +1,21 @@
+namespace bonnx_runtime
+
+test "DequantizePacked Q8_0 and Q4_0 blocks" {
+    let raw: Vec<u8> = Vec.with_capacity(34u64)
+    raw.push(0u8); raw.push(0x3Cu8)
+    for i in 0..32u64 { raw.push(i.to_u8()) }
+    let x = bonnx_core.Tensor.u8(bonnx_core.Shape.of_1(34u64), raw)?
+    let y = dequantize_packed_tensor(x, "gguf:q8_0", [32i64], bonnx_core.DType.F32)?
+    assert y.shape == bonnx_core.Shape.of_1(32u64)
+    let yv = y.f32_view() ?? []
+    assert std.f32.abs(yv[0]) < 0.00001f32
+    assert std.f32.abs(yv[31] - 31.0f32) < 0.00001f32
+
+    let raw4: Vec<u8> = Vec.with_capacity(18u64)
+    raw4.push(0u8); raw4.push(0x3Cu8)
+    for i in 0..16u64 { raw4.push(0x98u8) }
+    let x4 = bonnx_core.Tensor.u8(bonnx_core.Shape.of_1(18u64), raw4)?
+    let y4 = dequantize_packed_tensor(x4, "gguf:q4_0", [32i64], bonnx_core.DType.F32)?
+    let v4 = y4.f32_view() ?? []
+    assert v4[0] == 0.0f32 && v4[16] == 1.0f32
+}

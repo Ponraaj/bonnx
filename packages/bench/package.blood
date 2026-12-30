@@ -1,0 +1,10 @@
+/// Reproducible CPU kernel benchmarks for bonnx.
+Package {
+    name: "bonnx_bench"
+    entry: "bonnx_bench.main"
+    caps: [.Stdio, .Scheduler]
+    deps: [
+        Dep { name: "bonnx_core" }
+        Dep { name: "bonnx_engine" }
+    ]
+}

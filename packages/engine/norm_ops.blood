@@ -1,0 +1,413 @@
+namespace bonnx_engine
+
+// Normalization kernels. Each writes one contiguous output buffer directly
+// from borrowed views, with no intermediate tensor copies.
+
+pub fn rms_normalization_tensor(
+    x: bonnx_core.Tensor,
+    scale: bonnx_core.Tensor,
+    axis: i64,
+    epsilon: f32,
+) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    let dims = x.shape.dims()
+    let rank = dims.len()
+    let ax = x.shape.axis(axis) ?? fail Error.InvalidNode { what: "RMSNormalization axis out of range" }
+    let outer = product_dims(dims, 0u64, ax)
+    let group = product_dims(dims, ax, rank)
+    if scale.numel() != group { fail Error.InvalidNode { what: "RMSNormalization scale size mismatch" } }
+    let out_dims: Vec<u64> = dims.to_vec()
+    let out_shape = bonnx_core.Shape.new(out_dims)
+    if x.dtype() == bonnx_core.DType.F32 && scale.dtype() == bonnx_core.DType.F32 {
+        let xv = x.f32_view() ?? fail Error.InvalidNode { what: "missing f32 view" }
+        let sv = scale.f32_view() ?? fail Error.InvalidNode { what: "missing f32 view" }
+        let out: Vec<f32> = Vec.with_capacity(xv.len())
+        for o in 0..outer {
+            let base = o * group
+            let sum = 0.0f32
+            for i in 0..group { let v = xv[base + i]; sum += v * v }
+            let inv = 1.0f32 / std.f32.sqrt(sum / group.to_f32() + epsilon)
+            for i in 0..group { out.push(xv[base + i] * inv * sv[i]) }
+        }
+        return bonnx_core.Tensor.f32(out_shape, out)?
+    }
+    if x.dtype() == bonnx_core.DType.F64 && scale.dtype() == bonnx_core.DType.F64 {
+        let xv = x.f64_view() ?? fail Error.InvalidNode { what: "missing f64 view" }
+        let sv = scale.f64_view() ?? fail Error.InvalidNode { what: "missing f64 view" }
+        let eps = epsilon.to_f64()
+        let out: Vec<f64> = Vec.with_capacity(xv.len())
+        for o in 0..outer {
+            let base = o * group
+            let sum = 0.0f64
+            for i in 0..group { let v = xv[base + i]; sum += v * v }
+            let inv = 1.0f64 / std.f64.sqrt(sum / group.to_f64() + eps)
+            for i in 0..group { out.push(xv[base + i] * inv * sv[i]) }
+        }
+        return bonnx_core.Tensor.f64(out_shape, out)?
+    }
+    fail Error.UnsupportedDType { dtype: x.dtype().to_onnx() }
+}
+
+pub fn group_normalization_tensor(
+    x: bonnx_core.Tensor,
+    scale: bonnx_core.Tensor,
+    bias: bonnx_core.Tensor,
+    num_groups: u64,
+    epsilon: f32,
+) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    let dims = x.shape.dims()
+    if dims.len() < 2u64 { fail Error.InvalidNode { what: "GroupNormalization requires rank >= 2" } }
+    if num_groups == 0u64 || dims[1] % num_groups != 0u64 {
+        fail Error.InvalidNode { what: "GroupNormalization channels must be divisible by num_groups" }
+    }
+    if scale.numel() != dims[1] || bias.numel() != dims[1] {
+        fail Error.InvalidNode { what: "GroupNormalization scale/bias must match channels" }
+    }
+    if x.dtype() != scale.dtype() || x.dtype() != bias.dtype() {
+        fail Error.UnsupportedCast { from: x.dtype(), to: scale.dtype() }
+    }
+    let n = dims[0]
+    let c = dims[1]
+    let spatial = product_dims(dims, 2u64, dims.len())
+    let cg = c / num_groups
+    let group_size = cg * spatial
+    let out_shape = bonnx_core.Shape.new(dims.to_vec())
+    if x.dtype() == bonnx_core.DType.F32 {
+        let xv = x.f32_view() ?? fail Error.InvalidNode { what: "missing f32 view" }
+        let sv = scale.f32_view() ?? fail Error.InvalidNode { what: "missing f32 view" }
+        let bv = bias.f32_view() ?? fail Error.InvalidNode { what: "missing f32 view" }
+        let out: Vec<f32> = Vec.with_capacity(xv.len())
+        for ni in 0..n {
+            for g in 0..num_groups {
+                let c0 = g * cg
+                let base = (ni * c + c0) * spatial
+                let sum = 0.0f32
+                for i in 0..group_size { sum += xv[base + i] }
+                let mean = sum / group_size.to_f32()
+                let var_sum = 0.0f32
+                for i in 0..group_size { let d = xv[base + i] - mean; var_sum += d * d }
+                let inv = 1.0f32 / std.f32.sqrt(var_sum / group_size.to_f32() + epsilon)
+                for ci in 0..cg {
+                    let ch = c0 + ci
+                    let s = sv[ch]
+                    let b = bv[ch]
+                    let cell = base + ci * spatial
+                    for j in 0..spatial { out.push((xv[cell + j] - mean) * inv * s + b) }
+                }
+            }
+        }
+        return bonnx_core.Tensor.f32(out_shape, out)?
+    }
+    if x.dtype() == bonnx_core.DType.F64 {
+        let xv = x.f64_view() ?? fail Error.InvalidNode { what: "missing f64 view" }
+        let sv = scale.f64_view() ?? fail Error.InvalidNode { what: "missing f64 view" }
+        let bv = bias.f64_view() ?? fail Error.InvalidNode { what: "missing f64 view" }
+        let eps = epsilon.to_f64()
+        let out: Vec<f64> = Vec.with_capacity(xv.len())
+        for ni in 0..n {
+            for g in 0..num_groups {
+                let c0 = g * cg
+                let base = (ni * c + c0) * spatial
+                let sum = 0.0f64
+                for i in 0..group_size { sum += xv[base + i] }
+                let mean = sum / group_size.to_f64()
+                let var_sum = 0.0f64
+                for i in 0..group_size { let d = xv[base + i] - mean; var_sum += d * d }
+                let inv = 1.0f64 / std.f64.sqrt(var_sum / group_size.to_f64() + eps)
+                for ci in 0..cg {
+                    let ch = c0 + ci
+                    let s = sv[ch]
+                    let b = bv[ch]
+                    let cell = base + ci * spatial
+                    for j in 0..spatial { out.push((xv[cell + j] - mean) * inv * s + b) }
+                }
+            }
+        }
+        return bonnx_core.Tensor.f64(out_shape, out)?
+    }
+    fail Error.UnsupportedDType { dtype: x.dtype().to_onnx() }
+}
+
+pub fn mean_variance_normalization_tensor(
+    x: bonnx_core.Tensor,
+    axes: [i64],
+    epsilon: f32,
+) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    let dims = x.shape.dims()
+    let rank = dims.len()
+    let strides = x.shape.strides()
+    let reduced: Vec<bool> = Vec.filled(rank, false)
+    if axes.len() == 0u64 {
+        for i in 0..rank { reduced[i] = true }
+    } else {
+        for axis in axes {
+            let ax = x.shape.axis(axis) ?? fail Error.InvalidNode { what: "MeanVarianceNormalization axis out of range" }
+            reduced[ax] = true
+        }
+    }
+    let group_strides: Vec<u64> = Vec.filled(rank, 0u64)
+    let group_stride: u64 = 1u64
+    for d in 0..rank {
+        if !reduced[d] {
+            group_strides[d] = group_stride
+            group_stride *= dims[d]
+        }
+    }
+    let group_count = group_stride
+    let reduce_count: u64 = {
+        let p = 1u64
+        for d in 0..rank { if reduced[d] { p *= dims[d] } }
+        p
+    }
+    if reduce_count == 0u64 { fail Error.InvalidNode { what: "MeanVarianceNormalization zero-sized reduction" } }
+    let out_shape = x.shape.clone()
+    if x.dtype() == bonnx_core.DType.F32 {
+        let xv = x.f32_view() ?? fail Error.InvalidNode { what: "missing f32 view" }
+        let sums: Vec<f32> = Vec.filled(group_count, 0.0f32)
+        let sumsq: Vec<f32> = Vec.filled(group_count, 0.0f32)
+        for i in 0..xv.len() {
+            let g = group_of_index(i, dims, strides, group_strides)
+            let v = xv[i]
+            sums[g] += v
+            sumsq[g] += v * v
+        }
+        let rc = reduce_count.to_f32()
+        for g in 0..group_count {
+            let m = sums[g] / rc
+            let var = sumsq[g] / rc - m * m
+            sums[g] = m
+            sumsq[g] = 1.0f32 / (std.f32.sqrt(std.f32.abs(var)) + epsilon)
+        }
+        let out: Vec<f32> = Vec.with_capacity(xv.len())
+        for i in 0..xv.len() {
+            let g = group_of_index(i, dims, strides, group_strides)
+            out.push((xv[i] - sums[g]) * sumsq[g])
+        }
+        return bonnx_core.Tensor.f32(out_shape, out)?
+    }
+    if x.dtype() == bonnx_core.DType.F64 {
+        let xv = x.f64_view() ?? fail Error.InvalidNode { what: "missing f64 view" }
+        let sums: Vec<f64> = Vec.filled(group_count, 0.0f64)
+        let sumsq: Vec<f64> = Vec.filled(group_count, 0.0f64)
+        for i in 0..xv.len() {
+            let g = group_of_index(i, dims, strides, group_strides)
+            let v = xv[i]
+            sums[g] += v
+            sumsq[g] += v * v
+        }
+        let eps = epsilon.to_f64()
+        let rc = reduce_count.to_f64()
+        for g in 0..group_count {
+            let m = sums[g] / rc
+            let var = sumsq[g] / rc - m * m
+            sums[g] = m
+            sumsq[g] = 1.0f64 / (std.f64.sqrt(std.f64.abs(var)) + eps)
+        }
+        let out: Vec<f64> = Vec.with_capacity(xv.len())
+        for i in 0..xv.len() {
+            let g = group_of_index(i, dims, strides, group_strides)
+            out.push((xv[i] - sums[g]) * sumsq[g])
+        }
+        return bonnx_core.Tensor.f64(out_shape, out)?
+    }
+    fail Error.UnsupportedDType { dtype: x.dtype().to_onnx() }
+}
+
+@inline
+priv fn group_of_index(
+    flat: u64,
+    dims: [u64],
+    strides: [u64],
+    group_strides: [u64],
+) -> u64 {
+    let g = 0u64
+    for d in 0..dims.len() {
+        if group_strides[d] != 0u64 {
+            let coord = (flat / strides[d]) % dims[d]
+            g += coord * group_strides[d]
+        }
+    }
+    g
+}
+
+pub fn lp_normalization_tensor(
+    x: bonnx_core.Tensor,
+    p: i64,
+    axis: i64,
+) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    if p <= 0i64 { fail Error.InvalidNode { what: "LpNormalization p must be positive" } }
+    let dims = x.shape.dims()
+    let rank = dims.len()
+    let ax = x.shape.axis(axis) ?? fail Error.InvalidNode { what: "LpNormalization axis out of range" }
+    let outer = product_dims(dims, 0u64, ax)
+    let axis_dim = dims[ax]
+    let inner = product_dims(dims, ax + 1u64, rank)
+    let shape = x.shape.clone()
+    let pf = p.to_f32()
+    let inv_p = 1.0f32 / pf
+    if x.dtype() == bonnx_core.DType.F32 {
+        let xv = x.f32_view() ?? fail Error.InvalidNode { what: "missing f32 view" }
+        let out: Vec<f32> = Vec.filled(xv.len(), 0.0f32)
+        for o in 0..outer {
+            for in_i in 0..inner {
+                let base = o * axis_dim * inner + in_i
+                let maxabs = 0.0f32
+                for a in 0..axis_dim {
+                    let v = xv[base + a * inner]
+                    let av = std.f32.abs(v)
+                    if av > maxabs { maxabs = av }
+                }
+                if maxabs == 0.0f32 { continue }
+                let sum = 0.0f32
+                for a in 0..axis_dim {
+                    let q = std.f32.abs(xv[base + a * inner]) / maxabs
+                    sum += if p == 1i64 { q } else if p == 2i64 { q * q } else { std.f32.pow(q, pf) }
+                }
+                let norm = std.f32.pow(sum, inv_p)
+                let inv = 1.0f32 / (maxabs * norm)
+                for a in 0..axis_dim { out[base + a * inner] = xv[base + a * inner] * inv }
+            }
+        }
+        return bonnx_core.Tensor.f32(shape, out)?
+    }
+    if x.dtype() == bonnx_core.DType.F64 {
+        let xv = x.f64_view() ?? fail Error.InvalidNode { what: "missing f64 view" }
+        let out: Vec<f64> = Vec.filled(xv.len(), 0.0f64)
+        let p64 = p.to_f64()
+        let inv_p64 = 1.0f64 / p64
+        for o in 0..outer {
+            for in_i in 0..inner {
+                let base = o * axis_dim * inner + in_i
+                let maxabs = 0.0f64
+                for a in 0..axis_dim {
+                    let v = xv[base + a * inner]
+                    let av = std.f64.abs(v)
+                    if av > maxabs { maxabs = av }
+                }
+                if maxabs == 0.0f64 { continue }
+                let sum = 0.0f64
+                for a in 0..axis_dim {
+                    let q = std.f64.abs(xv[base + a * inner]) / maxabs
+                    sum += if p == 1i64 { q } else if p == 2i64 { q * q } else { std.f64.pow(q, p64) }
+                }
+                let norm = std.f64.pow(sum, inv_p64)
+                let inv = 1.0f64 / (maxabs * norm)
+                for a in 0..axis_dim { out[base + a * inner] = xv[base + a * inner] * inv }
+            }
+        }
+        return bonnx_core.Tensor.f64(shape, out)?
+    }
+    fail Error.UnsupportedDType { dtype: x.dtype().to_onnx() }
+}
+
+pub fn lrn_tensor(
+    x: bonnx_core.Tensor,
+    size: u64,
+    alpha: f32,
+    beta: f32,
+    bias: f32,
+) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    let dims = x.shape.dims()
+    if dims.len() < 2u64 { fail Error.InvalidNode { what: "LRN requires rank >= 2" } }
+    if size == 0u64 { fail Error.InvalidNode { what: "LRN size must be positive" } }
+    let n = dims[0]
+    let c = dims[1]
+    let spatial = product_dims(dims, 2u64, dims.len())
+    let c1 = (size - 1u64) / 2u64
+    let c2 = size / 2u64 + 1u64
+    let shape = x.shape.clone()
+    if x.dtype() == bonnx_core.DType.F32 {
+        let xv = x.f32_view() ?? fail Error.InvalidNode { what: "missing f32 view" }
+        let out: Vec<f32> = Vec.with_capacity(xv.len())
+        let a_over_n = alpha / size.to_f32()
+        for ni in 0..n {
+            let nbase = ni * c * spatial
+            for ch in 0..c {
+                let begin = if ch > c1 { ch - c1 } else { 0u64 }
+                let end = std.num.min(c, ch + c2)
+                for s in 0..spatial {
+                    let sum = 0.0f32
+                    for k in begin..end {
+                        let v = xv[nbase + k * spatial + s]
+                        sum += v * v
+                    }
+                    let denom = std.f32.pow(bias + a_over_n * sum, beta)
+                    out.push(xv[nbase + ch * spatial + s] / denom)
+                }
+            }
+        }
+        return bonnx_core.Tensor.f32(shape, out)?
+    }
+    if x.dtype() == bonnx_core.DType.F64 {
+        let xv = x.f64_view() ?? fail Error.InvalidNode { what: "missing f64 view" }
+        let out: Vec<f64> = Vec.with_capacity(xv.len())
+        let a = alpha.to_f64()
+        let b = beta.to_f64()
+        let bi = bias.to_f64()
+        let a_over_n = a / size.to_f64()
+        for ni in 0..n {
+            let nbase = ni * c * spatial
+            for ch in 0..c {
+                let begin = if ch > c1 { ch - c1 } else { 0u64 }
+                let end = std.num.min(c, ch + c2)
+                for s in 0..spatial {
+                    let sum = 0.0f64
+                    for k in begin..end {
+                        let v = xv[nbase + k * spatial + s]
+                        sum += v * v
+                    }
+                    let denom = std.f64.pow(bi + a_over_n * sum, b)
+                    out.push(xv[nbase + ch * spatial + s] / denom)
+                }
+            }
+        }
+        return bonnx_core.Tensor.f64(shape, out)?
+    }
+    fail Error.UnsupportedDType { dtype: x.dtype().to_onnx() }
+}
+
+pub fn global_lp_pool_tensor(x: bonnx_core.Tensor, p: i64) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    if p <= 0i64 { fail Error.InvalidNode { what: "GlobalLpPool p must be positive" } }
+    let dims = x.shape.dims()
+    if dims.len() < 2u64 { fail Error.InvalidNode { what: "GlobalLpPool requires rank >= 2" } }
+    let n = dims[0]
+    let c = dims[1]
+    let spatial = product_dims(dims, 2u64, dims.len())
+    let out_dims: Vec<u64> = Vec.with_capacity(dims.len())
+    out_dims.push(n)
+    out_dims.push(c)
+    for _ in 2..dims.len() { out_dims.push(1u64) }
+    let out_shape = bonnx_core.Shape.new(out_dims)
+    let pf = p.to_f32()
+    let inv_p = 1.0f32 / pf
+    if x.dtype() == bonnx_core.DType.F32 {
+        let xv = x.f32_view() ?? fail Error.InvalidNode { what: "missing f32 view" }
+        let out: Vec<f32> = Vec.with_capacity(n * c)
+        for i in 0..n * c {
+            let base = i * spatial
+            let sum = 0.0f32
+            for j in 0..spatial {
+                let a = std.f32.abs(xv[base + j])
+                sum += if p == 1i64 { a } else if p == 2i64 { a * a } else { std.f32.pow(a, pf) }
+            }
+            out.push(if p == 1i64 { sum } else if p == 2i64 { std.f32.sqrt(sum) } else { std.f32.pow(sum, inv_p) })
+        }
+        return bonnx_core.Tensor.f32(out_shape, out)?
+    }
+    if x.dtype() == bonnx_core.DType.F64 {
+        let xv = x.f64_view() ?? fail Error.InvalidNode { what: "missing f64 view" }
+        let out: Vec<f64> = Vec.with_capacity(n * c)
+        let p64 = p.to_f64()
+        let inv_p64 = 1.0f64 / p64
+        for i in 0..n * c {
+            let base = i * spatial
+            let sum = 0.0f64
+            for j in 0..spatial {
+                let a = std.f64.abs(xv[base + j])
+                sum += if p == 1i64 { a } else if p == 2i64 { a * a } else { std.f64.pow(a, p64) }
+            }
+            out.push(if p == 1i64 { sum } else if p == 2i64 { std.f64.sqrt(sum) } else { std.f64.pow(sum, inv_p64) })
+        }
+        return bonnx_core.Tensor.f64(out_shape, out)?
+    }
+    fail Error.UnsupportedDType { dtype: x.dtype().to_onnx() }
+}

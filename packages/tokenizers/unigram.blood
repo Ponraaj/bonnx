@@ -1,0 +1,468 @@
+namespace bonnx_tokenizers
+
+/// Unigram / SentencePiece-style tokenizer configuration.
+@derive(Copy, Eq, Show)
+pub struct UnigramConfig {
+    pub max_length: u64 = 512u64
+    pub pad_id: i64 = 0i64
+    pub pad_left: bool = false
+    pub pad_length: u64 = 0u64
+    pub pad_to_multiple_of: u64 = 0u64
+}
+
+/// A SentencePiece/Unigram tokenizer loaded from HuggingFace `tokenizer.json`.
+/// Segmentation uses Viterbi search over the vocabulary log-probabilities with
+/// optional byte fallback (`<0xXX>` tokens) and added/special tokens.
+pub struct Unigram {
+    priv vocab: Map<str, i64>,
+    priv scores: Map<str, f64>,
+    priv id_to_token: Map<i64, str>,
+    priv added: Map<str, i64>,
+    priv unk_id: i64,
+    priv unk_token: str,
+    priv byte_fallback: bool,
+    priv metaspace: bool,
+    priv max_token_bytes: u64,
+    priv min_score: f64,
+    priv opts: UnigramConfig,
+    priv prefix_special: Vec<(str, i64)>,
+    priv suffix_special: Vec<(str, i64)>,
+}
+
+priv fn unigram_byte_token(b: u8) -> str {
+    let hex = "0123456789ABCDEF"
+    let hi = (b >> 4u8).to_u64()
+    let lo = (b & 15u8).to_u64()
+    let s = "<0x"
+    s.push(hex[hi..hi + 1u64])
+    s.push(hex[lo..lo + 1u64])
+    s.push(">")
+    s
+}
+
+priv fn unigram_hex_digit(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return Option.Some(b - 48u8) }
+    if b >= 65u8 && b <= 70u8 { return Option.Some(b - 55u8) }
+    if b >= 97u8 && b <= 102u8 { return Option.Some(b - 87u8) }
+    Option.None
+}
+
+priv fn unigram_added_at(w: Unigram, text: str, at: u64) -> Option<(str, i64, u64)> {
+    let best_len: u64 = 0u64
+    let best_id = 0i64
+    let best_tok: str = ""
+    w.added.for_each { tok, id => {
+        let tl = tok.len()
+        if tl > best_len && at + tl <= text.len && text[at..at + tl] == tok {
+            best_len = tl
+            best_id = id
+            best_tok = tok.clone()
+        }
+    } }
+    if best_len == 0u64 { Option.None } else { Option.Some((best_tok, best_id, best_len)) }
+}
+
+priv fn unigram_normalize(w: Unigram, text: str) -> str {
+    let collapsed: str = ""
+    std.text.reserve(mut collapsed, text.len)
+    let at: u64 = 0u64
+    let pending_space = false
+    while at < text.len {
+        let d: std.text.Decoded = std.text.decode_char(text, at)
+        at += d.len
+        if bonnx_wordpiece.is_whitespace(d.c) {
+            if collapsed.len() > 0u64 { pending_space = true }
+            continue
+        }
+        if pending_space {
+            collapsed.push(" ")
+            pending_space = false
+        }
+        collapsed.push_char(std.text.Char(d.c))
+    }
+    let trimmed = collapsed.trim().clone()
+    if trimmed.len() == 0u64 { return "" }
+    if !w.metaspace { return trimmed }
+    let replaced = trimmed.replace(" ", "▁")
+    let out: str = "▁"
+    out.push(replaced)
+    out
+}
+
+priv fn unigram_emit_unknown(
+    w: Unigram,
+    segment: str,
+    start: u64,
+    end: u64,
+) -> (Vec<i64>, Vec<str>, f64) {
+    let ids: Vec<i64> = Vec.new<i64>()
+    let tokens: Vec<str> = Vec.new<str>()
+    let score = 0.0f64
+    if w.byte_fallback {
+        let ok = true
+        for i in start..end {
+            let tok = unigram_byte_token(segment.byte(i))
+            if w.vocab.lookup_str(tok) is .Some(id) && w.scores.lookup_str(tok) is .Some(sc) {
+                ids.push(id)
+                tokens.push(tok)
+                score += sc
+            } else {
+                ok = false
+                break
+            }
+        }
+        if ok && ids.len() > 0u64 { return (ids, tokens, score) }
+    }
+    let _ = ids
+    let _ = tokens
+    let one: Vec<i64> = [w.unk_id]
+    let one_tok: Vec<str> = [w.unk_token.clone()]
+    (one, one_tok, w.min_score - 10.0f64)
+}
+
+priv fn unigram_viterbi(w: Unigram, normalized: str, budget: u64) -> (Vec<i64>, Vec<str>) {
+    let ids: Vec<i64> = Vec.new<i64>()
+    let tokens: Vec<str> = Vec.new<str>()
+    if normalized.len() == 0u64 || budget == 0u64 { return (ids, tokens) }
+    let offsets: Vec<u64> = Vec.new<u64>()
+    offsets.push(0u64)
+    let at: u64 = 0u64
+    while at < normalized.len() {
+        let d: std.text.Decoded = std.text.decode_char(normalized, at)
+        at += d.len
+        offsets.push(at)
+    }
+    let nchars = offsets.len() - 1u64
+    let neg_inf = -1.0e300f64
+    let dp: Vec<f64> = Vec.filled(nchars + 1u64, neg_inf)
+    let prev: Vec<u64> = Vec.filled(nchars + 1u64, 0u64)
+    let has: Vec<bool> = Vec.filled(nchars + 1u64, false)
+    let back_ids: Vec<Vec<i64>> = Vec.new<Vec<i64>>()
+    let back_tokens: Vec<Vec<str>> = Vec.new<Vec<str>>()
+    for _ in 0..=nchars {
+        back_ids.push(Vec.new<i64>())
+        back_tokens.push(Vec.new<str>())
+    }
+    dp[0] = 0.0f64
+    has[0] = true
+    for i in 0..nchars {
+        if !has[i] { continue }
+        let base_score = dp[i]
+        // Known vocabulary tokens (longest candidate span bounded by max token bytes).
+        let j = i + 1u64
+        while j <= nchars && offsets[j] - offsets[i] <= w.max_token_bytes {
+            let key: str = normalized[offsets[i]..offsets[j]].clone()
+            if w.scores.lookup_str(key) is .Some(sc) && w.vocab.lookup_str(key) is .Some(id) {
+                let cand = base_score + sc
+                if !has[j] || cand > dp[j] {
+                    dp[j] = cand
+                    has[j] = true
+                    prev[j] = i
+                    back_ids[j] = [id]
+                    back_tokens[j] = [key]
+                }
+            }
+            j += 1u64
+        }
+        // Unknown/byte fallback transition for one Unicode scalar.
+        let (unk_ids, unk_tokens, unk_score) = unigram_emit_unknown(w, normalized, offsets[i], offsets[i + 1u64])
+        let cand = base_score + unk_score
+        if !has[i + 1u64] || cand > dp[i + 1u64] {
+            dp[i + 1u64] = cand
+            has[i + 1u64] = true
+            prev[i + 1u64] = i
+            back_ids[i + 1u64] = unk_ids
+            back_tokens[i + 1u64] = unk_tokens
+        }
+    }
+    let id_chunks: Vec<Vec<i64>> = Vec.new<Vec<i64>>()
+    let tok_chunks: Vec<Vec<str>> = Vec.new<Vec<str>>()
+    let pos = nchars
+    while pos > 0u64 {
+        if !has[pos] { break }
+        id_chunks.push(back_ids[pos].clone())
+        tok_chunks.push(back_tokens[pos].clone())
+        pos = prev[pos]
+    }
+    let count = id_chunks.len()
+    let ci = 0u64
+    while ci < count && ids.len() < budget {
+        let idx = count - 1u64 - ci
+        for id in id_chunks[idx] {
+            if ids.len() >= budget { break }
+            ids.push(id)
+        }
+        for tok in tok_chunks[idx] {
+            if tokens.len() >= budget { break }
+            tokens.push(tok.clone())
+        }
+        ci += 1u64
+    }
+    (ids, tokens)
+}
+
+priv fn unigram_encode_segment(
+    w: Unigram,
+    text: str,
+    budget: u64,
+    mut ids: Vec<i64>,
+    mut tokens: Vec<str>,
+) {
+    if text.len() == 0u64 || ids.len() >= budget { return }
+    let normalized = unigram_normalize(w, text)
+    let remaining = budget - ids.len()
+    let (seg_ids, seg_tokens) = unigram_viterbi(w, normalized, remaining)
+    for id in seg_ids { ids.push(id) }
+    for tok in move seg_tokens { tokens.push(tok) }
+}
+
+pub fn Unigram.from_tokenizer_json(text: str, max_length: u64) -> Unigram fails { bonnx_wordpiece.Error, std.json.Bad } {
+    let raw: Vec<u8> = std.bytes.of_str(text)
+    let root: std.json.Cursor = std.json.Cursor.new(raw.view_of())
+    let model: std.json.Cursor = root.field("model")?
+    let vocab_cursor: std.json.Cursor = model.field("vocab")?
+    let vocab: Map<str, i64> = Map.new<str, i64>()
+    let scores: Map<str, f64> = Map.new<str, f64>()
+    let id_to_token: Map<i64, str> = Map.new<i64, str>()
+    let idx: i64 = 0i64
+    let metaspace = false
+    let max_token_bytes: u64 = 1u64
+    let min_score: f64 = 0.0f64
+    let has_score = false
+    loop {
+        match vocab_cursor.next_elem()? {
+            .None => break,
+            .Some(elem) => {
+                let inner = elem
+                let tok_c = inner.next_elem()? ?? fail bonnx_wordpiece.Error.InvalidTokenizerJson { what: "missing unigram vocab entry" }
+                let tok: str = tok_c.as_str()?
+                let score_c = inner.next_elem()? ?? fail bonnx_wordpiece.Error.InvalidTokenizerJson { what: "missing unigram vocab score" }
+                let sc: f64 = score_c.as_f64()?
+                if tok.contains("▁") { metaspace = true }
+                if tok.len() > max_token_bytes { max_token_bytes = tok.len() }
+                if !has_score || sc < min_score {
+                    min_score = sc
+                    has_score = true
+                }
+                vocab.insert(tok.clone(), idx)
+                scores.insert(tok.clone(), sc)
+                id_to_token.insert(idx, tok)
+                idx += 1i64
+            },
+        }
+    }
+    if vocab.len() == 0u64 { fail bonnx_wordpiece.Error.InvalidTokenizerJson { what: "Unigram vocabulary is empty" } }
+    let added: Map<str, i64> = Map.new<str, i64>()
+    if root.opt_field("added_tokens")? is .Some(ac) {
+        let cursor = ac
+        loop {
+            match cursor.next_elem()? {
+                .None => break,
+                .Some(elem) => {
+                    let content = elem.opt_str("content")?
+                    let id = elem.opt_i64("id")?
+                    if content is .Some(c) && id is .Some(v) {
+                        added.insert(c, v)
+                    }
+                },
+            }
+        }
+    }
+    let unk_id: i64 = model.opt_i64("unk_id")?
+        ?? vocab.lookup_str("<unk>")
+        ?? 0i64
+    let unk_token: str = model.opt_str("unk_token")?
+        ?? id_to_token.lookup(unk_id)
+        ?? "<unk>"
+    let byte_fallback = model.bool_or("byte_fallback", false)? || root.bool_or("byte_fallback", false)?
+    let configured_ml: u64 = if root.opt_field("truncation")? is .Some(tc) {
+        if tc.opt_i64("max_length")? is .Some(v) && v > 0i64 { v.to_u64() } else { max_length }
+    } else { max_length }
+    let mut_pad_id: i64 = vocab.lookup_str("<pad>") ?? added.lookup_str("<pad>") ?? 0i64
+    let pad_left = false
+    let pad_length: u64 = 0u64
+    let pad_multiple: u64 = 0u64
+    if root.opt_field("padding")? is .Some(pc) {
+        if pc.opt_i64("pad_id")? is .Some(v) { mut_pad_id = v }
+        if pc.opt_str("direction")? is .Some(dir) && dir == "Left" { pad_left = true }
+        if pc.opt_i64("length")? is .Some(v) && v > 0i64 { pad_length = v.to_u64() }
+        if pc.opt_i64("pad_to_multiple_of")? is .Some(v) && v > 0i64 { pad_multiple = v.to_u64() }
+    }
+    added.for_each { key, value => {
+        id_to_token.insert(value, key.clone())
+        vocab.insert(key.clone(), value)
+    } }
+    let opts = UnigramConfig {
+        max_length: configured_ml,
+        pad_id: mut_pad_id,
+        pad_left,
+        pad_length,
+        pad_to_multiple_of: pad_multiple,
+    }
+    let (prefix_special, suffix_special) = parse_post_processor(root, vocab, id_to_token)?
+    Unigram {
+        vocab,
+        scores,
+        id_to_token,
+        added,
+        unk_id,
+        unk_token,
+        byte_fallback,
+        metaspace,
+        max_token_bytes,
+        min_score,
+        opts,
+        prefix_special,
+        suffix_special,
+    }
+}
+
+pub fn Unigram.vocab_size(w: Unigram) -> u64 { w.vocab.len() }
+pub fn Unigram.unk_id(w: Unigram) -> i64 { w.unk_id }
+pub fn Unigram.token_to_id(w: Unigram, token: str) -> Option<i64> { w.vocab.lookup_str(token) }
+pub fn Unigram.id_to_token(w: Unigram, id: i64) -> Option<str> { w.id_to_token.lookup(id) }
+
+pub fn Unigram.encode(w: Unigram, text: str, max_length: u64) -> bonnx_wordpiece.Encoding {
+    let limit = if max_length == 0u64 { w.opts.max_length } else { max_length }
+    let reserve = w.prefix_special.len() + w.suffix_special.len()
+    let body_limit = if limit > reserve { limit - reserve } else { 0u64 }
+    let ids: Vec<i64> = Vec.new<i64>()
+    let tokens: Vec<str> = Vec.new<str>()
+    for pair in w.prefix_special {
+        let (tok, id) = pair
+        if ids.len() < limit {
+            ids.push(id)
+            tokens.push(tok.clone())
+        }
+    }
+    let body_target = ids.len() + body_limit
+    let normal: str = ""
+    let at = 0u64
+    while at < text.len && ids.len() < body_target {
+        if unigram_added_at(w, text, at) is .Some(found) {
+            let (tok, id, len) = found
+            if normal.len() > 0u64 {
+                unigram_encode_segment(w, normal, body_target, mut ids, mut tokens)
+                normal.clear()
+            }
+            if ids.len() < body_target {
+                ids.push(id)
+                tokens.push(tok)
+            }
+            at += len
+        } else {
+            let d: std.text.Decoded = std.text.decode_char(text, at)
+            normal.push(text[at..at + d.len])
+            at += d.len
+        }
+    }
+    if normal.len() > 0u64 && ids.len() < body_target {
+        unigram_encode_segment(w, normal, body_target, mut ids, mut tokens)
+    }
+    for pair in w.suffix_special {
+        let (tok, id) = pair
+        if ids.len() < limit {
+            ids.push(id)
+            tokens.push(tok.clone())
+        }
+    }
+    let n = ids.len()
+    bonnx_wordpiece.Encoding {
+        ids,
+        type_ids: Vec.filled(n, 0i64),
+        attention_mask: Vec.filled(n, 1i64),
+        tokens,
+    }
+}
+
+pub fn Unigram.encode_default(w: Unigram, text: str) -> bonnx_wordpiece.Encoding { w.encode(text, w.opts.max_length) }
+
+/// Sentence-pair encoding with segment 0 for `text_a` and 1 for `text_b`,
+/// truncating the longer segment first to stay within `max_length`. Passing
+/// `0` uses the configured `max_length` from `tokenizer.json`.
+pub fn Unigram.encode_pair(w: Unigram, text_a: str, text_b: str, max_length: u64) -> bonnx_wordpiece.Encoding {
+    let limit = if max_length == 0u64 { w.opts.max_length } else { max_length }
+    let a = w.encode(text_a, limit)
+    let b = w.encode(text_b, limit)
+    let len_a = a.ids.len()
+    let len_b = b.ids.len()
+    while len_a + len_b > limit {
+        if len_a >= len_b && len_a > 0u64 { len_a -= 1u64 }
+        else if len_b > 0u64 { len_b -= 1u64 }
+        else { break }
+    }
+    let total = len_a + len_b
+    let ids: Vec<i64> = Vec.with_capacity(total)
+    let tokens: Vec<str> = Vec.with_capacity(total)
+    let types: Vec<i64> = Vec.with_capacity(total)
+    let mask: Vec<i64> = Vec.with_capacity(total)
+    for i in 0..len_a {
+        ids.push(a.ids[i])
+        tokens.push(a.tokens[i].clone())
+        types.push(0i64)
+        mask.push(1i64)
+    }
+    for i in 0..len_b {
+        ids.push(b.ids[i])
+        tokens.push(b.tokens[i].clone())
+        types.push(1i64)
+        mask.push(1i64)
+    }
+    bonnx_wordpiece.Encoding { ids, type_ids: types, attention_mask: mask, tokens }
+}
+
+pub fn Unigram.decode(w: Unigram, ids: [i64], skip_special: bool) -> str {
+    let bytes = std.bytes.Bytes.new()
+    for id in ids {
+        let tok: str = w.id_to_token.lookup(id) ?? ""
+        if skip_special && (w.added.contains_str(tok) || tok == "<s>" || tok == "</s>" || tok == "<pad>") { continue }
+        if tok.len() == 6u64 && tok.starts_with("<0x") && tok.ends_with(">") {
+            let h = unigram_hex_digit(tok.byte(3u64))
+            let l = unigram_hex_digit(tok.byte(4u64))
+            if h is .Some(hi) && l is .Some(lo) {
+                bytes.push_byte((hi.to_u32() << 4u32 | lo.to_u32()).to_u8())
+                continue
+            }
+        }
+        let replaced = tok.replace("▁", " ")
+        bytes.push_str(replaced)
+    }
+    let text = std.text.from_utf8_slice(bytes.view_of()) ?? ""
+    if text.starts_with(" ") { return text[1u64..].clone() }
+    text
+}
+
+pub fn Unigram.pad(w: Unigram, move enc: bonnx_wordpiece.Encoding, length: u64) -> bonnx_wordpiece.Encoding {
+    let pad_token = w.id_to_token.lookup(w.opts.pad_id) ?? "<pad>"
+    if w.opts.pad_left { enc.pad_to_sided(length, w.opts.pad_id, pad_token, true) }
+    else { enc.pad_to_sided(length, w.opts.pad_id, pad_token, false) }
+}
+
+pub fn Unigram.encode_batch(
+    w: Unigram,
+    texts: [str],
+    max_length: u64,
+    pad_to_longest: bool,
+) -> Vec<bonnx_wordpiece.Encoding> {
+    let out: Vec<bonnx_wordpiece.Encoding> = Vec.with_capacity(texts.len())
+    let longest: u64 = 0u64
+    for text in texts {
+        let enc = w.encode(text, max_length)
+        let len = enc.ids.len()
+        if len > longest { longest = len }
+        out.push(enc)
+    }
+    if pad_to_longest {
+        let mut_target: u64 = if w.opts.pad_length > 0u64 { w.opts.pad_length } else { longest }
+        if w.opts.pad_to_multiple_of > 0u64 {
+            let mult = w.opts.pad_to_multiple_of
+            let rem = mut_target % mult
+            if rem != 0u64 { mut_target += mult - rem }
+        }
+        for i in 0..out.len() {
+            let enc = w.pad(out[i].clone(), mut_target)
+            out[i] = enc
+        }
+    }
+    out
+}

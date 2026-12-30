@@ -1,0 +1,511 @@
+namespace bonnx_wordpiece
+
+/// Tokenizer failures.
+@derive(Eq, Show)
+pub enum Error {
+    MissingSpecialToken { token: str }
+    InvalidTokenizerJson { what: str }
+}
+
+/// Output of a tokenizer call. All vectors have the same length.
+@derive(Eq, Show)
+pub struct Encoding {
+    pub ids: Vec<i64>,
+    pub type_ids: Vec<i64>,
+    pub attention_mask: Vec<i64>,
+    pub tokens: Vec<str>,
+}
+
+/// Configuration for BERT-style WordPiece tokenization.
+@derive(Eq, Show)
+pub struct Config {
+    pub lowercase: bool = true
+    pub clean_text: bool = true
+    pub handle_chinese_chars: bool = true
+    pub max_input_chars_per_word: u64 = 100
+    pub max_length: u64 = 512
+    pub strip_accents: bool = true
+    pub continuing_prefix: str = "##"
+    pub cls_token: str = "[CLS]"
+    pub sep_token: str = "[SEP]"
+    pub pad_token: str = "[PAD]"
+    pub unk_token: str = "[UNK]"
+    pub pad_left: bool = false
+    pub pad_length: u64 = 0u64
+    pub pad_to_multiple_of: u64 = 0u64
+}
+
+/// A loaded WordPiece vocabulary and BERT special-token layout.
+pub struct WordPiece {
+    priv vocab: Map<str, i64>,
+    priv id_to_token: Map<i64, str>,
+    priv opts: Config,
+    priv cls_id: i64,
+    priv sep_id: i64,
+    priv pad_id: i64,
+    priv unk_id: i64,
+}
+
+pub fn is_whitespace(cp: u32) -> bool {
+    cp == 32u32 || cp == 9u32 || cp == 10u32 || cp == 13u32 || cp == 12u32 || cp == 0x00a0u32
+        || (cp >= 0x2000u32 && cp <= 0x200au32) || cp == 0x2028u32 || cp == 0x2029u32
+        || cp == 0x3000u32
+}
+
+/// Complete Unicode `Cc`/`Cf` control and format character predicate plus
+/// replacement char U+FFFD (whitespace controls `\t`/`\n`/`\r`/`\f` are
+/// handled separately via `is_whitespace`).
+priv fn is_control(cp: u32) -> bool {
+    if cp >= 0x20u32 && cp < 0x7fu32 { return false }
+    cp == 0xfffdu32
+        || cp <= 0x1fu32
+        || (cp >= 0x7fu32 && cp <= 0x9fu32)
+        || cp == 0x00adu32
+        || (cp >= 0x0600u32 && cp <= 0x0605u32)
+        || cp == 0x061cu32
+        || cp == 0x06ddu32
+        || cp == 0x070fu32
+        || (cp >= 0x0890u32 && cp <= 0x0891u32)
+        || cp == 0x08e2u32
+        || cp == 0x180eu32
+        || (cp >= 0x200bu32 && cp <= 0x200fu32)
+        || (cp >= 0x202au32 && cp <= 0x202eu32)
+        || (cp >= 0x2060u32 && cp <= 0x2064u32)
+        || (cp >= 0x2066u32 && cp <= 0x206fu32)
+        || cp == 0xfeffu32
+        || (cp >= 0xfff9u32 && cp <= 0xfffbu32)
+        || cp == 0x110bdu32
+        || cp == 0x110cdu32
+        || (cp >= 0x13430u32 && cp <= 0x1343fu32)
+        || (cp >= 0x1bca0u32 && cp <= 0x1bca3u32)
+        || (cp >= 0x1d173u32 && cp <= 0x1d17au32)
+        || cp == 0xe0001u32
+        || (cp >= 0xe0020u32 && cp <= 0xe007fu32)
+}
+
+priv fn is_ascii_punct(cp: u32) -> bool {
+    (cp >= 33u32 && cp <= 47u32)
+        || (cp >= 58u32 && cp <= 64u32)
+        || (cp >= 91u32 && cp <= 96u32)
+        || (cp >= 123u32 && cp <= 126u32)
+}
+
+priv fn is_unicode_punct(cp: u32) -> bool {
+    is_punctuation_range(cp)
+}
+
+pub fn is_punctuation(cp: u32) -> bool {
+    cp < 128u32 && is_ascii_punct(cp) || cp >= 128u32 && is_unicode_punct(cp)
+}
+
+priv fn is_chinese(cp: u32) -> bool {
+    (cp >= 0x4e00u32 && cp <= 0x9fffu32)
+        || (cp >= 0x3400u32 && cp <= 0x4dbfu32)
+        || (cp >= 0x20000u32 && cp <= 0x2a6dfu32)
+        || (cp >= 0x2a700u32 && cp <= 0x2b73fu32)
+        || (cp >= 0x2b740u32 && cp <= 0x2b81fu32)
+        || (cp >= 0x2b820u32 && cp <= 0x2ceafu32)
+        || (cp >= 0xf900u32 && cp <= 0xfaffu32)
+        || (cp >= 0x2f800u32 && cp <= 0x2fa1fu32)
+}
+
+/// Normalize raw text for BERT BasicTokenizer: strip control chars, replace
+/// whitespace runs with one space, lowercase and optionally isolate CJK chars.
+pub fn normalize(text: str, opts: Config) -> str {
+    let lowered = if opts.lowercase { std.text.lower(text) } else { text.clone() }
+    let out: str = ""
+    std.text.reserve(mut out, lowered.len)
+    let at: u64 = 0
+    let pending_space = false
+    while at < lowered.len {
+        let d: std.text.Decoded = std.text.decode_char(lowered, at)
+        at += d.len
+        let cp: u32 = d.c
+        if opts.clean_text {
+            if cp == 0u32 || cp == 0xfffdu32 { continue }
+            if is_control(cp) {
+                if is_whitespace(cp) { pending_space = true } else { continue }
+                continue
+            }
+            if is_whitespace(cp) { pending_space = true; continue }
+        } else if is_whitespace(cp) {
+            pending_space = true
+            continue
+        }
+        if opts.strip_accents {
+            if is_combining_mark(cp) { continue }
+            if cp >= 0x0344u32 && (cp >= 0xac00u32 && cp <= 0xd7a3u32 || cp == 0x0344u32 || cp == 0x09cbu32 || cp == 0x09ccu32 || cp == 0x0b4bu32 || cp == 0x0b4cu32 || cp == 0x0b94u32 || cp == 0x0bcau32 || cp == 0x0bcbu32 || cp == 0x0bccu32 || cp == 0x0c48u32 || cp == 0x0ccbu32 || cp == 0x0d4au32 || cp == 0x0d4bu32 || cp == 0x0d4cu32 || cp >= 0x0ddcu32 && cp <= 0x0ddeu32 || cp >= 0x0f73u32 && cp <= 0x0fb9u32 || cp >= 0x1b06u32 && cp <= 0x1b41u32 || cp >= 0x1112eu32) {
+                if pending_space && out.len() > 0u64 {
+                    out.push(" ")
+                    pending_space = false
+                } else {
+                    pending_space = false
+                }
+                push_nfd_stripped(cp, mut out)
+                continue
+            }
+            cp = strip_accent_char(cp)
+        }
+        if pending_space && out.len() > 0 { out.push(" ") }
+        pending_space = false
+        if opts.handle_chinese_chars && is_chinese(cp) {
+            if out.len() > 0 && out.byte(out.len() - 1u64) != 32u8 { out.push(" ") }
+            out.push_char(std.text.Char(cp))
+            out.push(" ")
+        } else {
+            out.push_char(std.text.Char(cp))
+        }
+    }
+    out.trim().clone()
+}
+
+/// Split normalized text into words and punctuation units for WordPiece.
+priv fn basic_tokens(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let at: u64 = 0
+    let current: str = ""
+    while at < text.len {
+        let d: std.text.Decoded = std.text.decode_char(text, at)
+        at += d.len
+        let cp: u32 = d.c
+        if is_whitespace(cp) {
+            if current.len() > 0 {
+                out.push(current.clone())
+                current.clear()
+            }
+            continue
+        }
+        if is_punctuation(cp) || is_chinese(cp) {
+            if current.len() > 0 {
+                out.push(current.clone())
+                current.clear()
+            }
+            out.push(text[at - d.len..at].clone())
+            continue
+        }
+        current.push_char(d.c)
+    }
+    if current.len() > 0 { out.push(current) }
+    out
+}
+
+/// Greedy longest-match WordPiece over one basic token.
+priv fn wordpiece_word(w: WordPiece, word: str, mut ids: Vec<i64>, mut tokens: Vec<str>) {
+    let offsets: Vec<u64> = Vec.new<u64>()
+    offsets.push(0u64)
+    let at: u64 = 0
+    while at < word.len {
+        let d: std.text.Decoded = std.text.decode_char(word, at)
+        at += d.len
+        offsets.push(at)
+    }
+    let chars = offsets.len() - 1u64
+    if chars == 0 { return }
+    if chars > w.opts.max_input_chars_per_word {
+        ids.push(w.unk_id)
+        tokens.push(w.opts.unk_token.clone())
+        return
+    }
+    let candidate_ids: Vec<i64> = Vec.new<i64>()
+    let candidate_tokens: Vec<str> = Vec.new<str>()
+    let start: u64 = 0
+    while start < chars {
+        let end = chars
+        let found = false
+        while end > start {
+            let piece: str = word[offsets[start]..offsets[end]].clone()
+            let key: str = if start == 0 {
+                piece
+            } else {
+                let joined: str = w.opts.continuing_prefix.clone()
+                joined.push(piece)
+                joined
+            }
+            if w.vocab.lookup_str(key) is .Some(id) {
+                candidate_ids.push(id)
+                candidate_tokens.push(key)
+                start = end
+                found = true
+                break
+            }
+            end -= 1u64
+        }
+        if !found {
+            ids.push(w.unk_id)
+            tokens.push(w.opts.unk_token.clone())
+            return
+        }
+    }
+    for id in candidate_ids { ids.push(id) }
+    for token in move candidate_tokens { tokens.push(token) }
+}
+
+pub fn WordPiece.from_vocab(move vocab: Map<str, i64>, move opts: Config) -> WordPiece fails { Error } {
+    let id_to_token: Map<i64, str> = Map.new<i64, str>()
+    vocab.for_each { key, value => id_to_token.insert(value, key.clone()) }
+    let unk_id = vocab.lookup_str(opts.unk_token) ?? fail Error.MissingSpecialToken { token: opts.unk_token.clone() }
+    let cls_id = vocab.lookup_str(opts.cls_token) ?? fail Error.MissingSpecialToken { token: opts.cls_token.clone() }
+    let sep_id = vocab.lookup_str(opts.sep_token) ?? fail Error.MissingSpecialToken { token: opts.sep_token.clone() }
+    let pad_id = vocab.lookup_str(opts.pad_token) ?? fail Error.MissingSpecialToken { token: opts.pad_token.clone() }
+    WordPiece { vocab, id_to_token, opts, cls_id, sep_id, pad_id, unk_id }
+}
+
+/// Load the vocabulary and special token ids from a HuggingFace
+/// `tokenizer.json` WordPiece model. `max_length` controls truncation and can
+/// be overridden per encode call later.
+pub fn WordPiece.from_tokenizer_json(
+    text: str,
+    max_length: u64,
+) -> WordPiece fails { Error, std.json.Bad } {
+    let raw: Vec<u8> = std.bytes.of_str(text)
+    let root: std.json.Cursor = std.json.Cursor.new(raw.view_of())
+    let model: std.json.Cursor = root.field("model")?
+    let vocab_cursor: std.json.Cursor = model.field("vocab")?
+    let vocab: Map<str, i64> = Map.new<str, i64>()
+    loop {
+        match vocab_cursor.next_field()? {
+            .None => break,
+            .Some(f) => {
+                let key: str = f.key_str()?
+                let id: i64 = f.value.as_i64()?
+                vocab.insert(move key, id)
+            },
+        }
+    }
+    let prefix: str = model.str_or("continuing_subword_prefix", "##")?
+    let max_word_i64: i64 = model.i64_or("max_input_chars_per_word", 100i64)?
+    let configured_ml: u64 = if root.opt_field("truncation")? is .Some(tc) {
+        if tc.opt_i64("max_length")? is .Some(v) && v > 0i64 { v.to_u64() } else { max_length }
+    } else { max_length }
+    let pad_left = false
+    let pad_length: u64 = 0u64
+    let pad_multiple: u64 = 0u64
+    let pad_token_override: Option<str> = .None
+    let pad_id_override: Option<i64> = .None
+    if root.opt_field("padding")? is .Some(pc) {
+        if pc.opt_str("direction")? is .Some(dir) && dir == "Left" { pad_left = true }
+        if pc.opt_i64("length")? is .Some(v) && v > 0i64 { pad_length = v.to_u64() }
+        if pc.opt_i64("pad_to_multiple_of")? is .Some(v) && v > 0i64 { pad_multiple = v.to_u64() }
+        pad_id_override = pc.opt_i64("pad_id")?
+        pad_token_override = pc.opt_str("pad_token")?
+    }
+    let pad_token = if pad_token_override is .Some(pt) {
+        pt
+    } else if pad_id_override is .Some(pid) {
+        let found: Option<str> = .None
+        vocab.for_each { key, value => { if value == pid { found = Option.Some(key.clone()) } } }
+        found ?? "[PAD]"
+    } else { "[PAD]" }
+    let opts = Config {
+        max_length: configured_ml,
+        continuing_prefix: move prefix,
+        max_input_chars_per_word: max_word_i64.to_u64(),
+        pad_token,
+        pad_left,
+        pad_length,
+        pad_to_multiple_of: pad_multiple,
+    }
+    WordPiece.from_vocab(move vocab, move opts)?
+}
+
+pub fn WordPiece.vocab_size(w: WordPiece) -> u64 { w.vocab.len() }
+
+pub fn WordPiece.unk_id(w: WordPiece) -> i64 { w.unk_id }
+pub fn WordPiece.cls_id(w: WordPiece) -> i64 { w.cls_id }
+pub fn WordPiece.sep_id(w: WordPiece) -> i64 { w.sep_id }
+pub fn WordPiece.pad_id(w: WordPiece) -> i64 { w.pad_id }
+pub fn WordPiece.pad_token(w: WordPiece) -> str { w.opts.pad_token.clone() }
+pub fn WordPiece.sep_token(w: WordPiece) -> str { w.opts.sep_token.clone() }
+
+pub fn WordPiece.token_to_id(w: WordPiece, token: str) -> Option<i64> {
+    w.vocab.lookup_str(token)
+}
+
+pub fn WordPiece.id_to_token(w: WordPiece, id: i64) -> Option<str> {
+    w.id_to_token.lookup(id)
+}
+
+priv fn encode_content(w: WordPiece, text: str, budget: u64) -> (Vec<i64>, Vec<str>) {
+    let ids: Vec<i64> = Vec.new<i64>()
+    let tokens: Vec<str> = Vec.new<str>()
+    if budget == 0u64 { return (ids, tokens) }
+    let normalized = normalize(text, w.opts)
+    for word in basic_tokens(normalized) {
+        if ids.len() >= budget { break }
+        wordpiece_word(w, word, mut ids, mut tokens)
+        if ids.len() > budget {
+            ids.truncate(budget)
+            tokens.truncate(budget)
+            break
+        }
+    }
+    (ids, tokens)
+}
+
+/// Tokenize text into content tokens, including special tokens, truncated to
+/// `max_length` tokens (including CLS/SEP). Passing `0` uses the configured
+/// `max_length` from `tokenizer.json`.
+pub fn WordPiece.encode(w: WordPiece, text: str, max_length: u64) -> Encoding {
+    let limit = if max_length == 0u64 { w.opts.max_length } else { max_length }
+    let budget: u64 = if limit <= 2u64 { 0u64 } else { limit - 2u64 }
+    let (content_ids, content_tokens) = encode_content(w, text, budget)
+    let ids: Vec<i64> = Vec.with_capacity(content_ids.len() + 2u64)
+    let tokens: Vec<str> = Vec.with_capacity(content_tokens.len() + 2u64)
+    ids.push(w.cls_id)
+    tokens.push(w.opts.cls_token.clone())
+    for id in content_ids { ids.push(id) }
+    for token in move content_tokens { tokens.push(token) }
+    ids.push(w.sep_id)
+    tokens.push(w.opts.sep_token.clone())
+    let n = ids.len()
+    let types: Vec<i64> = Vec.filled(n, 0i64)
+    let mask: Vec<i64> = Vec.filled(n, 1i64)
+    Encoding { ids, type_ids: types, attention_mask: mask, tokens }
+}
+
+/// BERT sentence-pair encoding: `[CLS] a [SEP] b [SEP]` with segment 0 for
+/// the first segment and 1 for the second, truncating the longer side first.
+/// Passing `0` uses the configured `max_length` from `tokenizer.json`.
+pub fn WordPiece.encode_pair(w: WordPiece, text_a: str, text_b: str, max_length: u64) -> Encoding {
+    let limit = if max_length == 0u64 { w.opts.max_length } else { max_length }
+    let budget: u64 = if limit <= 3u64 { 0u64 } else { limit - 3u64 }
+    let (ids_a, tokens_a) = encode_content(w, text_a, budget)
+    let (ids_b, tokens_b) = encode_content(w, text_b, budget)
+    let len_a = ids_a.len()
+    let len_b = ids_b.len()
+    while len_a + len_b > budget {
+        if len_a >= len_b && len_a > 0u64 { len_a -= 1u64 }
+        else if len_b > 0u64 { len_b -= 1u64 }
+        else { break }
+    }
+    ids_a.truncate(len_a)
+    tokens_a.truncate(len_a)
+    ids_b.truncate(len_b)
+    tokens_b.truncate(len_b)
+    let ids: Vec<i64> = Vec.with_capacity(len_a + len_b + 3u64)
+    let tokens: Vec<str> = Vec.with_capacity(len_a + len_b + 3u64)
+    let types: Vec<i64> = Vec.with_capacity(len_a + len_b + 3u64)
+    let mask: Vec<i64> = Vec.with_capacity(len_a + len_b + 3u64)
+    ids.push(w.cls_id)
+    tokens.push(w.opts.cls_token.clone())
+    types.push(0i64)
+    mask.push(1i64)
+    for i in 0..len_a {
+        ids.push(ids_a[i])
+        tokens.push(tokens_a[i].clone())
+        types.push(0i64)
+        mask.push(1i64)
+    }
+    ids.push(w.sep_id)
+    tokens.push(w.opts.sep_token.clone())
+    types.push(0i64)
+    mask.push(1i64)
+    for i in 0..len_b {
+        ids.push(ids_b[i])
+        tokens.push(tokens_b[i].clone())
+        types.push(1i64)
+        mask.push(1i64)
+    }
+    ids.push(w.sep_id)
+    tokens.push(w.opts.sep_token.clone())
+    types.push(1i64)
+    mask.push(1i64)
+    Encoding { ids, type_ids: types, attention_mask: mask, tokens }
+}
+
+/// Pad an encoding with pad tokens to `length` (no-op when already long enough).
+pub fn Encoding.pad_to_sided(
+    move enc: Encoding,
+    length: u64,
+    pad_id: i64,
+    pad_token: str,
+    left: bool,
+) -> Encoding {
+    let missing = if length > enc.ids.len() { length - enc.ids.len() } else { 0u64 }
+    if missing == 0u64 { return enc }
+    if !left { return enc.pad_to(length, pad_id, pad_token) }
+    let ids: Vec<i64> = Vec.with_capacity(enc.ids.len() + missing)
+    let types: Vec<i64> = Vec.with_capacity(enc.type_ids.len() + missing)
+    let mask: Vec<i64> = Vec.with_capacity(enc.attention_mask.len() + missing)
+    let tokens: Vec<str> = Vec.with_capacity(enc.tokens.len() + missing)
+    for _ in 0..missing {
+        ids.push(pad_id)
+        types.push(0i64)
+        mask.push(0i64)
+        tokens.push(pad_token.clone())
+    }
+    for id in enc.ids { ids.push(id) }
+    for t in enc.type_ids { types.push(t) }
+    for m in enc.attention_mask { mask.push(m) }
+    for t in move enc.tokens { tokens.push(t) }
+    Encoding { ids, type_ids: types, attention_mask: mask, tokens }
+}
+
+pub fn Encoding.pad_to(move enc: Encoding, length: u64, pad_id: i64, pad_token: str) -> Encoding {
+    while enc.ids.len() < length {
+        enc.ids.push(pad_id)
+        enc.type_ids.push(0i64)
+        enc.attention_mask.push(0i64)
+        enc.tokens.push(pad_token.clone())
+    }
+    enc
+}
+
+pub fn WordPiece.pad(w: WordPiece, move enc: Encoding, length: u64) -> Encoding {
+    enc.pad_to_sided(length, w.pad_id, w.opts.pad_token, w.opts.pad_left)
+}
+
+/// Encode a batch, optionally padding every encoding with the same length.
+pub fn WordPiece.encode_batch(
+    w: WordPiece,
+    texts: [str],
+    max_length: u64,
+    pad_to_longest: bool,
+) -> Vec<Encoding> {
+    let out: Vec<Encoding> = Vec.with_capacity(texts.len())
+    let longest: u64 = 0u64
+    for text in texts {
+        let enc = w.encode(text, max_length)
+        let len = enc.ids.len()
+        if len > longest { longest = len }
+        out.push(enc)
+    }
+    if pad_to_longest {
+        let target: u64 = if w.opts.pad_length > 0u64 { w.opts.pad_length } else { longest }
+        if w.opts.pad_to_multiple_of > 0u64 {
+            let mult = w.opts.pad_to_multiple_of
+            let rem = target % mult
+            if rem != 0u64 { target += mult - rem }
+        }
+        for i in 0..out.len() {
+            let enc = out[i].clone()
+            out[i] = w.pad(move enc, target)
+        }
+    }
+    out
+}
+
+pub fn WordPiece.encode_default(w: WordPiece, text: str) -> Encoding {
+    w.encode(text, w.opts.max_length)
+}
+
+/// Decode ids back to text, optionally skipping special tokens. WordPiece
+/// continuation pieces are joined to the previous token.
+pub fn WordPiece.decode(w: WordPiece, ids: [i64], skip_special: bool) -> str {
+    let out: str = ""
+    let first = true
+    let unk: view str = w.opts.unk_token
+    for id in ids {
+        let token: view str = w.id_to_token.get_view(id) ?? unk
+        if skip_special && (id == w.cls_id || id == w.sep_id || id == w.pad_id) { continue }
+        if token.starts_with(w.opts.continuing_prefix) && !first {
+            let rest: view str = token[w.opts.continuing_prefix.len()..token.len()]
+            out.push(rest)
+        } else {
+            if !first { out.push(" ") }
+            out.push(token)
+        }
+        first = false
+    }
+    out
+}

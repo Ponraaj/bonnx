@@ -1,0 +1,85 @@
+---
+title: Python SDK
+description: Usage guides and examples for the zero-dependency Python ctypes SDK.
+---
+
+`bonnx` (`sdk/python/src/bonnx/__init__.py`) wraps `libbonnx.so` / `libbonnx.dylib` using Python stdlib `ctypes`.
+It requires Python 3.9+ and zero third-party packages.
+
+## Install
+
+```sh
+pip install bonnx
+```
+
+Set `BONNX_LIB` to load a custom `libbonnx.so` path.
+
+## Examples
+
+<Tabs items={['Session', 'Runtime', 'Containers', 'Embedder & Reranker']}>
+<Tab value="Session">
+```python title="session.py"
+import bonnx
+
+opts = bonnx.SessionOptions(execution_mode="parallel")
+with bonnx.Session.open("model.onnx", options=opts) as sess:
+    print(sess.input_names, sess.output_names, sess.input("x"))
+    empty_kv = bonnx.Tensor.empty("f32", [1, 4, 0, 16])
+    out = sess.run(
+        {"x": bonnx.Tensor.f32([1.0, 2.0, 3.0], [1, 3])},
+        outputs=["y"],
+    )
+    print(out["y"].shape, out["y"].tolist())
+```
+</Tab>
+<Tab value="Runtime">
+```python title="runtime.py"
+import bonnx
+
+rt = bonnx.Runtime(options=bonnx.SessionOptions(execution_mode="parallel"))
+print(rt.op_count())
+with rt.open_session("model.onnx") as sess:
+    out = sess.run({"x": bonnx.Tensor.f32([1.0, 2.0, 3.0], [1, 3])})
+```
+</Tab>
+<Tab value="Containers">
+```python title="containers.py"
+import bonnx
+
+with bonnx.Session.open("model.onnx") as sess:
+    out = sess.run_values({
+        "t": bonnx.Tensor.f32([1.5, -2.5], [2]),
+        "seq": [bonnx.Tensor.i64([7], []), None],
+        "opt": {"kind": "optional", "value": bonnx.Tensor.u8([42], [1])},
+        "m": {"kind": "map", "entries": [({"kind": "strings", "shape": [], "data": [b"k"]}, bonnx.Tensor.f32([3.25], []))]},
+    })
+```
+</Tab>
+<Tab value="Embedder & Reranker">
+```python title="embed_and_rerank.py"
+import bonnx
+
+with bonnx.Embedder.open("minilm.strip.zst.bonnx") as emb:
+    vec = emb.embed("Hello, bonnx.")
+    batch = emb.embed_batch(["first", "second"])
+    hits = emb.search("hello", corpus_floats, k=5)
+
+with bonnx.Reranker.open("reranker.bonnx") as rr:
+    scores = rr.score_batch(
+        "What is the capital of France?",
+        ["Paris is the capital of France.", "The sky is blue."],
+    )
+```
+</Tab>
+</Tabs>
+
+## Handle safety
+
+Calling methods on a closed `Embedder`, `Reranker`, or `Session` raises `BonnxError` with code `-8`.
+Handles are generation-tagged inside Blood via `std.hot`.
+
+## API reference
+
+<Cards>
+  <Card title="Python API Reference" href="/docs/api/v0/python" description="Classes, functions, types, and error codes for Python bonnx." />
+</Cards>

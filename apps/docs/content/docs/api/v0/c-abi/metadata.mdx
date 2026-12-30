@@ -1,0 +1,208 @@
+---
+title: "Metadata, Tokenizers & Search"
+description: "Version queries, ONNX inspect/check, bundle metadata, tokenize/decode, and SIMD cosine top-K."
+---
+
+<Callout type="info">
+**8** exported C functions (`bonnx.h`, **v0.1.0**).
+</Callout>
+
+## `bonnx_bundle_meta_json` [#c-bonnx-bundle-meta-json]
+
+<ApiFunction name="bonnx_bundle_meta_json" badge="export" label="extern C">
+
+```c
+int64_t bonnx_bundle_meta_json(
+  const uint8_t *bundle_bytes_ptr,
+  size_t bundle_bytes_len,
+  uint8_t *out_ptr,
+  size_t out_len
+);
+```
+
+Read metadata JSON from a `.bonnx` bundle without decoding the model or weight snapshot. Returns bytes written, or a negative error code.
+
+<div>
+<ApiParam name="bundle_bytes_ptr" type="const uint8_t *" />
+<ApiParam name="bundle_bytes_len" type="size_t" />
+<ApiParam name="out_ptr" type="uint8_t *" />
+<ApiParam name="out_len" type="size_t" />
+</div>
+
+<ApiReturn type="int64_t" />
+</ApiFunction>
+
+## `bonnx_check_json` [#c-bonnx-check-json]
+
+<ApiFunction name="bonnx_check_json" badge="export" label="extern C">
+
+```c
+int64_t bonnx_check_json(
+  const uint8_t *model_bytes_ptr,
+  size_t model_bytes_len,
+  uint8_t *out_ptr,
+  size_t out_len
+);
+```
+
+Validate an in-memory ONNX model (plain/`.gz`/`.zst`) or `.bonnx` bundle and write a JSON validation report into `out`. Returns bytes written, or a negative error code.
+
+<div>
+<ApiParam name="model_bytes_ptr" type="const uint8_t *" />
+<ApiParam name="model_bytes_len" type="size_t" />
+<ApiParam name="out_ptr" type="uint8_t *" />
+<ApiParam name="out_len" type="size_t" />
+</div>
+
+<ApiReturn type="int64_t" />
+</ApiFunction>
+
+## `bonnx_cosine_topk_f32` [#c-bonnx-cosine-topk-f32]
+
+<ApiFunction name="bonnx_cosine_topk_f32" badge="export" label="extern C">
+
+```c
+int64_t bonnx_cosine_topk_f32(
+  const float *query_ptr,
+  size_t query_len,
+  const float *corpus_ptr,
+  size_t corpus_len,
+  uint32_t dim,
+  uint32_t k,
+  uint32_t *out_indices_ptr,
+  size_t out_indices_len,
+  float *out_scores_ptr,
+  size_t out_scores_len
+);
+```
+
+Compute SIMD cosine similarity between `query` (`[dim]`) and row-major `corpus` (`[n_docs * dim]`), returning the top-`k` document indices and scores in descending order.
+
+<div>
+<ApiParam name="query_ptr" type="const float *" />
+<ApiParam name="query_len" type="size_t" />
+<ApiParam name="corpus_ptr" type="const float *" />
+<ApiParam name="corpus_len" type="size_t" />
+<ApiParam name="dim" type="uint32_t" />
+<ApiParam name="k" type="uint32_t" />
+<ApiParam name="out_indices_ptr" type="uint32_t *" />
+<ApiParam name="out_indices_len" type="size_t" />
+<ApiParam name="out_scores_ptr" type="float *" />
+<ApiParam name="out_scores_len" type="size_t" />
+</div>
+
+<ApiReturn type="int64_t" />
+</ApiFunction>
+
+## `bonnx_decode_ids` [#c-bonnx-decode-ids]
+
+<ApiFunction name="bonnx_decode_ids" badge="export" label="extern C">
+
+```c
+int64_t bonnx_decode_ids(
+  const uint8_t *tok_json_ptr,
+  size_t tok_json_len,
+  const int64_t *ids_ptr,
+  size_t ids_len,
+  uint32_t skip_special,
+  uint8_t *out_ptr,
+  size_t out_len
+);
+```
+
+Decode token `ids` back to UTF-8 text using an in-memory HuggingFace `tokenizer.json` (auto-dispatches WordPiece, byte-level BPE, or Unigram). Writes UTF-8 bytes into `out` and returns the byte count, or a negative error code.
+
+<div>
+<ApiParam name="tok_json_ptr" type="const uint8_t *" />
+<ApiParam name="tok_json_len" type="size_t" />
+<ApiParam name="ids_ptr" type="const int64_t *" />
+<ApiParam name="ids_len" type="size_t" />
+<ApiParam name="skip_special" type="uint32_t" />
+<ApiParam name="out_ptr" type="uint8_t *" />
+<ApiParam name="out_len" type="size_t" />
+</div>
+
+<ApiReturn type="int64_t" />
+</ApiFunction>
+
+## `bonnx_inspect_json` [#c-bonnx-inspect-json]
+
+<ApiFunction name="bonnx_inspect_json" badge="export" label="extern C">
+
+```c
+int64_t bonnx_inspect_json(
+  const uint8_t *model_bytes_ptr,
+  size_t model_bytes_len,
+  uint8_t *out_ptr,
+  size_t out_len
+);
+```
+
+Decode an in-memory ONNX model (plain, `.gz`, or `.zst`) and write a JSON summary into `out`. Returns bytes written, or a negative error code.
+
+<div>
+<ApiParam name="model_bytes_ptr" type="const uint8_t *" />
+<ApiParam name="model_bytes_len" type="size_t" />
+<ApiParam name="out_ptr" type="uint8_t *" />
+<ApiParam name="out_len" type="size_t" />
+</div>
+
+<ApiReturn type="int64_t" />
+</ApiFunction>
+
+## `bonnx_op_count` [#c-bonnx-op-count]
+
+<ApiFunction name="bonnx_op_count" badge="export" label="extern C">
+
+```c
+uint32_t bonnx_op_count(void);
+```
+
+Return the total number of ONNX v1.24 operator schemas implemented by `bonnx`.
+
+<ApiReturn type="uint32_t" />
+</ApiFunction>
+
+## `bonnx_tokenize_ids` [#c-bonnx-tokenize-ids]
+
+<ApiFunction name="bonnx_tokenize_ids" badge="export" label="extern C">
+
+```c
+int64_t bonnx_tokenize_ids(
+  const uint8_t *tok_json_ptr,
+  size_t tok_json_len,
+  const uint8_t *text_ptr,
+  size_t text_len,
+  uint32_t max_len,
+  int64_t *out_ids_ptr,
+  size_t out_ids_len
+);
+```
+
+Tokenize UTF-8 `text` using an in-memory HuggingFace `tokenizer.json` (auto-dispatches WordPiece, byte-level BPE, or Unigram). Writes token IDs into `out_ids` and returns the token count, or a negative error code.
+
+<div>
+<ApiParam name="tok_json_ptr" type="const uint8_t *" />
+<ApiParam name="tok_json_len" type="size_t" />
+<ApiParam name="text_ptr" type="const uint8_t *" />
+<ApiParam name="text_len" type="size_t" />
+<ApiParam name="max_len" type="uint32_t" />
+<ApiParam name="out_ids_ptr" type="int64_t *" />
+<ApiParam name="out_ids_len" type="size_t" />
+</div>
+
+<ApiReturn type="int64_t" />
+</ApiFunction>
+
+## `bonnx_version` [#c-bonnx-version]
+
+<ApiFunction name="bonnx_version" badge="export" label="extern C">
+
+```c
+uint32_t bonnx_version(void);
+```
+
+Return packed semantic version: `(major \<\< 16) | (minor \<\< 8) | patch`. Currently `0.1.0` -\> `0x000100`.
+
+<ApiReturn type="uint32_t" />
+</ApiFunction>

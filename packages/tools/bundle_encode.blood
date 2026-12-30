@@ -1,0 +1,46 @@
+namespace bonnx_tools
+
+/// Encode a `Bundle` into its self-contained `.bonnx` binary representation.
+pub fn encode_bundle(b: bonnx_model.Bundle, compress: bool) -> Vec<u8> {
+    let flags: u32 = if b.model_folded { bonnx_model.BUNDLE_FLAG_FOLDED } else { 0u32 }
+    let meta_json = std.json.encode(b.meta)
+    let meta_bytes = std.bytes.of_str(meta_json)
+    let model_out: Vec<u8> = if compress {
+        flags = flags | bonnx_model.BUNDLE_FLAG_MODEL_ZSTD
+        std.compress.zstd.compress(b.model_bytes)
+    } else {
+        b.model_bytes.clone()
+    }
+    let tok_out: Vec<u8> = if compress {
+        flags = flags | bonnx_model.BUNDLE_FLAG_TOK_ZSTD
+        std.compress.zstd.compress(b.tokenizer_bytes)
+    } else {
+        b.tokenizer_bytes.clone()
+    }
+    let has_snap = b.snapshot_bytes.len() > 0u64
+    let snap_out: Vec<u8> = if has_snap && compress {
+        flags = flags | bonnx_model.BUNDLE_FLAG_SNAP_ZSTD
+        std.compress.zstd.compress(b.snapshot_bytes)
+    } else if has_snap {
+        b.snapshot_bytes.clone()
+    } else {
+        Vec.new<u8>()
+    }
+    let sec_count: u32 = if has_snap { 4u32 } else { 3u32 }
+    let out = std.bytes.Bytes.with_capacity(16u64 + meta_bytes.len() + model_out.len() + tok_out.len() + snap_out.len() + 64u64)
+    out.push_byte(0x42u8)
+    out.push_byte(0x4fu8)
+    out.push_byte(0x4eu8)
+    out.push_byte(0x58u8)
+    out.push_u32_le(bonnx_model.BUNDLE_VERSION)
+    out.push_u32_le(flags)
+    out.push_u32_le(sec_count)
+    bonnx_model.push_section(mut out, bonnx_model.BUNDLE_SEC_META, meta_bytes.view_of())
+    bonnx_model.push_section(mut out, bonnx_model.BUNDLE_SEC_MODEL, model_out.view_of())
+    bonnx_model.push_section(mut out, bonnx_model.BUNDLE_SEC_TOKENIZER, tok_out.view_of())
+    if has_snap {
+        bonnx_model.push_section(mut out, bonnx_model.BUNDLE_SEC_SNAPSHOT, snap_out.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+

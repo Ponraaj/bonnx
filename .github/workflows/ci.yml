@@ -1,0 +1,111 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  blood:
+    name: Blood check, test, and lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang and lld
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld
+
+      - name: Install Blood
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/install-blood.sh
+          sh /tmp/install-blood.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Check workspace
+        run: blood check --format=compact --all-errors
+
+      - name: Run native tests
+        run: blood test --engine native --timeout 30
+
+      - name: Run VM concurrency agreement test
+        run: blood test --engine vm -k "agree on matmul" --timeout 30
+
+      - name: Lint
+        run: blood lint
+
+  wasm:
+    name: Wasm zero-import check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang and lld
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld
+
+      - name: Install Blood
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/install-blood.sh
+          sh /tmp/install-blood.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - uses: oven-sh/setup-bun@v2
+
+      - name: Build bonnx.wasm & bonnx_embed.wasm and assert zero imports
+        run: |
+          sh scripts/package.sh --wasm
+          bun -e '
+            import { readFileSync } from "node:fs";
+            for (const file of ["dist/bonnx.wasm", "dist/bonnx_embed.wasm"]) {
+              const mod = new WebAssembly.Module(readFileSync(file));
+              const imports = WebAssembly.Module.imports(mod);
+              if (imports.length !== 0) {
+                console.error(file + ": expected 0 imports, got:", imports);
+                process.exit(1);
+              }
+              console.log("ok: " + file + " imports=0 exports=" + WebAssembly.Module.exports(mod).length);
+            }
+          '
+
+  sdk:
+    name: TypeScript SDK, Python SDK, launcher, and release scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Typecheck, build, and audit TypeScript SDK + cf-worker
+        run: |
+          npm --prefix examples/cf-worker ci
+          npx --prefix examples/cf-worker tsc -p sdk/ts/tsconfig.json --noEmit
+          npx --prefix examples/cf-worker tsc -p sdk/ts/tsconfig.build.json
+          npx --prefix examples/cf-worker tsc -p examples/cf-worker/tsconfig.json --noEmit
+          ! grep -nE "from ['\"](bun:|node:)|import ['\"](bun:|node:)" sdk/ts/dist/wasm.js sdk/ts/dist/hub.js sdk/ts/dist/worker.js sdk/ts/dist/pipelines.js
+
+      - name: Check Python SDK syntax & metadata
+        run: |
+          python3 -m py_compile sdk/python/src/bonnx/__init__.py sdk/python/setup.py
+          python3 -c 'import tomllib; tomllib.load(open("sdk/python/pyproject.toml", "rb"))'
+
+      - name: Check version sync, launcher, postinstall, and release scripts
+        run: |
+          node --check apps/cli/bin/bonnx
+          node --check apps/cli/postinstall.mjs
+          node --check scripts/release/version.mjs
+          node --check scripts/release/publish.mjs
+          node scripts/release/version.mjs --check
+          node scripts/release/publish.mjs --dry-run
+          sh -n scripts/install.sh scripts/package.sh

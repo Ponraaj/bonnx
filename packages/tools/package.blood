@@ -1,0 +1,10 @@
+/// Offline ONNX tooling: encoding, validation, op registry, graph printing, shape inference, and bundle writing.
+Package {
+    name: "bonnx_tools"
+    caps: []
+    deps: [
+        Dep { name: "bonnx_core" }
+        Dep { name: "bonnx_model" }
+        Dep { name: "proto", source: .Blood }
+    ]
+}

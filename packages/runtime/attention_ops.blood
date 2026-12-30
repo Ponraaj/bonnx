@@ -1,0 +1,504 @@
+namespace bonnx_runtime
+
+pub struct AttentionOptions {
+    pub scale: Option<f32>,
+    pub is_causal: bool,
+    pub q_num_heads: u64,
+    pub kv_num_heads: u64,
+    pub softcap: f32,
+    pub qk_output_mode: i64,
+    pub left_window_size: i64,
+    pub right_window_size: i64,
+}
+
+@inline
+priv fn attn_read(t: bonnx_core.Tensor, is_f32: bool, idx: u64) -> f64 {
+    if is_f32 { (t.f32_view() ?? [])[idx].to_f64() } else { (t.f64_view() ?? [])[idx] }
+}
+
+@inline
+priv fn attn_tensor_index(t: bonnx_core.Tensor, rank: u64, b: u64, h: u64, s: u64, d: u64, heads: u64, seq: u64, dim: u64) -> u64 {
+    if rank == 4u64 {
+        ((b * heads + h) * seq + s) * dim + d
+    } else {
+        ((b * seq + s) * heads + h) * dim + d
+    }
+}
+
+@inline
+priv fn mask_value(
+    mask: bonnx_core.Tensor,
+    b: u64, h: u64, q: u64, k: u64,
+    batch: u64, heads: u64, q_len: u64, kv_len: u64,
+) -> f64 fails { bonnx_engine.Error } {
+    let md = mask.shape.dims()
+    let rank = md.len()
+    let idx = 0u64
+    if rank == 2u64 {
+        if q >= md[0] || k >= md[1] { return -1.0e30f64 }
+        idx = q * md[1] + k
+    } else if rank == 3u64 {
+        // [batch, q, kv] or [heads, q, kv]
+        let lead = if md[0] == 1u64 || md[0] == batch { b % md[0] } else { h % md[0] }
+        if q >= md[1] || k >= md[2] { return -1.0e30f64 }
+        idx = (lead * md[1] + q) * md[2] + k
+    } else if rank == 4u64 {
+        let db = if md[0] == 1u64 { 0u64 } else if b < md[0] { b } else { fail bonnx_engine.Error.InvalidNode { what: "attention mask batch mismatch" } }
+        let dh = if md[1] == 1u64 { 0u64 } else if h < md[1] { h } else { fail bonnx_engine.Error.InvalidNode { what: "attention mask head mismatch" } }
+        if q >= md[2] || k >= md[3] { return -1.0e30f64 }
+        idx = ((db * md[1] + dh) * md[2] + q) * md[3] + k
+    } else {
+        fail bonnx_engine.Error.UnsupportedLayout { what: "attention mask rank must be 2, 3 or 4" }
+    }
+    if mask.dtype() == bonnx_core.DType.Bool {
+        let v = mask.bool_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing bool view" }
+        if v[idx] { return 0.0f64 }
+        return -1.0e30f64
+    }
+    if mask.dtype() == bonnx_core.DType.F32 {
+        return (mask.f32_view() ?? [])[idx].to_f64()
+    }
+    if mask.dtype() == bonnx_core.DType.F64 {
+        return (mask.f64_view() ?? [])[idx]
+    }
+    fail bonnx_engine.Error.UnsupportedDType { dtype: mask.dtype().to_onnx() }
+}
+
+pub fn attention_tensor(
+    q: bonnx_core.Tensor,
+    k: bonnx_core.Tensor,
+    v: bonnx_core.Tensor,
+    attn_mask: Option<view bonnx_core.Tensor>,
+    past_key: Option<view bonnx_core.Tensor>,
+    past_value: Option<view bonnx_core.Tensor>,
+    nonpad_kv_seqlen: Option<view bonnx_core.Tensor>,
+    options: AttentionOptions,
+    want_cache: bool,
+    want_qk: bool,
+) -> (bonnx_core.Tensor, Option<bonnx_core.Tensor>, Option<bonnx_core.Tensor>, Option<bonnx_core.Tensor>) fails { bonnx_engine.Error, bonnx_core.Error } {
+    if q.dtype() != bonnx_core.DType.F32 && q.dtype() != bonnx_core.DType.F64 {
+        fail bonnx_engine.Error.UnsupportedDType { dtype: q.dtype().to_onnx() }
+    }
+    if k.dtype() != q.dtype() || v.dtype() != q.dtype() { fail bonnx_engine.Error.UnsupportedCast { from: k.dtype(), to: q.dtype() } }
+    let qd = q.shape.dims()
+    let kd = k.shape.dims()
+    let vd = v.shape.dims()
+    let qrank = qd.len()
+    if qrank != 3u64 && qrank != 4u64 { fail bonnx_engine.Error.UnsupportedLayout { what: "Attention expects rank 3 or 4 inputs" } }
+    if kd.len() != qrank || vd.len() != qrank { fail bonnx_engine.Error.InvalidNode { what: "Attention Q/K/V rank mismatch" } }
+    let batch = qd[0]
+    let q_heads = if qrank == 4u64 { qd[1] } else { options.q_num_heads }
+    let kv_heads = if qrank == 4u64 { kd[1] } else { options.kv_num_heads }
+    if q_heads == 0u64 || kv_heads == 0u64 || q_heads % kv_heads != 0u64 {
+        fail bonnx_engine.Error.InvalidNode { what: "Attention head counts invalid" }
+    }
+    let q_seq = if qrank == 4u64 { qd[2] } else { qd[1] }
+    let q_hidden = if qrank == 4u64 { qd[3] } else { qd[2] }
+    let q_dim = q_hidden / q_heads
+    let k_seq_in = if qrank == 4u64 { kd[2] } else { kd[1] }
+    let k_hidden = if qrank == 4u64 { kd[3] } else { kd[2] }
+    let k_dim = k_hidden / kv_heads
+    let v_seq_in = if qrank == 4u64 { vd[2] } else { vd[1] }
+    let v_hidden = if qrank == 4u64 { vd[3] } else { vd[2] }
+    let v_dim = v_hidden / kv_heads
+    if k_dim != q_dim || v_seq_in != k_seq_in || q_dim == 0u64 || v_dim == 0u64 {
+        fail bonnx_engine.Error.InvalidNode { what: "Attention head dimension mismatch" }
+    }
+    let past_len: u64 = if past_key is .Some(pk) {
+        let pd = pk.shape.dims()
+        if pd.len() != 4u64 || pd[0] != batch || pd[1] != kv_heads || pd[3] != k_dim {
+            fail bonnx_engine.Error.InvalidNode { what: "Attention past_key shape mismatch" }
+        }
+        pd[2]
+    } else { 0u64 }
+    if (past_key is .Some(_)) != (past_value is .Some(_)) {
+        fail bonnx_engine.Error.InvalidNode { what: "Attention past_key and past_value must be paired" }
+    }
+    if nonpad_kv_seqlen is .Some(_) && past_key is .Some(_) {
+        fail bonnx_engine.Error.InvalidNode { what: "Attention nonpad_kv_seqlen cannot combine with past cache" }
+    }
+    let kv_len = past_len + k_seq_in
+    let repeats = q_heads / kv_heads
+    let is_f32 = q.dtype() == bonnx_core.DType.F32
+    let heads_scale = if options.scale is .Some(s) { s.to_f64() } else { 1.0f64 / std.f64.sqrt(q_dim.to_f64()) }
+    let out_shape = if qrank == 4u64 {
+        bonnx_core.Shape.new([batch, q_heads, q_seq, v_dim])
+    } else {
+        bonnx_core.Shape.new([batch, q_seq, q_heads * v_dim])
+    }
+    let out_f64: Vec<f64> = Vec.filled(out_shape.numel() ?? 0u64, 0.0f64)
+    let qk_f64: Vec<f64> = Vec.with_capacity(if want_qk { batch * q_heads * q_seq * kv_len } else { 0u64 })
+    let logits: Vec<f64> = Vec.filled(kv_len, 0.0f64)
+    let biases: Vec<f64> = Vec.filled(kv_len, 0.0f64)
+    let nonpad: [i64] = if nonpad_kv_seqlen is .Some(np) {
+        if np.dtype() == bonnx_core.DType.I64 { np.i64_view() ?? [] } else { [] }
+    } else { [] }
+    let nonpad32: [i32] = if nonpad_kv_seqlen is .Some(np) && np.dtype() == bonnx_core.DType.I32 { np.i32_view() ?? [] } else { [] }
+    let has_nonpad = nonpad_kv_seqlen is .Some(_)
+    // Produce Y in logical order [B,Hq,Q,Dv] then reshape for rank3.
+    for b in 0..batch {
+        for hq in 0..q_heads {
+            let hkv = hq / repeats
+            for qi in 0..q_seq {
+                // compute logits and bias for this query row
+                let row_masked = true
+                for j in 0..kv_len {
+                    let dot_val = 0.0f64
+                    for d in 0..q_dim {
+                        let q_idx = attn_tensor_index(q, qrank, b, hq, qi, d, q_heads, q_seq, q_dim)
+                        let qv = attn_read(q, is_f32, q_idx)
+                        let (kv_idx, kv_val): (u64, f64) = if j < past_len {
+                            let pd = past_key ?? fail bonnx_engine.Error.InvalidNode { what: "missing past_key" }
+                            let pi = ((b * kv_heads + hkv) * past_len + j) * k_dim + d
+                            (pi, attn_read(pd, is_f32, pi))
+                        } else {
+                            let s = j - past_len
+                            let ki = attn_tensor_index(k, qrank, b, hkv, s, d, kv_heads, k_seq_in, k_dim)
+                            (ki, attn_read(k, is_f32, ki))
+                        }
+                        let _ = kv_idx
+                        dot_val += qv * kv_val
+                    }
+                    let logit_val = dot_val * heads_scale
+                    if options.softcap > 0.0f32 {
+                        let sc = options.softcap.to_f64()
+                        logit_val = sc * std.f64.tanh(logit_val / sc)
+                    }
+                    // bias
+                    let bias_val = 0.0f64
+                    let allowed_val = true
+                    if options.is_causal {
+                        let offset: i64 = if past_key is .Some(_) {
+                            past_len.to_i64()
+                        } else if has_nonpad {
+                            let npv: i64 = if nonpad.len() > 0u64 { nonpad[b] } else if nonpad32.len() > 0u64 { nonpad32[b].to_i64() } else { kv_len.to_i64() }
+                            npv - q_seq.to_i64()
+                        } else { 0i64 }
+                        if j.to_i64() > qi.to_i64() + offset { allowed_val = false }
+                    }
+                    if options.left_window_size >= 0i64 || options.right_window_size >= 0i64 {
+                        let offset_w: i64 = if past_key is .Some(_) { past_len.to_i64() } else if has_nonpad {
+                            let npv: i64 = if nonpad.len() > 0u64 { nonpad[b] } else if nonpad32.len() > 0u64 { nonpad32[b].to_i64() } else { kv_len.to_i64() }
+                            npv - q_seq.to_i64()
+                        } else { 0i64 }
+                        let diff = (qi.to_i64() + offset_w) - j.to_i64()
+                        if options.left_window_size >= 0i64 && diff > options.left_window_size { allowed_val = false }
+                        if options.right_window_size >= 0i64 && -diff > options.right_window_size { allowed_val = false }
+                    }
+                    if attn_mask is .Some(mask) {
+                        let mv = mask_value(mask, b, hq, qi, j, batch, q_heads, q_seq, kv_len)?
+                        if mask.dtype() == bonnx_core.DType.Bool {
+                            if mv != 0.0f64 { allowed_val = false }
+                        } else {
+                            bias_val += mv
+                        }
+                    }
+                    if has_nonpad {
+                        let npv: i64 = if nonpad.len() > 0u64 { nonpad[b] } else if nonpad32.len() > 0u64 { nonpad32[b].to_i64() } else { kv_len.to_i64() }
+                        if j.to_i64() >= npv { allowed_val = false }
+                    }
+                    if !allowed_val { bias_val = -1.0e30f64 }
+                    if !(bias_val <= -1.0e29f64) { row_masked = false }
+                    logits[j] = logit_val
+                    biases[j] = bias_val
+                }
+                // qk output recording
+                if want_qk {
+                    let mode = options.qk_output_mode
+                    let mx_val = logits[0] + biases[0]
+                    for j in 1..kv_len { if logits[j] + biases[j] > mx_val { mx_val = logits[j] + biases[j] } }
+                    let sum_exp = 0.0f64
+                    for j in 0..kv_len { sum_exp += std.f64.exp(logits[j] + biases[j] - mx_val) }
+                    for j in 0..kv_len {
+                        let v_out = if mode == 3i64 {
+                            if row_masked { 0.0f64 } else { std.f64.exp(logits[j] + biases[j] - mx_val) / sum_exp }
+                        } else if mode == 2i64 {
+                            logits[j] + biases[j]
+                        } else { logits[j] }
+                        qk_f64.push(v_out)
+                    }
+                }
+                if row_masked {
+                    continue
+                }
+                // softmax weights in logits place
+                let mx = logits[0] + biases[0]
+                for j in 1..kv_len { if logits[j] + biases[j] > mx { mx = logits[j] + biases[j] } }
+                let denom = 0.0f64
+                for j in 0..kv_len {
+                    logits[j] = std.f64.exp(logits[j] + biases[j] - mx)
+                    denom += logits[j]
+                }
+                if denom > 0.0f64 { for j in 0..kv_len { logits[j] = logits[j] / denom } }
+                // contract with V
+                for d in 0..v_dim {
+                    let acc = 0.0f64
+                    for j in 0..kv_len {
+                        let vv: f64 = if j < past_len {
+                            let pv_t = past_value ?? fail bonnx_engine.Error.InvalidNode { what: "missing past_value" }
+                            let pi = ((b * kv_heads + hkv) * past_len + j) * v_dim + d
+                            attn_read(pv_t, is_f32, pi)
+                        } else {
+                            let s = j - past_len
+                            let vi = attn_tensor_index(v, qrank, b, hkv, s, d, kv_heads, v_seq_in, v_dim)
+                            attn_read(v, is_f32, vi)
+                        }
+                        acc += logits[j] * vv
+                    }
+                    if qrank == 4u64 {
+                        let out_idx = ((b * q_heads + hq) * q_seq + qi) * v_dim + d
+                        out_f64[out_idx] = acc
+                    } else {
+                        let out_idx = ((b * q_seq + qi) * q_heads + hq) * v_dim + d
+                        out_f64[out_idx] = acc
+                    }
+                }
+            }
+        }
+    }
+    // For rank3, out_f64 is currently in [B,Q,Hq,Dv] order which equals
+    // flattened [B,Q,Hq*Dv] so no transpose is needed.
+    let y_tensor = if is_f32 {
+        let out32: Vec<f32> = Vec.with_capacity(out_f64.len())
+        for val in out_f64 { out32.push(val.to_f32()) }
+        bonnx_core.Tensor.f32(out_shape, out32)?
+    } else {
+        bonnx_core.Tensor.f64(out_shape, out_f64)?
+    }
+    let present_k: Option<bonnx_core.Tensor> = if want_cache {
+        let pk_shape = bonnx_core.Shape.new([batch, kv_heads, kv_len, k_dim])
+        let pk_f64: Vec<f64> = Vec.with_capacity(batch * kv_heads * kv_len * k_dim)
+        for b in 0..batch {
+            for h in 0..kv_heads {
+                for s in 0..kv_len {
+                    for d in 0..k_dim {
+                        let val: f64 = if s < past_len {
+                            let pd = past_key ?? fail bonnx_engine.Error.InvalidNode { what: "missing past_key" }
+                            attn_read(pd, is_f32, ((b * kv_heads + h) * past_len + s) * k_dim + d)
+                        } else {
+                            attn_read(k, is_f32, attn_tensor_index(k, qrank, b, h, s - past_len, d, kv_heads, k_seq_in, k_dim))
+                        }
+                        pk_f64.push(val)
+                    }
+                }
+            }
+        }
+        if is_f32 {
+            let out32: Vec<f32> = Vec.with_capacity(pk_f64.len())
+            for val in pk_f64 { out32.push(val.to_f32()) }
+            Option.Some(bonnx_core.Tensor.f32(pk_shape, out32)?)
+        } else { Option.Some(bonnx_core.Tensor.f64(pk_shape, pk_f64)?) }
+    } else { Option.None }
+    let present_v: Option<bonnx_core.Tensor> = if want_cache {
+        let pv_shape = bonnx_core.Shape.new([batch, kv_heads, kv_len, v_dim])
+        let pv_f64: Vec<f64> = Vec.with_capacity(batch * kv_heads * kv_len * v_dim)
+        for b in 0..batch {
+            for h in 0..kv_heads {
+                for s in 0..kv_len {
+                    for d in 0..v_dim {
+                        let val: f64 = if s < past_len {
+                            let pv_t = past_value ?? fail bonnx_engine.Error.InvalidNode { what: "missing past_value" }
+                            attn_read(pv_t, is_f32, ((b * kv_heads + h) * past_len + s) * v_dim + d)
+                        } else {
+                            attn_read(v, is_f32, attn_tensor_index(v, qrank, b, h, s - past_len, d, kv_heads, v_seq_in, v_dim))
+                        }
+                        pv_f64.push(val)
+                    }
+                }
+            }
+        }
+        if is_f32 {
+            let out32: Vec<f32> = Vec.with_capacity(pv_f64.len())
+            for val in pv_f64 { out32.push(val.to_f32()) }
+            Option.Some(bonnx_core.Tensor.f32(pv_shape, out32)?)
+        } else { Option.Some(bonnx_core.Tensor.f64(pv_shape, pv_f64)?) }
+    } else { Option.None }
+    let qk_out: Option<bonnx_core.Tensor> = if want_qk {
+        let shape = bonnx_core.Shape.new([batch, q_heads, q_seq, kv_len])
+        if is_f32 {
+            let out32: Vec<f32> = Vec.with_capacity(qk_f64.len())
+            for val in qk_f64 { out32.push(val.to_f32()) }
+            Option.Some(bonnx_core.Tensor.f32(shape, out32)?)
+        } else { Option.Some(bonnx_core.Tensor.f64(shape, qk_f64)?) }
+    } else { Option.None }
+    (y_tensor, present_k, present_v, qk_out)
+}
+
+pub struct LinearAttentionOptions {
+    pub q_num_heads: u64,
+    pub kv_num_heads: u64,
+    pub v_num_heads: u64,
+    pub scale: Option<f32>,
+    pub update_rule: str,
+}
+
+pub fn linear_attention_tensor(
+    query: bonnx_core.Tensor,
+    key: bonnx_core.Tensor,
+    value: bonnx_core.Tensor,
+    past_state: Option<view bonnx_core.Tensor>,
+    decay: Option<view bonnx_core.Tensor>,
+    beta: Option<view bonnx_core.Tensor>,
+    options: LinearAttentionOptions,
+    want_states: bool,
+) -> (bonnx_core.Tensor, bonnx_core.Tensor, Option<bonnx_core.Tensor>) fails { bonnx_engine.Error, bonnx_core.Error } {
+    if query.dtype() != bonnx_core.DType.F32 && query.dtype() != bonnx_core.DType.F64 {
+        fail bonnx_engine.Error.UnsupportedDType { dtype: query.dtype().to_onnx() }
+    }
+    if key.dtype() != query.dtype() || value.dtype() != query.dtype() { fail bonnx_engine.Error.UnsupportedCast { from: key.dtype(), to: query.dtype() } }
+    let rule = options.update_rule
+    if rule != "linear" && rule != "gated" && rule != "delta" && rule != "gated_delta" {
+        fail bonnx_engine.Error.InvalidAttribute { name: "update_rule" }
+    }
+    let gating = rule == "gated" || rule == "gated_delta"
+    let delta = rule == "delta" || rule == "gated_delta"
+    if gating && decay is .None { fail bonnx_engine.Error.InvalidNode { what: "gated linear attention requires decay input" } }
+    if !gating && decay is .Some(_) { fail bonnx_engine.Error.InvalidNode { what: "non-gated linear attention forbids decay" } }
+    if delta && beta is .None { fail bonnx_engine.Error.InvalidNode { what: "delta linear attention requires beta input" } }
+    if !delta && beta is .Some(_) { fail bonnx_engine.Error.InvalidNode { what: "non-delta linear attention forbids beta" } }
+    let qd = query.shape.dims()
+    let kd = key.shape.dims()
+    let vd = value.shape.dims()
+    if qd.len() != 3u64 || kd.len() != 3u64 || vd.len() != 3u64 { fail bonnx_engine.Error.InvalidNode { what: "LinearAttention expects rank-3 inputs" } }
+    if qd[0] != kd[0] || qd[0] != vd[0] || qd[1] != kd[1] || qd[1] != vd[1] {
+        fail bonnx_engine.Error.InvalidNode { what: "LinearAttention batch/sequence mismatch" }
+    }
+    let batch = qd[0]; let seq = qd[1]
+    let q_heads = options.q_num_heads
+    let kv_heads = options.kv_num_heads
+    if q_heads == 0u64 || kv_heads == 0u64 {
+        fail bonnx_engine.Error.InvalidAttribute { name: "q_num_heads" }
+    }
+    let has_v = options.v_num_heads > 0u64
+    if has_v {
+        if q_heads != kv_heads || options.v_num_heads % kv_heads != 0u64 {
+            fail bonnx_engine.Error.InvalidAttribute { name: "v_num_heads" }
+        }
+    } else if q_heads % kv_heads != 0u64 {
+        fail bonnx_engine.Error.InvalidAttribute { name: "q_num_heads" }
+    }
+    let v_heads = if has_v { options.v_num_heads } else { kv_heads }
+    let head_group = if has_v { v_heads / kv_heads } else { q_heads / kv_heads }
+    let out_heads = if has_v { v_heads } else { q_heads }
+    let dk = qd[2] / q_heads
+    let dk_k = kd[2] / kv_heads
+    let dv = vd[2] / v_heads
+    if dk == 0u64 || dk != dk_k || dv == 0u64 || qd[2] % q_heads != 0u64 || kd[2] % kv_heads != 0u64 || vd[2] % v_heads != 0u64 {
+        fail bonnx_engine.Error.InvalidNode { what: "LinearAttention head dimension mismatch" }
+    }
+    let is_f32 = query.dtype() == bonnx_core.DType.F32
+    let scale_v: f64 = if options.scale is .Some(s) && s != 0.0f32 { s.to_f64() } else { 1.0f64 / std.f64.sqrt(dk.to_f64()) }
+    let state: Vec<f64> = Vec.filled(batch * v_heads * dk * dv, 0.0f64)
+    if past_state is .Some(ps) {
+        let pd = ps.shape.dims()
+        if pd.len() != 4u64 || pd[0] != batch || pd[1] != v_heads || pd[2] != dk || pd[3] != dv {
+            fail bonnx_engine.Error.InvalidNode { what: "LinearAttention past_state shape mismatch" }
+        }
+        if ps.dtype() != query.dtype() { fail bonnx_engine.Error.UnsupportedCast { from: ps.dtype(), to: query.dtype() } }
+        for i in 0..state.len() { state[i] = attn_read(ps, is_f32, i) }
+    }
+    let out_vals: Vec<f64> = Vec.filled(batch * seq * out_heads * dv, 0.0f64)
+    let states_vals: Vec<f64> = Vec.with_capacity(if want_states { batch * seq * v_heads * dk * dv } else { 0u64 })
+    for b in 0..batch {
+        for ti in 0..seq {
+            for h in 0..v_heads {
+                let key_head = if has_v { h / head_group } else { h }
+                if gating {
+                    let dec = decay ?? fail bonnx_engine.Error.InvalidNode { what: "missing decay" }
+                    let dd = dec.shape.dims()
+                    let per_dim = dd.len() == 3u64 && dd[2] == v_heads * dk
+                    for d in 0..dk {
+                        let dec_val: f64 = if per_dim {
+                            let idx = ((b * seq + ti) * (v_heads * dk)) + h * dk + d
+                            attn_read(dec, dec.dtype() == bonnx_core.DType.F32, idx)
+                        } else {
+                            let idx = ((b * seq + ti) * v_heads) + h
+                            attn_read(dec, dec.dtype() == bonnx_core.DType.F32, idx)
+                        }
+                        let factor = std.f64.exp(dec_val)
+                        let base = (((b * v_heads + h) * dk + d) * dv)
+                        for m in 0..dv { state[base + m] *= factor }
+                    }
+                }
+                let beta_val = if delta {
+                    let bt = beta ?? fail bonnx_engine.Error.InvalidNode { what: "missing beta" }
+                    let bd = bt.shape.dims()
+                    let idx: u64 = if bd.len() == 3u64 && bd[2] == 1u64 {
+                        (b * seq + ti)
+                    } else if bd.len() == 3u64 && bd[2] == v_heads {
+                        ((b * seq + ti) * v_heads) + h
+                    } else {
+                        ((b * seq + ti) * v_heads) + h
+                    }
+                    attn_read(bt, bt.dtype() == bonnx_core.DType.F32, idx)
+                } else { 1.0f64 }
+                let v_adj: Vec<f64> = Vec.with_capacity(dv)
+                for m in 0..dv {
+                    let v_idx = ((b * seq + ti) * (v_heads * dv)) + h * dv + m
+                    let vv = attn_read(value, is_f32, v_idx)
+                    if delta {
+                        let retrieved = 0.0f64
+                        for d in 0..dk {
+                            let k_idx = ((b * seq + ti) * (kv_heads * dk)) + key_head * dk + d
+                            let kd_v = attn_read(key, is_f32, k_idx)
+                            let s_idx = (((b * v_heads + h) * dk + d) * dv) + m
+                            retrieved += state[s_idx] * kd_v
+                        }
+                        vv = beta_val * (vv - retrieved)
+                    }
+                    v_adj.push(vv)
+                }
+                for d in 0..dk {
+                    let k_idx = ((b * seq + ti) * (kv_heads * dk)) + key_head * dk + d
+                    let kd_v = attn_read(key, is_f32, k_idx)
+                    let base = (((b * v_heads + h) * dk + d) * dv)
+                    for m in 0..dv { state[base + m] += kd_v * v_adj[m] }
+                }
+            }
+            if want_states {
+                for h in 0..v_heads {
+                    for d in 0..dk {
+                        let base = (((b * v_heads + h) * dk + d) * dv)
+                        for m in 0..dv { states_vals.push(state[base + m]) }
+                    }
+                }
+            }
+            for out_h in 0..out_heads {
+                let q_head = if has_v { out_h / head_group } else { out_h }
+                let state_head = if has_v { out_h } else { out_h / head_group }
+                for m in 0..dv {
+                    let acc = 0.0f64
+                    for d in 0..dk {
+                        let q_idx = ((b * seq + ti) * (q_heads * dk)) + q_head * dk + d
+                        let qd_v = attn_read(query, is_f32, q_idx)
+                        let s_idx = (((b * v_heads + state_head) * dk + d) * dv) + m
+                        acc += qd_v * state[s_idx]
+                    }
+                    let out_idx = ((b * seq + ti) * (out_heads * dv)) + out_h * dv + m
+                    out_vals[out_idx] = acc * scale_v
+                }
+            }
+        }
+    }
+    let out_shape = bonnx_core.Shape.new([batch, seq, out_heads * dv])
+    let state_shape = bonnx_core.Shape.new([batch, v_heads, dk, dv])
+    let y: bonnx_core.Tensor = if is_f32 {
+        let v: Vec<f32> = Vec.with_capacity(out_vals.len())
+        for x in out_vals { v.push(x.to_f32()) }
+        bonnx_core.Tensor.f32(out_shape, v)?
+    } else { bonnx_core.Tensor.f64(out_shape, out_vals)? }
+    let present: bonnx_core.Tensor = if is_f32 {
+        let v: Vec<f32> = Vec.with_capacity(state.len())
+        for x in state { v.push(x.to_f32()) }
+        bonnx_core.Tensor.f32(state_shape, v)?
+    } else { bonnx_core.Tensor.f64(state_shape, state)? }
+    let states: Option<bonnx_core.Tensor> = if want_states {
+        let sh = bonnx_core.Shape.new([batch, seq, v_heads, dk, dv])
+        if is_f32 {
+            let v: Vec<f32> = Vec.with_capacity(states_vals.len())
+            for x in states_vals { v.push(x.to_f32()) }
+            Option.Some(bonnx_core.Tensor.f32(sh, v)?)
+        } else { Option.Some(bonnx_core.Tensor.f64(sh, states_vals)?) }
+    } else { Option.None }
+    (y, present, states)
+}

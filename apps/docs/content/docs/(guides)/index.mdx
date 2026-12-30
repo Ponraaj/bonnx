@@ -1,0 +1,81 @@
+---
+title: Introduction
+description: Pure-Blood ONNX runtime, codec, tokenizers, CLI, and C/WebAssembly SDK.
+---
+
+`bonnx` is an open-source (MIT) ONNX runtime written in pure Blood (`0.0.26`).
+It contains zero C source files, zero external C libraries, and zero ONNX Runtime dependencies.
+
+`bonnx` builds these artifacts from one workspace:
+
+- Native CLI binaries: `bonnx` and `bonnx-embed`
+- Native C shared library and header: `libbonnx.so` and `bonnx.h`
+- Zero-import WebAssembly modules: `bonnx.wasm` (`41` exports) and `bonnx_embed.wasm`
+
+## Coverage
+
+| Surface | Status |
+| --- | --- |
+| ONNX v1.24 operators | **235 / 235** (`211 ai.onnx` + `19 ai.onnx.ml` + `5` preview/training) |
+| ORT `com.microsoft` ops | **7** (`SimplifiedLayerNormalization`, `SkipSimplifiedLayerNormalization`, `MatMulNBits`, `GatherBlockQuantized`, `MultiHeadAttention`, `GroupQueryAttention`, `RotaryEmbedding`) |
+| Dense `Storage` and wire dtypes | **28 / 28** across Blood, TypeScript, and Python |
+| Container wire format | `value_pack` (`Tensor`, `Strings`, `Sequence`, `Optional`, `Map`) |
+| Tokenizers | WordPiece, byte-level BPE (with SentencePiece metaspace), Unigram, binary `.model` |
+| Verified models | `all-MiniLM-L6-v2` (`cos=1.00000000` vs ORT), `llama2.c-stories15M`, `Kokoro-82M-v1.0-ONNX`, `mms-tts-eng`, `whisper-tiny.en` |
+
+## Quick start
+
+<Tabs items={['TypeScript', 'Python', 'CLI']}>
+<Tab value="TypeScript">
+```sh
+npm install @ponraaj/bonnx-sdk
+```
+
+```ts
+import { Embedder, Session, Tensor } from "@ponraaj/bonnx-sdk";
+
+using emb = await Embedder.open(bundleBytes);
+const vec = emb.embed("Hello, bonnx.");
+
+using sess = await Session.open(modelBytes, { executionMode: "parallel" });
+const out = sess.run(
+  { x: Tensor.f32(pixels, [1, 1, 3, 3]) },
+  { outputs: ["y"] },
+);
+```
+</Tab>
+<Tab value="Python">
+```sh
+pip install bonnx
+```
+
+```python
+import bonnx
+
+with bonnx.Embedder.from_hub("Xenova/all-MiniLM-L6-v2", dtype="q8") as emb:
+    vec = emb.embed("Hello, bonnx.")
+
+with bonnx.Session.open("model.onnx") as sess:
+    out = sess.run({"x": bonnx.Tensor.f32([1.0, 2.0, 3.0], [1, 3])}, outputs=["y"])
+```
+</Tab>
+<Tab value="CLI">
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+sh scripts/package.sh
+./bonnx inspect model.onnx
+./bonnx embed all-MiniLM-L6-v2 "Hello, bonnx."
+```
+</Tab>
+</Tabs>
+
+## Next steps
+
+<Cards>
+  <Card title="TypeScript SDK" href="/docs/sdks/typescript" description="Use Embedder, Reranker, Session, Worker, Hub, Pipelines, and bonnx-pack." />
+  <Card title="Python SDK" href="/docs/sdks/python" description="Run ONNX models and value_pack containers with stdlib ctypes." />
+  <Card title="C ABI and Wasm" href="/docs/sdks/c-abi" description="Reference every export in bonnx.h and bonnx.wasm." />
+  <Card title="CLI Reference" href="/docs/cli" description="Inspect, validate, optimize, quantize, and bundle ONNX files." />
+  <Card title="Operators and Dtypes" href="/docs/coverage" description="Review 235 operators, 7 contrib ops, and 28 dense dtypes." />
+  <Card title="Cloudflare Workers" href="/docs/cloudflare-workers" description="Deploy zero-import WebAssembly on the Workers Free plan." />
+</Cards>

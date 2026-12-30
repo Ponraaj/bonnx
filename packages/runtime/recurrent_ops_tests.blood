@@ -1,0 +1,85 @@
+namespace bonnx_runtime
+
+priv fn rec_params(hidden: u64) -> RecurrentParams {
+    RecurrentParams {
+        direction: "forward",
+        layout: 0i64,
+        hidden_size: hidden,
+        linear_before_reset: false,
+        activations: Vec.new<str>(),
+        activation_alpha: Vec.new<f32>(),
+        activation_beta: Vec.new<f32>(),
+    }
+}
+
+test "RNN, GRU and LSTM match reference recurrences" {
+    let x = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.new([2u64, 1u64, 1u64]),
+        [1.0f32, 2.0],
+    )?
+    let rnn_w = bonnx_core.Tensor.f32(bonnx_core.Shape.new([1u64, 1u64, 1u64]), [0.5f32])?
+    let rnn_r = bonnx_core.Tensor.f32(bonnx_core.Shape.new([1u64, 1u64, 1u64]), [0.25f32])?
+    let rnn_b = bonnx_core.Tensor.f32(bonnx_core.Shape.new([1u64, 2u64]), [0.1f32, 0.2])?
+    let (ry, ryh) = rnn_tensor(x, rnn_w, rnn_r, Option.Some(rnn_b), Option.None, rec_params(1u64))?
+    let ryv = ry.f32_view() ?? []
+    let ryhv = ryh.f32_view() ?? []
+    assert std.f32.abs(ryv[0] - 0.66403677f32) < 0.00001f32
+    assert std.f32.abs(ryv[1] - 0.89881343f32) < 0.00001f32
+    assert std.f32.abs(ryhv[0] - 0.89881343f32) < 0.00001f32
+
+    let gru_w = bonnx_core.Tensor.f32(bonnx_core.Shape.new([1u64, 3u64, 1u64]), [0.5f32, 0.2, 0.3])?
+    let gru_r = bonnx_core.Tensor.f32(bonnx_core.Shape.new([1u64, 3u64, 1u64]), [0.1f32, 0.2, 0.4])?
+    let gru_b = bonnx_core.Tensor.f32(bonnx_core.Shape.new([1u64, 6u64]), [0.1f32, 0.2, 0.3, 0.4, 0.5, 0.6])?
+    let (gy, gyh) = gru_tensor(x, gru_w, gru_r, Option.Some(gru_b), Option.None, rec_params(1u64))?
+    let gyv = gy.f32_view() ?? []
+    assert std.f32.abs(gyv[0] - 0.22420425f32) < 0.00001f32
+    assert std.f32.abs(gyv[1] - 0.34823607f32) < 0.00001f32
+    assert std.f32.abs((gyh.f32_view() ?? [])[0] - 0.34823607f32) < 0.00001f32
+
+    let l_w = bonnx_core.Tensor.f32(bonnx_core.Shape.new([1u64, 4u64, 1u64]), [0.1f32, 0.2, 0.3, 0.4])?
+    let l_r = bonnx_core.Tensor.f32(bonnx_core.Shape.new([1u64, 4u64, 1u64]), [0.05f32, 0.1, 0.15, 0.2])?
+    let l_p = bonnx_core.Tensor.f32(bonnx_core.Shape.new([1u64, 3u64]), [0.1f32, 0.2, 0.3])?
+    let (ly, lyh, lyc) = lstm_tensor(x, l_w, l_r, Option.None, Option.None, Option.None, Option.Some(l_p), rec_params(1u64))?
+    let lyv = ly.f32_view() ?? []
+    assert std.f32.abs(lyv[0] - 0.11018082f32) < 0.00001f32
+    assert std.f32.abs(lyv[1] - 0.29307567f32) < 0.00001f32
+    assert std.f32.abs((lyh.f32_view() ?? [])[0] - 0.29307567f32) < 0.00001f32
+    assert std.f32.abs((lyc.f32_view() ?? [])[0] - 0.50827062f32) < 0.00001f32
+}
+
+test "CausalConvWithState and RotaryEmbedding kernels" {
+    let x = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.new([1u64, 1u64, 3u64]),
+        [1.0f32, 2.0, 3.0],
+    )?
+    let w = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.new([1u64, 1u64, 2u64]),
+        [1.0f32, 1.0],
+    )?
+    let (y, state) = causal_conv_with_state_tensor(x, w, Option.None, Option.None, "none", 1u64)?
+    assert y.f32_view() == Option.Some([1.0f32, 3.0, 5.0])
+    assert state.shape == bonnx_core.Shape.new([1u64, 1u64, 1u64])
+    assert state.f32_view() == Option.Some([3.0f32])
+    let past = bonnx_core.Tensor.f32(bonnx_core.Shape.new([1u64, 1u64, 1u64]), [0.5f32])?
+    let (y2, state2) = causal_conv_with_state_tensor(x, w, Option.None, Option.Some(past), "none", 1u64)?
+    assert y2.f32_view() == Option.Some([1.5f32, 3.0, 5.0])
+    assert state2.f32_view() == Option.Some([3.0f32])
+
+    let rot_in = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.new([1u64, 1u64, 2u64]),
+        [0.0f32, 1.0],
+    )?
+    let cos = bonnx_core.Tensor.f32(bonnx_core.Shape.of_2(1u64, 1u64), [0.8f32])?
+    let sin = bonnx_core.Tensor.f32(bonnx_core.Shape.of_2(1u64, 1u64), [0.6f32])?
+    let opts = RotaryOptions { interleaved: false, rotary_embedding_dim: 2u64, num_heads: 1u64 }
+    let ro = rotary_embedding_tensor(rot_in, cos, sin, Option.None, opts)?
+    let rv = ro.f32_view() ?? []
+    assert std.f32.abs(rv[0] - (-0.6f32)) < 0.00001f32
+    assert std.f32.abs(rv[1] - 0.8f32) < 0.00001f32
+    let rot4 = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.new([1u64, 1u64, 1u64, 2u64]),
+        [0.0f32, 1.0],
+    )?
+    let ro4 = rotary_embedding_tensor(rot4, cos, sin, Option.None, opts)?
+    assert ro4.f32_view() == ro.f32_view()
+}

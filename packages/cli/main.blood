@@ -1,0 +1,1630 @@
+/// bonnx CLI: model inspection, transformation, tokenization, embedding, and reranking.
+namespace bonnx_cli
+
+pub const VERSION: str = "0.1.0"
+
+// ---------------------------------------------------------------------------
+// JSON output schemas (`std.Json`)
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+struct OpsetJson {
+    domain: str
+    version: i64
+}
+
+@derive(std.Json)
+struct ValueInfoJson {
+    name: str
+    elem_type: Option<i32>
+    shape: str
+}
+
+@derive(std.Json)
+struct OpCountJson {
+    op: str
+    count: u64
+}
+
+@derive(std.Json)
+struct InspectJson {
+    path: str
+    bytes: u64
+    ir_version: i64
+    producer_name: str
+    producer_version: str
+    opsets: Vec<OpsetJson>
+    inputs: Vec<ValueInfoJson>
+    outputs: Vec<ValueInfoJson>
+    nodes: u64
+    initializers: u64
+    sparse_initializers: u64
+    value_info: u64
+    functions: u64
+    ops: Vec<OpCountJson>
+}
+
+@derive(std.Json)
+struct MissingOpJson {
+    domain: str
+    op: str
+    nodes: u64
+    known: bool
+    latest_version: i64
+}
+
+@derive(std.Json)
+struct CheckJson {
+    path: str
+    ok: bool
+    node_count: u64
+    implemented_nodes: u64
+    unsupported_nodes: u64
+    unknown_nodes: u64
+    errors: Vec<str>
+    warnings: Vec<str>
+    missing_ops: Vec<MissingOpJson>
+}
+
+@derive(std.Json)
+struct OpSpecJson {
+    domain: str
+    name: str
+    since_version: i64
+    latest_version: i64
+    implemented: bool
+}
+
+@derive(std.Json)
+struct OpsJson {
+    implemented_count: u64
+    total_count: u64
+    ops: Vec<OpSpecJson>
+}
+
+@derive(std.Json)
+struct TokenizeJson {
+    tokenizer: str
+    count: u64
+    ids: Vec<i64>
+    tokens: Vec<str>
+    attention_mask: Vec<i64>
+    type_ids: Vec<i64>
+}
+
+@derive(std.Json)
+struct EmbedJson {
+    model: str
+    dims: u64
+    cached: bool
+    embedding: Vec<f32>
+}
+
+@derive(Copy, std.Json)
+struct RerankItemJson {
+    index: u64
+    score: f32
+}
+
+@derive(std.Json)
+struct RerankJson {
+    model: str
+    query: str
+    scores: Vec<RerankItemJson>
+}
+
+@derive(std.Json)
+struct OpDeltaJson {
+    op: str
+    before: u64
+    after: u64
+    delta: i64
+}
+
+@derive(std.Json)
+struct DiffJson {
+    a: str
+    b: str
+    bytes_a: u64
+    bytes_b: u64
+    bytes_delta: i64
+    nodes_a: u64
+    nodes_b: u64
+    nodes_delta: i64
+    initializers_a: u64
+    initializers_b: u64
+    initializers_delta: i64
+    value_info_a: u64
+    value_info_b: u64
+    value_info_delta: i64
+    opset_a: i64
+    opset_b: i64
+    inputs_match: bool
+    outputs_match: bool
+    op_deltas: Vec<OpDeltaJson>
+}
+
+// ---------------------------------------------------------------------------
+// Help text
+// ---------------------------------------------------------------------------
+
+fn format_usage() -> str {
+    let out: str = "bonnx ${VERSION} (pure-Blood ONNX runtime, 235 / 235 ops)\n"
+    out.push("usage:\n")
+    out.push("  bonnx inspect [--json] <model.onnx[.gz|.zst]>\n")
+    out.push("  bonnx graph <model.onnx[.gz|.zst]>\n")
+    out.push("  bonnx check [--json] <model.onnx[.gz|.zst]>\n")
+    out.push("  bonnx diff [--json] <a.onnx[.gz|.zst]> <b.onnx[.gz|.zst]>\n")
+    out.push("  bonnx ops [--json] [all|implemented|missing]\n")
+    out.push("  bonnx tokenize [--json] [--max-length <N>] <tokenizer.json|sp.model> <text... | ->\n")
+    out.push("  bonnx embed [--json] [--cache <db-dir>] [--max-length <N>] [--serial] [--batch] <model-dir|model.onnx> [text... | -]\n")
+    out.push("  bonnx rerank [--json] [--max-length <N>] [--serial] <model-dir|model.onnx> <query> <doc... | ->\n")
+    out.push("  bonnx profile [--max-length <N>] [--serial] <model-dir|model.onnx> <text> [doc]\n")
+    out.push("  bonnx optimize [--quantize] <input.onnx> <output.onnx[.zst]>\n")
+    out.push("  bonnx fold <input.onnx> <output.onnx[.zst]>\n")
+    out.push("  bonnx infer-shapes <input.onnx> <output.onnx[.zst]>\n")
+    out.push("  bonnx prune <input.onnx> <output.onnx[.zst]>\n")
+    out.push("  bonnx quantize <input.onnx> <output.onnx[.zst]>\n")
+    out.push("  bonnx pack-external <input.onnx> <output.onnx> <output.data>\n")
+    out.push("  bonnx bundle [--kind embed|rerank] [--compress] [--no-snapshot] [--max-length <N>] <model-dir|model.onnx> <output.bonnx>\n")
+    out.push("  bonnx bundle-info [--json] <file.bonnx>\n")
+    out.push("  bonnx compress <input.onnx> <output.onnx.zst>\n")
+    out.push("  bonnx repack <input.onnx> <output.onnx[.zst]>\n")
+    out.push("  bonnx help [command]\n")
+    out.push("  bonnx version\n")
+    out
+}
+
+fn command_help(cmd: str) -> str {
+    if cmd == "embed" {
+        return "usage: bonnx embed [--json] [--cache <db-dir>] [--max-length <N>] [--serial] [--batch] <model-dir|model.onnx> [text... | -]\n  Use '-' to read one text from stdin.\n  Use '--batch' to load the model once and embed one non-empty line per line from stdin (JSONL with --json).\n  Use '--cache <db-dir>' to persist embeddings with pkg/kv (native only).\n  Use '--serial' to run on Compute.Cpu instead of Compute.Parallel.\n"
+    }
+    if cmd == "rerank" {
+        return "usage: bonnx rerank [--json] [--max-length <N>] [--serial] <model-dir|model.onnx> <query> <doc... | ->\n  Use '-' as the document argument to read documents one per non-empty line from stdin.\n"
+    }
+    if cmd == "tokenize" {
+        return "usage: bonnx tokenize [--json] [--max-length <N>] <tokenizer.json|sp.model> <text... | ->\n  Supports WordPiece, byte-level BPE, Unigram, and binary SentencePiece .model files.\n"
+    }
+    if cmd == "optimize" {
+        return "usage: bonnx optimize [--quantize] <input.onnx> <output.onnx[.zst]>\n  Runs fold_constants -> prune_unused -> infer_shapes (and dynamic int8 quantize with --quantize).\n"
+    }
+    if cmd == "diff" {
+        return "usage: bonnx diff [--json] <a.onnx[.gz|.zst]> <b.onnx[.gz|.zst]>\n  Compares byte size, node/initializer/value_info counts, opset, IO names, and per-op counts.\n"
+    }
+    if cmd == "profile" {
+        return "usage: bonnx profile [--max-length <N>] [--serial] <model-dir|model.onnx> <text> [doc]\n  Prints stage timings, per-op profile, fused counts, heap_allocs, and buffer_copies.\n"
+    }
+    if cmd == "inspect" {
+        return "usage: bonnx inspect [--json] <model.onnx[.gz|.zst]>\n"
+    }
+    if cmd == "check" {
+        return "usage: bonnx check [--json] <model.onnx[.gz|.zst]|bundle.bonnx>\n  Validates IR/opset compatibility, graph I/O, initializer data integrity, control-flow subgraphs, operator coverage, and .bonnx bundle snapshot/tokenizer integrity.\n"
+    }
+    if cmd == "ops" {
+        return "usage: bonnx ops [--json] [all|implemented|missing]\n"
+    }
+    if cmd == "bundle" {
+        return "usage: bonnx bundle [--kind embed|rerank] [--compress] [--no-snapshot] [--max-length <N>] <model-dir|model.onnx> <output.bonnx>\n  Packages a pre-folded ONNX model, tokenizer.json, metadata JSON, and optional pre-packed PackedI8 snapshot into one .bonnx file.\n"
+    }
+    if cmd == "bundle-info" {
+        return "usage: bonnx bundle-info [--json] <file.bonnx>\n  Reads metadata JSON from a .bonnx bundle without decompressing the model.\n"
+    }
+    format_usage()
+}
+
+// ---------------------------------------------------------------------------
+// Shared IO & diagnostic helpers
+// ---------------------------------------------------------------------------
+
+fn read_stdin_text() -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let b = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut b)? > 0u64 {}
+    b.to_str()?
+}
+
+fn trim_trailing_newline(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && (s.byte(end - 1u64) == 10u8 || s.byte(end - 1u64) == 13u8) {
+        end -= 1u64
+    }
+    s[0u64..end].clone()
+}
+
+fn parse_pos_u64_flag(val: str, name: str) -> Option<u64> needs { std.sys.Stdio } {
+    let parsed: Option<u64> = try {
+        Option.Some(std.num.parse_u64(val)?)
+    } catch {
+        std.Malformed { .. } => Option.None,
+        std.Overflow { .. } => Option.None,
+    }
+    if parsed is .Some(n) && n > 0u64 { return Option.Some(n) }
+    std.sys.Stdio.eprintln("bonnx: invalid ${name} '${val}' (expected positive integer)")
+    Option.None
+}
+
+fn print_onnx_err(path: str, e: bonnx_model.Error) needs { std.sys.Stdio } {
+    match e {
+        bonnx_model.Error.MissingGraph => std.sys.Stdio.eprintln("bonnx: ${path}: ONNX model has no graph"),
+        bonnx_model.Error.UnsupportedVersion { ir_version } => std.sys.Stdio.eprintln("bonnx: ${path}: unsupported ONNX ir_version ${ir_version}"),
+        bonnx_model.Error.InvalidModel { what } => std.sys.Stdio.eprintln("bonnx: ${path}: invalid ONNX model: ${what}"),
+        bonnx_model.Error.InvalidType { what } => std.sys.Stdio.eprintln("bonnx: ${path}: invalid ONNX type: ${what}"),
+        bonnx_model.Error.DecompressFailed { what } => std.sys.Stdio.eprintln("bonnx: ${path}: decompression failed: ${what}"),
+    }
+}
+
+fn print_runtime_err(path: str, e: bonnx_engine.Error) needs { std.sys.Stdio } {
+    match e {
+        bonnx_engine.Error.UnsupportedOp { op } => std.sys.Stdio.eprintln("bonnx: ${path}: unsupported operator '${op}'"),
+        bonnx_engine.Error.UnsupportedDType { dtype } => std.sys.Stdio.eprintln("bonnx: ${path}: unsupported dtype ${dtype}"),
+        bonnx_engine.Error.UnsupportedCast { from, to } => std.sys.Stdio.eprintln("bonnx: ${path}: unsupported cast ${from} -> ${to}"),
+        bonnx_engine.Error.UnsupportedLayout { what } => std.sys.Stdio.eprintln("bonnx: ${path}: unsupported layout: ${what}"),
+        bonnx_engine.Error.InvalidNode { what } => std.sys.Stdio.eprintln("bonnx: ${path}: invalid node: ${what}"),
+        bonnx_engine.Error.InvalidAttribute { name } => std.sys.Stdio.eprintln("bonnx: ${path}: invalid attribute '${name}'"),
+        bonnx_engine.Error.MissingInput { name } => std.sys.Stdio.eprintln("bonnx: ${path}: missing input '${name}'"),
+        bonnx_engine.Error.MissingOutput { name } => std.sys.Stdio.eprintln("bonnx: ${path}: missing output '${name}'"),
+        bonnx_engine.Error.MissingInitializer { name } => std.sys.Stdio.eprintln("bonnx: ${path}: missing initializer '${name}'"),
+        bonnx_engine.Error.ExternalDataUnsupported => std.sys.Stdio.eprintln("bonnx: ${path}: external tensor data is not supported"),
+        bonnx_engine.Error.IndexOutOfRange => std.sys.Stdio.eprintln("bonnx: ${path}: index out of range"),
+        bonnx_engine.Error.NonContiguous { op } => std.sys.Stdio.eprintln("bonnx: ${path}: non-contiguous tensor in '${op}'"),
+    }
+}
+
+fn print_core_err(path: str, e: bonnx_core.Error) needs { std.sys.Stdio } {
+    match e {
+        bonnx_core.Error.ShapeOverflow { .. } => std.sys.Stdio.eprintln("bonnx: ${path}: shape overflow"),
+        bonnx_core.Error.LengthMismatch { expected, actual } => std.sys.Stdio.eprintln("bonnx: ${path}: tensor length mismatch (expected ${expected}, got ${actual})"),
+        bonnx_core.Error.RankMismatch { .. } => std.sys.Stdio.eprintln("bonnx: ${path}: tensor rank mismatch"),
+        bonnx_core.Error.DTypeMismatch { .. } => std.sys.Stdio.eprintln("bonnx: ${path}: tensor dtype mismatch"),
+        bonnx_core.Error.AxisOutOfBounds { .. } => std.sys.Stdio.eprintln("bonnx: ${path}: axis out of bounds"),
+        bonnx_core.Error.IndexOutOfBounds { .. } => std.sys.Stdio.eprintln("bonnx: ${path}: index out of bounds"),
+        bonnx_core.Error.BroadcastMismatch { .. } => std.sys.Stdio.eprintln("bonnx: ${path}: broadcast mismatch"),
+        bonnx_core.Error.InvalidArgument { what } => std.sys.Stdio.eprintln("bonnx: ${path}: invalid argument: ${what}"),
+        bonnx_core.Error.Unsupported { what } => std.sys.Stdio.eprintln("bonnx: ${path}: unsupported: ${what}"),
+    }
+}
+
+fn print_tok_err(path: str, e: bonnx_wordpiece.Error) needs { std.sys.Stdio } {
+    match e {
+        bonnx_wordpiece.Error.MissingSpecialToken { token } => std.sys.Stdio.eprintln("bonnx: ${path}: tokenizer is missing special token '${token}'"),
+        bonnx_wordpiece.Error.InvalidTokenizerJson { what } => std.sys.Stdio.eprintln("bonnx: ${path}: unsupported tokenizer JSON: ${what}"),
+    }
+}
+
+fn print_store_err(e: bonnx_cache.Error) needs { std.sys.Stdio } {
+    match e {
+        bonnx_cache.Error.Io => std.sys.Stdio.eprintln("bonnx: embedding cache I/O error"),
+        bonnx_cache.Error.Corrupt => std.sys.Stdio.eprintln("bonnx: embedding cache is corrupt"),
+        bonnx_cache.Error.Locked => std.sys.Stdio.eprintln("bonnx: embedding cache is locked by another process"),
+        bonnx_cache.Error.Unavailable => std.sys.Stdio.eprintln("bonnx: embedding cache is unavailable"),
+        bonnx_cache.Error.InvalidKey => std.sys.Stdio.eprintln("bonnx: embedding cache key is invalid"),
+    }
+}
+
+fn load_model_with_size(path: str) -> Option<(bonnx_model.Model, u64)> needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        let bytes: Vec<u8> = std.sys.Fs.read(path)?
+        let size = bytes.len()
+        let model = bonnx_model.Model.decode(bytes)?
+        Option.Some((move model, size))
+    } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bonnx: failed to read '${path}'"); Option.None },
+        proto.Error { .. } => { std.sys.Stdio.eprintln("bonnx: ${path}: malformed ONNX protobuf"); Option.None },
+        bonnx_model.Error.MissingGraph => { std.sys.Stdio.eprintln("bonnx: ${path}: ONNX model has no graph"); Option.None },
+        bonnx_model.Error.UnsupportedVersion { ir_version } => { std.sys.Stdio.eprintln("bonnx: ${path}: unsupported ONNX ir_version ${ir_version}"); Option.None },
+        bonnx_model.Error.InvalidModel { what } => { std.sys.Stdio.eprintln("bonnx: ${path}: invalid ONNX model: ${what}"); Option.None },
+        bonnx_model.Error.InvalidType { what } => { std.sys.Stdio.eprintln("bonnx: ${path}: invalid ONNX type: ${what}"); Option.None },
+        bonnx_model.Error.DecompressFailed { what } => { std.sys.Stdio.eprintln("bonnx: ${path}: decompression failed: ${what}"); Option.None },
+    }
+}
+
+fn write_model_file(output: str, model: bonnx_model.Model) -> Option<u64> needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        let raw = bonnx_tools.encode_model(model)
+        let result = if output.ends_with(".zst") { std.compress.zstd.compress(raw) } else { raw }
+        let out_len = result.len()
+        std.sys.Fs.write(output, result)?
+        Option.Some(out_len)
+    } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bonnx: failed to write '${output}'"); Option.None },
+    }
+}
+
+fn resolve_model_and_tok_dir(target: str) -> (str, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let model_path = bonnx_pipelines.resolve_model_file(target)?
+    let base_dir: str = if target.ends_with(".onnx") || target.ends_with(".onnx.zst") || target.ends_with(".onnx.gz") {
+        let p1 = std.path.parent(target) ?? "."
+        if p1.ends_with("/onnx") || p1 == "onnx" { std.path.parent(p1) ?? "." } else { p1 }
+    } else {
+        target.clone()
+    }
+    (model_path, base_dir)
+}
+
+fn external_blobs(model: bonnx_model.Model, model_path: str, model_dir: str) -> Map<str, Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let onnx_dir = std.path.parent(model_path) ?? "."
+    let blobs: Map<str, Vec<u8>> = Map.new<str, Vec<u8>>()
+    for t in model.graph.initializers {
+        for e in t.external_data {
+            if e.key == "location" && e.value.len() > 0u64 && !blobs.contains_str(e.value) {
+                let primary = std.path.join(onnx_dir, e.value)
+                let file_path = if std.sys.Fs.exists(primary)? {
+                    primary
+                } else {
+                    std.path.join(model_dir, e.value)
+                }
+                let bytes: Vec<u8> = std.sys.Fs.read(file_path)?
+                blobs.insert(e.value.clone(), bytes)
+            }
+        }
+    }
+    blobs
+}
+
+fn count_ops(graph: bonnx_model.Graph) -> Map<str, u64> {
+    let counts: Map<str, u64> = Map.new<str, u64>()
+    for node in graph.nodes {
+        let prev = counts.lookup_str(node.op_type) ?? 0u64
+        counts.insert(node.op_type.clone(), prev + 1u64)
+    }
+    counts
+}
+
+fn io_names_equal(a: [bonnx_model.ValueInfo], b: [bonnx_model.ValueInfo]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].name != b[i].name { return false }
+    }
+    true
+}
+
+fn len_contains(items: [str], want: str) -> bool {
+    for item in items {
+        if item == want { return true }
+    }
+    false
+}
+
+fn write_out_quiet(s: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(s)?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Transform & inspection commands
+// ---------------------------------------------------------------------------
+
+fn quantize_model(input: str, output: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some((model, before_bytes)) = load_model_with_size(input) else { return 1 }
+    let before_nodes = model.graph.nodes.len()
+    let qmodel = model.quantize_dynamic()
+    let after_nodes = qmodel.graph.nodes.len()
+    let .Some(out_len) = write_model_file(output, qmodel) else { return 1 }
+    write_out_quiet("quantized ${input} -> ${output}: nodes ${before_nodes} -> ${after_nodes}, size ${before_bytes} -> ${out_len} bytes\n")
+}
+
+fn pack_external_model(input: str, output_onnx: str, output_data: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some((model, _)) = load_model_with_size(input) else { return 1 }
+    let location = std.path.file_name(output_data) ?? output_data.clone()
+    let (packed, blob) = model.pack_external(location, 1024u64)
+    let blob_len = blob.len()
+    let ok_data = try {
+        std.sys.Fs.write(output_data, blob)?
+        true
+    } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bonnx: failed to write '${output_data}'"); false },
+    }
+    if !ok_data { return 1 }
+    let .Some(raw_len) = write_model_file(output_onnx, packed) else { return 1 }
+    write_out_quiet("packed ${input} -> ${output_onnx} (${raw_len} bytes) + ${output_data} (${blob_len} bytes)\n")
+}
+
+fn infer_shapes_model(input: str, output: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some((model, _)) = load_model_with_size(input) else { return 1 }
+    let (inferred, count) = bonnx_tools.infer_model_shapes(model)
+    let .Some(out_len) = write_model_file(output, inferred) else { return 1 }
+    write_out_quiet("inferred ${count} value_info entries: ${input} -> ${output} (${out_len} bytes)\n")
+}
+
+fn fold_model(input: str, output: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some((model, _)) = load_model_with_size(input) else { return 1 }
+    let before_nodes = model.graph.nodes.len()
+    let before_inits = model.graph.initializers.len()
+    let folded = model.fold_constants().prune_unused()
+    let after_nodes = folded.graph.nodes.len()
+    let after_inits = folded.graph.initializers.len()
+    let .Some(out_len) = write_model_file(output, folded) else { return 1 }
+    write_out_quiet("folded ${input} -> ${output}: nodes ${before_nodes} -> ${after_nodes}, initializers ${before_inits} -> ${after_inits} (${out_len} bytes)\n")
+}
+
+fn optimize_model(input: str, output: str, do_quantize: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some((model, before_bytes)) = load_model_with_size(input) else { return 1 }
+    let before_nodes = model.graph.nodes.len()
+    let before_inits = model.graph.initializers.len()
+    let m1 = model.fold_constants().prune_unused()
+    let m2 = if do_quantize { m1.quantize_dynamic().prune_unused() } else { m1 }
+    let (m3, inferred) = bonnx_tools.infer_model_shapes(m2)
+    let after_nodes = m3.graph.nodes.len()
+    let after_inits = m3.graph.initializers.len()
+    let .Some(out_len) = write_model_file(output, m3) else { return 1 }
+    let tag: str = if do_quantize { " (quantized)" } else { "" }
+    write_out_quiet("optimized${tag} ${input} -> ${output}: nodes ${before_nodes} -> ${after_nodes}, initializers ${before_inits} -> ${after_inits}, value_info +${inferred}, size ${before_bytes} -> ${out_len} bytes\n")
+}
+
+fn prune_model(input: str, output: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some((model, before_bytes)) = load_model_with_size(input) else { return 1 }
+    let before_nodes = model.graph.nodes.len()
+    let before_inits = model.graph.initializers.len()
+    let pruned = model.prune_unused()
+    let after_nodes = pruned.graph.nodes.len()
+    let after_inits = pruned.graph.initializers.len()
+    let .Some(out_len) = write_model_file(output, pruned) else { return 1 }
+    write_out_quiet("pruned ${input} -> ${output}: nodes ${before_nodes} -> ${after_nodes}, initializers ${before_inits} -> ${after_inits}, size ${before_bytes} -> ${out_len} bytes\n")
+}
+
+fn bundle_info(path: str, as_json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        let bytes: Vec<u8> = std.sys.Fs.read(path)?
+        let meta_str = bonnx_model.Bundle.peek_meta_json(bytes.view_of())?
+        if as_json {
+            std.sys.Stdio.write_out("${meta_str}\n")?
+            return 0
+        }
+        let meta = std.json.decode<bonnx_model.BundleMeta>(meta_str)?
+        let out: str = "bundle: ${path} (${bytes.len()} bytes)\n"
+        out.push("name: ${meta.name}  kind: ${meta.kind}  dim: ${meta.dim}  max_length: ${meta.max_length}  normalize: ${meta.normalize}\n")
+        std.sys.Stdio.write_out(out)?
+        0
+    } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bonnx: ${path}: failed to read bundle"); 1 },
+        std.json.Bad { .. } => { std.sys.Stdio.eprintln("bonnx: ${path}: malformed bundle metadata JSON"); 1 },
+        bonnx_model.Error.InvalidModel { what } => { print_onnx_err(path, bonnx_model.Error.InvalidModel { what }); 1 },
+        bonnx_model.Error.MissingGraph => { print_onnx_err(path, bonnx_model.Error.MissingGraph); 1 },
+        bonnx_model.Error.UnsupportedVersion { ir_version } => { print_onnx_err(path, bonnx_model.Error.UnsupportedVersion { ir_version }); 1 },
+        bonnx_model.Error.InvalidType { what } => { print_onnx_err(path, bonnx_model.Error.InvalidType { what }); 1 },
+        bonnx_model.Error.DecompressFailed { what } => { print_onnx_err(path, bonnx_model.Error.DecompressFailed { what }); 1 },
+    }
+}
+
+fn build_bundle_cmd(
+    target: str,
+    out_path: str,
+    kind: str,
+    max_length: u64,
+    compress: bool,
+    with_snapshot: bool,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, bonnx_engine.Compute } {
+    try {
+        let (model_path, model_dir) = resolve_model_and_tok_dir(target)?
+        let tok_path = std.path.join(model_dir, "tokenizer.json")
+        let raw_model: Vec<u8> = std.sys.Fs.read(model_path)?
+        let decoded = bonnx_model.Model.decode(raw_model.view_of())?
+        let _ = std.mem.take(mut raw_model)
+        let folded = decoded.fold_constants()
+        let tok_bytes: Vec<u8> = std.sys.Fs.read(tok_path)?
+        let tok_raw = std.text.from_utf8_slice(tok_bytes.view_of())?
+        let snapshot_bytes: Vec<u8> = if with_snapshot {
+            bonnx_engine.build_packed_snapshot_strip(mut folded)?
+        } else {
+            Vec.new<u8>()
+        }
+        let folded_bytes = bonnx_tools.encode_model(folded)
+        let prepacked = if snapshot_bytes.len() > 0u64 {
+            bonnx_engine.decode_packed_snapshot(snapshot_bytes.view_of())?
+        } else {
+            Map.new<str, bonnx_engine.PackedI8>()
+        }
+        let output_name: str = if kind == "embed" {
+            bonnx_pipelines.pick_embed_output_name(folded.graph)
+        } else {
+            bonnx_pipelines.pick_score_output_name(folded.graph)
+        }
+        let dim: u64 = if kind == "embed" {
+            let static_dim = bonnx_pipelines.infer_embed_dim(folded.graph, output_name)
+            if static_dim > 0u64 {
+                static_dim
+            } else {
+                let tok = bonnx_tokenizers.Tokenizer.from_tokenizer_json(tok_raw, max_length)?
+                let session = bonnx_runtime.Session.load_prepacked(move folded, move prepacked, true)?
+                let enc = tok.encode("hello", max_length)
+                let n = enc.ids.len()
+                let mask = bonnx_core.Tensor.i64(bonnx_core.Shape.of_2(1u64, n), enc.attention_mask.clone())?
+                let inputs = bonnx_pipelines.input_tensors_for_graph(move enc, session.model.graph)?
+                let outputs = session.run(move inputs)?
+                let raw_out = outputs.lookup_str(output_name) ?? fail bonnx_engine.Error.MissingOutput { name: output_name }
+                let emb = bonnx_pipelines.pool_or_normalize(raw_out, mask, true)?
+                let vec = emb.f32_view() ?? []
+                vec.len()
+            }
+        } else {
+            1u64
+        }
+        let meta = bonnx_model.BundleMeta {
+            name: target.clone(),
+            kind: kind.clone(),
+            max_length,
+            normalize: kind == "embed",
+            output_name,
+            dim,
+        }
+        let bundle = bonnx_model.Bundle {
+            meta,
+            model_bytes: folded_bytes,
+            tokenizer_bytes: tok_bytes,
+            snapshot_bytes,
+            model_folded: true,
+        }
+        let encoded = bonnx_tools.encode_bundle(bundle, compress)
+        let out_len = encoded.len()
+        std.sys.Fs.write(out_path, encoded)?
+        let out_msg = "bundled ${target} -> ${out_path} (${out_len} bytes, kind=${kind}, dim=${dim}, snapshot=${with_snapshot}, zstd=${compress})\n"
+        std.sys.Stdio.write_out(out_msg)?
+        0
+    } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bonnx: ${target}: failed to read model/tokenizer or write '${out_path}'"); 1 },
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("bonnx: ${target}: tokenizer is not valid UTF-8"); 1 },
+        std.json.Bad { .. } => { std.sys.Stdio.eprintln("bonnx: ${target}: malformed tokenizer.json"); 1 },
+        proto.Error { .. } => { std.sys.Stdio.eprintln("bonnx: ${target}: malformed ONNX protobuf"); 1 },
+        bonnx_model.Error.MissingGraph => { print_onnx_err(target, bonnx_model.Error.MissingGraph); 1 },
+        bonnx_model.Error.UnsupportedVersion { ir_version } => { print_onnx_err(target, bonnx_model.Error.UnsupportedVersion { ir_version }); 1 },
+        bonnx_model.Error.InvalidModel { what } => { print_onnx_err(target, bonnx_model.Error.InvalidModel { what }); 1 },
+        bonnx_model.Error.InvalidType { what } => { print_onnx_err(target, bonnx_model.Error.InvalidType { what }); 1 },
+        bonnx_model.Error.DecompressFailed { what } => { print_onnx_err(target, bonnx_model.Error.DecompressFailed { what }); 1 },
+        bonnx_wordpiece.Error.MissingSpecialToken { token } => { print_tok_err(target, bonnx_wordpiece.Error.MissingSpecialToken { token }); 1 },
+        bonnx_wordpiece.Error.InvalidTokenizerJson { what } => { print_tok_err(target, bonnx_wordpiece.Error.InvalidTokenizerJson { what }); 1 },
+        bonnx_engine.Error.UnsupportedOp { op } => { print_runtime_err(target, bonnx_engine.Error.UnsupportedOp { op }); 1 },
+        bonnx_engine.Error.UnsupportedDType { dtype } => { print_runtime_err(target, bonnx_engine.Error.UnsupportedDType { dtype }); 1 },
+        bonnx_engine.Error.UnsupportedCast { from, to } => { print_runtime_err(target, bonnx_engine.Error.UnsupportedCast { from, to }); 1 },
+        bonnx_engine.Error.UnsupportedLayout { what } => { print_runtime_err(target, bonnx_engine.Error.UnsupportedLayout { what }); 1 },
+        bonnx_engine.Error.InvalidNode { what } => { print_runtime_err(target, bonnx_engine.Error.InvalidNode { what }); 1 },
+        bonnx_engine.Error.InvalidAttribute { name } => { print_runtime_err(target, bonnx_engine.Error.InvalidAttribute { name }); 1 },
+        bonnx_engine.Error.MissingInput { name } => { print_runtime_err(target, bonnx_engine.Error.MissingInput { name }); 1 },
+        bonnx_engine.Error.MissingOutput { name } => { print_runtime_err(target, bonnx_engine.Error.MissingOutput { name }); 1 },
+        bonnx_engine.Error.MissingInitializer { name } => { print_runtime_err(target, bonnx_engine.Error.MissingInitializer { name }); 1 },
+        bonnx_engine.Error.ExternalDataUnsupported => { print_runtime_err(target, bonnx_engine.Error.ExternalDataUnsupported); 1 },
+        bonnx_engine.Error.IndexOutOfRange => { print_runtime_err(target, bonnx_engine.Error.IndexOutOfRange); 1 },
+        bonnx_engine.Error.NonContiguous { op } => { print_runtime_err(target, bonnx_engine.Error.NonContiguous { op }); 1 },
+        bonnx_core.Error.ShapeOverflow { .. } => { std.sys.Stdio.eprintln("bonnx: ${target}: shape overflow"); 1 },
+        bonnx_core.Error.LengthMismatch { expected, actual } => { print_core_err(target, bonnx_core.Error.LengthMismatch { expected, actual }); 1 },
+        bonnx_core.Error.RankMismatch { .. } => { std.sys.Stdio.eprintln("bonnx: ${target}: tensor rank mismatch"); 1 },
+        bonnx_core.Error.DTypeMismatch { .. } => { std.sys.Stdio.eprintln("bonnx: ${target}: tensor dtype mismatch"); 1 },
+        bonnx_core.Error.AxisOutOfBounds { .. } => { std.sys.Stdio.eprintln("bonnx: ${target}: axis out of bounds"); 1 },
+        bonnx_core.Error.IndexOutOfBounds { .. } => { std.sys.Stdio.eprintln("bonnx: ${target}: index out of bounds"); 1 },
+        bonnx_core.Error.BroadcastMismatch { .. } => { std.sys.Stdio.eprintln("bonnx: ${target}: broadcast mismatch"); 1 },
+        bonnx_core.Error.InvalidArgument { what } => { print_core_err(target, bonnx_core.Error.InvalidArgument { what }); 1 },
+        bonnx_core.Error.Unsupported { what } => { print_core_err(target, bonnx_core.Error.Unsupported { what }); 1 },
+    }
+}
+
+fn repack_model(input: str, output: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some((model, _)) = load_model_with_size(input) else { return 1 }
+    let .Some(out_len) = write_model_file(output, model) else { return 1 }
+    write_out_quiet("wrote ${output} (${out_len} bytes)\n")
+}
+
+fn inspect_model(path: str, as_json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some((model, size)) = load_model_with_size(path) else { return 1 }
+    if !as_json {
+        return write_out_quiet("${model.summarize()}\n")
+    }
+    let opsets: Vec<OpsetJson> = Vec.with_capacity(model.opsets.len())
+    for o in model.opsets {
+        let domain: str = if o.domain.len() == 0u64 { "ai.onnx" } else { o.domain.clone() }
+        opsets.push(OpsetJson { domain, version: o.version })
+    }
+    let inputs: Vec<ValueInfoJson> = Vec.with_capacity(model.graph.inputs.len())
+    for v in model.graph.inputs {
+        inputs.push(ValueInfoJson { name: v.name.clone(), elem_type: v.elem_type, shape: v.shape_string() })
+    }
+    let outputs: Vec<ValueInfoJson> = Vec.with_capacity(model.graph.outputs.len())
+    for v in model.graph.outputs {
+        outputs.push(ValueInfoJson { name: v.name.clone(), elem_type: v.elem_type, shape: v.shape_string() })
+    }
+    let counts = count_ops(model.graph)
+    let ops: Vec<OpCountJson> = Vec.with_capacity(counts.len())
+    for k in counts.keys_view() {
+        ops.push(OpCountJson { op: k.clone(), count: counts.lookup_str(k) ?? 0u64 })
+    }
+    ops.sort_by(|a, b| std.text.cmp(a.op, b.op))
+    let payload = InspectJson {
+        path: path.clone(),
+        bytes: size,
+        ir_version: model.ir_version,
+        producer_name: model.producer_name.clone(),
+        producer_version: model.producer_version.clone(),
+        opsets,
+        inputs,
+        outputs,
+        nodes: model.graph.nodes.len(),
+        initializers: model.graph.initializers.len(),
+        sparse_initializers: model.graph.sparse_initializers.len(),
+        value_info: model.graph.value_info.len(),
+        functions: model.functions.len(),
+        ops,
+    }
+    write_out_quiet("${std.json.encode(payload)}\n")
+}
+
+fn diff_models(path_a: str, path_b: str, as_json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some((ma, size_a)) = load_model_with_size(path_a) else { return 1 }
+    let .Some((mb, size_b)) = load_model_with_size(path_b) else { return 1 }
+    let ops_a = count_ops(ma.graph)
+    let ops_b = count_ops(mb.graph)
+    let seen: Map<str, bool> = Map.new<str, bool>()
+    let op_deltas: Vec<OpDeltaJson> = Vec.new<OpDeltaJson>()
+    for k in ops_a.keys_view() {
+        seen.insert(k.clone(), true)
+        let ca = ops_a.lookup_str(k) ?? 0u64
+        let cb = ops_b.lookup_str(k) ?? 0u64
+        if ca != cb {
+            op_deltas.push(OpDeltaJson { op: k.clone(), before: ca, after: cb, delta: cb.to_i64() - ca.to_i64() })
+        }
+    }
+    for k in ops_b.keys_view() {
+        if !seen.contains_str(k) {
+            let cb = ops_b.lookup_str(k) ?? 0u64
+            op_deltas.push(OpDeltaJson { op: k.clone(), before: 0u64, after: cb, delta: cb.to_i64() })
+        }
+    }
+    op_deltas.sort_by(|a, b| std.text.cmp(a.op, b.op))
+    let payload = DiffJson {
+        a: path_a.clone(),
+        b: path_b.clone(),
+        bytes_a: size_a,
+        bytes_b: size_b,
+        bytes_delta: size_b.to_i64() - size_a.to_i64(),
+        nodes_a: ma.graph.nodes.len(),
+        nodes_b: mb.graph.nodes.len(),
+        nodes_delta: mb.graph.nodes.len().to_i64() - ma.graph.nodes.len().to_i64(),
+        initializers_a: ma.graph.initializers.len(),
+        initializers_b: mb.graph.initializers.len(),
+        initializers_delta: mb.graph.initializers.len().to_i64() - ma.graph.initializers.len().to_i64(),
+        value_info_a: ma.graph.value_info.len(),
+        value_info_b: mb.graph.value_info.len(),
+        value_info_delta: mb.graph.value_info.len().to_i64() - ma.graph.value_info.len().to_i64(),
+        opset_a: bonnx_tools.opset_default(ma) ?? 0i64,
+        opset_b: bonnx_tools.opset_default(mb) ?? 0i64,
+        inputs_match: io_names_equal(ma.graph.inputs.view_of(), mb.graph.inputs.view_of()),
+        outputs_match: io_names_equal(ma.graph.outputs.view_of(), mb.graph.outputs.view_of()),
+        op_deltas,
+    }
+    if as_json {
+        return write_out_quiet("${std.json.encode(payload)}\n")
+    }
+    let out: str = "diff ${path_a} -> ${path_b}\n"
+    out.push("  bytes:        ${payload.bytes_a} -> ${payload.bytes_b} (${payload.bytes_delta})\n")
+    out.push("  nodes:        ${payload.nodes_a} -> ${payload.nodes_b} (${payload.nodes_delta})\n")
+    out.push("  initializers: ${payload.initializers_a} -> ${payload.initializers_b} (${payload.initializers_delta})\n")
+    out.push("  value_info:   ${payload.value_info_a} -> ${payload.value_info_b} (${payload.value_info_delta})\n")
+    out.push("  opset:        ${payload.opset_a} -> ${payload.opset_b}\n")
+    out.push("  io match:     inputs=${payload.inputs_match} outputs=${payload.outputs_match}\n")
+    if payload.op_deltas.len() == 0u64 {
+        out.push("  op deltas:    none\n")
+    } else {
+        out.push("  op deltas:\n")
+        for d in payload.op_deltas {
+            out.push("    ${d.op}: ${d.before} -> ${d.after} (${d.delta})\n")
+        }
+    }
+    write_out_quiet(out)
+}
+
+fn ops_command(mode: str, as_json: bool) -> u8 needs { std.sys.Stdio } {
+    let all = bonnx_tools.operators()
+    let implemented = bonnx_runtime.supported_ops()
+    let implemented_ml = bonnx_runtime.supported_ml_ops()
+    let implemented_preview = bonnx_runtime.supported_training_ops()
+    let impl_count = implemented.len() + implemented_ml.len() + implemented_preview.len()
+    if as_json {
+        let rows: Vec<OpSpecJson> = Vec.new<OpSpecJson>()
+        for op in all {
+            let has = if op.domain == "ai.onnx" {
+                len_contains(implemented.view_of(), op.name)
+            } else if op.domain == "ai.onnx.ml" {
+                len_contains(implemented_ml.view_of(), op.name)
+            } else {
+                len_contains(implemented_preview.view_of(), op.name)
+            }
+            if mode == "implemented" && !has { continue }
+            if mode == "missing" && has { continue }
+            rows.push(OpSpecJson {
+                domain: op.domain.clone(),
+                name: op.name.clone(),
+                since_version: op.since_version,
+                latest_version: op.latest_version,
+                implemented: has,
+            })
+        }
+        let payload = OpsJson { implemented_count: impl_count, total_count: all.len(), ops: rows }
+        return write_out_quiet("${std.json.encode(payload)}\n")
+    }
+    let out: str = "bonnx ONNX operator coverage: ${impl_count} / ${all.len()} implemented\n"
+    if mode == "all" {
+        for op in all {
+            out.push("  ${op.domain}::${op.name} [${op.since_version}..${op.latest_version}]\n")
+        }
+    } else if mode == "implemented" {
+        for op in implemented { out.push("  ${op}\n") }
+        for op in implemented_ml { out.push("  ai.onnx.ml::${op}\n") }
+        for op in implemented_preview { out.push("  ai.onnx.preview::${op}\n") }
+    } else if mode == "missing" {
+        for op in all {
+            let has = if op.domain == "ai.onnx" {
+                len_contains(implemented.view_of(), op.name)
+            } else if op.domain == "ai.onnx.ml" {
+                len_contains(implemented_ml.view_of(), op.name)
+            } else {
+                len_contains(implemented_preview.view_of(), op.name)
+            }
+            if !has {
+                out.push("  ${op.domain}::${op.name} [${op.since_version}..${op.latest_version}]\n")
+            }
+        }
+    } else {
+        out.push("implemented (ai.onnx): ")
+        for i in 0..implemented.len() {
+            if i > 0u64 { out.push(", ") }
+            out.push(implemented[i])
+        }
+        out.push("\nimplemented (ai.onnx.ml): ")
+        for i in 0..implemented_ml.len() {
+            if i > 0u64 { out.push(", ") }
+            out.push(implemented_ml[i])
+        }
+        out.push("\nimplemented (preview): ")
+        for i in 0..implemented_preview.len() {
+            if i > 0u64 { out.push(", ") }
+            out.push(implemented_preview[i])
+        }
+        out.push("\n")
+    }
+    write_out_quiet(out)
+}
+
+fn check_model(path: str, as_json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let raw_bytes: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bonnx: failed to read '${path}'"); return 1 },
+    }
+    let supported = bonnx_runtime.supported_ops()
+    let supported_ml = bonnx_runtime.supported_ml_ops()
+    let supported_preview = bonnx_runtime.supported_training_ops()
+    let supported_contrib = bonnx_runtime.supported_contrib_ops()
+    let report = if bonnx_model.is_bundle(raw_bytes.view_of()) {
+        try {
+            let bundle = bonnx_model.Bundle.decode(raw_bytes.view_of())?
+            let model = bonnx_model.Model.decode(bundle.model_bytes.view_of())?
+            let rep = bonnx_tools.validate_full_with_contrib(model, supported.view_of(), supported_ml.view_of(), supported_preview.view_of(), supported_contrib.view_of())
+            if bundle.snapshot_bytes.len() > 0u64 {
+                let snap_ok = true
+                let snap = try {
+                    bonnx_engine.decode_packed_snapshot(bundle.snapshot_bytes.view_of())?
+                } catch {
+                    e => {
+                        rep.errors.push("bundle snapshot decode failed: ${std.text.show(e)}")
+                        rep.ok = false
+                        snap_ok = false
+                        Map.new<str, bonnx_engine.PackedI8>()
+                    },
+                }
+                if snap_ok {
+                    for init in model.graph.initializers {
+                        if bonnx_tools.is_snapshot_tensor(init) && !snap.contains_str(init.name) {
+                            rep.errors.push("bundle snapshot missing stripped initializer '${init.name}'")
+                            rep.ok = false
+                        }
+                    }
+                }
+            } else {
+                for init in model.graph.initializers {
+                    if bonnx_tools.is_snapshot_tensor(init) {
+                        rep.errors.push("bundle missing snapshot section required by initializer '${init.name}'")
+                        rep.ok = false
+                    }
+                }
+            }
+            let tok_ok = try {
+                let tok_str = std.text.from_utf8_slice(bundle.tokenizer_bytes.view_of())?
+                let _ = bonnx_tokenizers.Tokenizer.from_tokenizer_json(tok_str, if bundle.meta.max_length == 0u64 { 512u64 } else { bundle.meta.max_length })?
+                true
+            } catch {
+                std.Malformed { .. } => { rep.errors.push("bundle tokenizer invalid: malformed UTF-8"); false },
+                std.json.Bad { .. } => { rep.errors.push("bundle tokenizer invalid: malformed JSON"); false },
+                bonnx_wordpiece.Error.MissingSpecialToken { token } => { rep.errors.push("bundle tokenizer missing special token '${token}'"); false },
+                bonnx_wordpiece.Error.InvalidTokenizerJson { what } => { rep.errors.push("bundle tokenizer invalid: ${what}"); false },
+            }
+            if !tok_ok { rep.ok = false }
+            rep
+        } catch {
+            proto.Error { .. } => { std.sys.Stdio.eprintln("bonnx: ${path}: malformed ONNX protobuf inside bundle"); return 1 },
+            bonnx_model.Error.MissingGraph => { print_onnx_err(path, bonnx_model.Error.MissingGraph); return 1 },
+            bonnx_model.Error.UnsupportedVersion { ir_version } => { print_onnx_err(path, bonnx_model.Error.UnsupportedVersion { ir_version }); return 1 },
+            bonnx_model.Error.InvalidModel { what } => { print_onnx_err(path, bonnx_model.Error.InvalidModel { what }); return 1 },
+            bonnx_model.Error.InvalidType { what } => { print_onnx_err(path, bonnx_model.Error.InvalidType { what }); return 1 },
+            bonnx_model.Error.DecompressFailed { what } => { print_onnx_err(path, bonnx_model.Error.DecompressFailed { what }); return 1 },
+        }
+    } else {
+        try {
+            let model = bonnx_model.Model.decode(raw_bytes.view_of())?
+            bonnx_tools.validate_full_with_contrib(model, supported.view_of(), supported_ml.view_of(), supported_preview.view_of(), supported_contrib.view_of())
+        } catch {
+            proto.Error { .. } => { std.sys.Stdio.eprintln("bonnx: ${path}: malformed ONNX protobuf"); return 1 },
+            bonnx_model.Error.MissingGraph => { print_onnx_err(path, bonnx_model.Error.MissingGraph); return 1 },
+            bonnx_model.Error.UnsupportedVersion { ir_version } => { print_onnx_err(path, bonnx_model.Error.UnsupportedVersion { ir_version }); return 1 },
+            bonnx_model.Error.InvalidModel { what } => { print_onnx_err(path, bonnx_model.Error.InvalidModel { what }); return 1 },
+            bonnx_model.Error.InvalidType { what } => { print_onnx_err(path, bonnx_model.Error.InvalidType { what }); return 1 },
+            bonnx_model.Error.DecompressFailed { what } => { print_onnx_err(path, bonnx_model.Error.DecompressFailed { what }); return 1 },
+        }
+    }
+    if as_json {
+        let missing: Vec<MissingOpJson> = Vec.new<MissingOpJson>()
+        for row in report.ops {
+            if !row.known || !row.implemented {
+                missing.push(MissingOpJson {
+                    domain: row.domain.clone(),
+                    op: row.op.clone(),
+                    nodes: row.nodes,
+                    known: row.known,
+                    latest_version: row.latest_version,
+                })
+            }
+        }
+        let payload = CheckJson {
+            path: path.clone(),
+            ok: report.ok,
+            node_count: report.node_count,
+            implemented_nodes: report.implemented_nodes,
+            unsupported_nodes: report.unsupported_nodes,
+            unknown_nodes: report.unknown_nodes,
+            errors: report.errors,
+            warnings: report.warnings,
+            missing_ops: missing,
+        }
+        let _ = write_out_quiet("${std.json.encode(payload)}\n")
+        return if report.ok { 0 } else { 1 }
+    }
+    let out: str = "model ${path}: ${if report.ok { "valid" } else { "invalid" }}\n"
+    out.push("nodes=${report.node_count} implemented=${report.implemented_nodes} unsupported=${report.unsupported_nodes} unknown=${report.unknown_nodes}\n")
+    for e in report.errors { out.push("error: ${e}\n") }
+    for w in report.warnings { out.push("warning: ${w}\n") }
+    for row in report.ops {
+        let status = if !row.known { "unknown" } else if row.implemented { "implemented" } else { "unsupported" }
+        if status != "implemented" {
+            out.push("  ${status}: ${row.domain}::${row.op} (${row.nodes} nodes, latest opset ${row.latest_version})\n")
+        }
+    }
+    let _ = write_out_quiet(out)
+    if report.ok { 0 } else { 1 }
+}
+
+fn compress_model(input: str, output: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        let raw: Vec<u8> = std.sys.Fs.read(input)?
+        let raw_len = raw.len()
+        let packed = std.compress.zstd.compress(raw)
+        let packed_len = packed.len()
+        std.sys.Fs.write(output, packed)?
+        std.sys.Stdio.write_out("zstd ${raw_len} -> ${packed_len} bytes\n")?
+        0
+    } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bonnx: failed to read '${input}' or write '${output}'"); 1 },
+    }
+}
+
+fn graph_dump(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some((model, _)) = load_model_with_size(path) else { return 1 }
+    write_out_quiet(bonnx_tools.describe_graph(model.graph))
+}
+
+// ---------------------------------------------------------------------------
+// Inference & tokenizer commands
+// ---------------------------------------------------------------------------
+
+fn profile_model(target: str, query: str, doc: str, max_length: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, bonnx_engine.Compute } {
+    try {
+        let (model_path, model_dir) = resolve_model_and_tok_dir(target)?
+        let tok_path = std.path.join(model_dir, "tokenizer.json")
+        let t_read = std.perf.now_ns()
+        let bytes: Vec<u8> = std.sys.Fs.read(model_path)?
+        let t_dec = std.perf.now_ns()
+        let model = bonnx_model.Model.decode(bytes)?
+        let _ = std.mem.take(mut bytes)
+        let blobs = external_blobs(model, model_path, model_dir)?
+        let t_load = std.perf.now_ns()
+        let session = if blobs.len() > 0u64 {
+            bonnx_runtime.Session.load_external(move model, blobs)?
+        } else {
+            bonnx_runtime.Session.load(move model)?
+        }
+        let t_tok = std.perf.now_ns()
+        let raw: str = std.sys.Fs.read_text(tok_path)?
+        let tok = bonnx_tokenizers.Tokenizer.from_tokenizer_json(raw, max_length)?
+        let enc = if doc.len() > 0u64 { tok.encode_pair(query, doc, max_length) } else { tok.encode(query, max_length) }
+        let seq_len = enc.ids.len()
+        let inputs = bonnx_pipelines.input_tensors_for_model(move enc, session.model)?
+        let t_inf = std.perf.now_ns()
+        let (_, report) = session.profile_run(inputs)?
+        let t_end = std.perf.now_ns()
+        let out: str = "seq=${seq_len} read=${(t_dec - t_read).to_f64() / 1_000_000.0f64}ms decode=${(t_load - t_dec).to_f64() / 1_000_000.0f64}ms load=${(t_tok - t_load).to_f64() / 1_000_000.0f64}ms tok=${(t_inf - t_tok).to_f64() / 1_000_000.0f64}ms infer=${(t_end - t_inf).to_f64() / 1_000_000.0f64}ms\n"
+        out.push(report)
+        std.sys.Stdio.write_out(out)?
+        0
+    } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bonnx: ${target}: failed to read model or tokenizer"); 1 },
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("bonnx: ${target}: tokenizer is not valid UTF-8"); 1 },
+        std.json.Bad { .. } => { std.sys.Stdio.eprintln("bonnx: ${target}: malformed tokenizer.json"); 1 },
+        proto.Error { .. } => { std.sys.Stdio.eprintln("bonnx: ${target}: malformed ONNX protobuf"); 1 },
+        bonnx_model.Error.MissingGraph => { print_onnx_err(target, bonnx_model.Error.MissingGraph); 1 },
+        bonnx_model.Error.UnsupportedVersion { ir_version } => { print_onnx_err(target, bonnx_model.Error.UnsupportedVersion { ir_version }); 1 },
+        bonnx_model.Error.InvalidModel { what } => { print_onnx_err(target, bonnx_model.Error.InvalidModel { what }); 1 },
+        bonnx_model.Error.InvalidType { what } => { print_onnx_err(target, bonnx_model.Error.InvalidType { what }); 1 },
+        bonnx_model.Error.DecompressFailed { what } => { print_onnx_err(target, bonnx_model.Error.DecompressFailed { what }); 1 },
+        bonnx_wordpiece.Error.MissingSpecialToken { token } => { print_tok_err(target, bonnx_wordpiece.Error.MissingSpecialToken { token }); 1 },
+        bonnx_wordpiece.Error.InvalidTokenizerJson { what } => { print_tok_err(target, bonnx_wordpiece.Error.InvalidTokenizerJson { what }); 1 },
+        bonnx_engine.Error.UnsupportedOp { op } => { print_runtime_err(target, bonnx_engine.Error.UnsupportedOp { op }); 1 },
+        bonnx_engine.Error.UnsupportedDType { dtype } => { print_runtime_err(target, bonnx_engine.Error.UnsupportedDType { dtype }); 1 },
+        bonnx_engine.Error.UnsupportedCast { from, to } => { print_runtime_err(target, bonnx_engine.Error.UnsupportedCast { from, to }); 1 },
+        bonnx_engine.Error.UnsupportedLayout { what } => { print_runtime_err(target, bonnx_engine.Error.UnsupportedLayout { what }); 1 },
+        bonnx_engine.Error.InvalidNode { what } => { print_runtime_err(target, bonnx_engine.Error.InvalidNode { what }); 1 },
+        bonnx_engine.Error.InvalidAttribute { name } => { print_runtime_err(target, bonnx_engine.Error.InvalidAttribute { name }); 1 },
+        bonnx_engine.Error.MissingInput { name } => { print_runtime_err(target, bonnx_engine.Error.MissingInput { name }); 1 },
+        bonnx_engine.Error.MissingOutput { name } => { print_runtime_err(target, bonnx_engine.Error.MissingOutput { name }); 1 },
+        bonnx_engine.Error.MissingInitializer { name } => { print_runtime_err(target, bonnx_engine.Error.MissingInitializer { name }); 1 },
+        bonnx_engine.Error.ExternalDataUnsupported => { print_runtime_err(target, bonnx_engine.Error.ExternalDataUnsupported); 1 },
+        bonnx_engine.Error.IndexOutOfRange => { print_runtime_err(target, bonnx_engine.Error.IndexOutOfRange); 1 },
+        bonnx_engine.Error.NonContiguous { op } => { print_runtime_err(target, bonnx_engine.Error.NonContiguous { op }); 1 },
+        bonnx_core.Error.ShapeOverflow { .. } => { std.sys.Stdio.eprintln("bonnx: ${target}: shape overflow"); 1 },
+        bonnx_core.Error.LengthMismatch { expected, actual } => { print_core_err(target, bonnx_core.Error.LengthMismatch { expected, actual }); 1 },
+        bonnx_core.Error.RankMismatch { .. } => { std.sys.Stdio.eprintln("bonnx: ${target}: tensor rank mismatch"); 1 },
+        bonnx_core.Error.DTypeMismatch { .. } => { std.sys.Stdio.eprintln("bonnx: ${target}: tensor dtype mismatch"); 1 },
+        bonnx_core.Error.AxisOutOfBounds { .. } => { std.sys.Stdio.eprintln("bonnx: ${target}: axis out of bounds"); 1 },
+        bonnx_core.Error.IndexOutOfBounds { .. } => { std.sys.Stdio.eprintln("bonnx: ${target}: index out of bounds"); 1 },
+        bonnx_core.Error.BroadcastMismatch { .. } => { std.sys.Stdio.eprintln("bonnx: ${target}: broadcast mismatch"); 1 },
+        bonnx_core.Error.InvalidArgument { what } => { print_core_err(target, bonnx_core.Error.InvalidArgument { what }); 1 },
+        bonnx_core.Error.Unsupported { what } => { print_core_err(target, bonnx_core.Error.Unsupported { what }); 1 },
+    }
+}
+
+fn rerank_text(target: str, query: str, documents: Vec<str>, max_length: u64, as_json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, bonnx_engine.Compute } {
+    try {
+        let (model_path, model_dir) = resolve_model_and_tok_dir(target)?
+        let tok_path = std.path.join(model_dir, "tokenizer.json")
+        let bytes: Vec<u8> = std.sys.Fs.read(model_path)?
+        let model = bonnx_model.Model.decode(bytes)?
+        let _ = std.mem.take(mut bytes)
+        let blobs = external_blobs(model, model_path, model_dir)?
+        let session = if blobs.len() > 0u64 {
+            bonnx_runtime.Session.load_external(move model, blobs)?
+        } else {
+            bonnx_runtime.Session.load(move model)?
+        }
+        let raw: str = std.sys.Fs.read_text(tok_path)?
+        let tok = bonnx_tokenizers.Tokenizer.from_tokenizer_json(raw, max_length)?
+        let runner = bonnx_pipelines.Reranker.from_tokenizer(move tok, move session, max_length)
+        let scores = runner.scores(query, documents)?
+        if as_json {
+            let items: Vec<RerankItemJson> = Vec.with_capacity(scores.len())
+            for i in 0..scores.len() {
+                items.push(RerankItemJson { index: i, score: scores[i] })
+            }
+            let payload = RerankJson { model: model_path, query: query.clone(), scores: items }
+            std.sys.Stdio.write_out("${std.json.encode(payload)}\n")?
+            return 0
+        }
+        let out: str = ""
+        for i in 0..scores.len() {
+            out.push("${i}: ${std.text.show(scores[i])}\n")
+        }
+        std.sys.Stdio.write_out(out)?
+        0
+    } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bonnx: ${target}: failed to read model or tokenizer"); 1 },
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("bonnx: ${target}: tokenizer is not valid UTF-8"); 1 },
+        std.json.Bad { .. } => { std.sys.Stdio.eprintln("bonnx: ${target}: malformed tokenizer.json"); 1 },
+        proto.Error { .. } => { std.sys.Stdio.eprintln("bonnx: ${target}: malformed ONNX protobuf"); 1 },
+        bonnx_model.Error.MissingGraph => { print_onnx_err(target, bonnx_model.Error.MissingGraph); 1 },
+        bonnx_model.Error.UnsupportedVersion { ir_version } => { print_onnx_err(target, bonnx_model.Error.UnsupportedVersion { ir_version }); 1 },
+        bonnx_model.Error.InvalidModel { what } => { print_onnx_err(target, bonnx_model.Error.InvalidModel { what }); 1 },
+        bonnx_model.Error.InvalidType { what } => { print_onnx_err(target, bonnx_model.Error.InvalidType { what }); 1 },
+        bonnx_model.Error.DecompressFailed { what } => { print_onnx_err(target, bonnx_model.Error.DecompressFailed { what }); 1 },
+        bonnx_wordpiece.Error.MissingSpecialToken { token } => { print_tok_err(target, bonnx_wordpiece.Error.MissingSpecialToken { token }); 1 },
+        bonnx_wordpiece.Error.InvalidTokenizerJson { what } => { print_tok_err(target, bonnx_wordpiece.Error.InvalidTokenizerJson { what }); 1 },
+        bonnx_engine.Error.UnsupportedOp { op } => { print_runtime_err(target, bonnx_engine.Error.UnsupportedOp { op }); 1 },
+        bonnx_engine.Error.UnsupportedDType { dtype } => { print_runtime_err(target, bonnx_engine.Error.UnsupportedDType { dtype }); 1 },
+        bonnx_engine.Error.UnsupportedCast { from, to } => { print_runtime_err(target, bonnx_engine.Error.UnsupportedCast { from, to }); 1 },
+        bonnx_engine.Error.UnsupportedLayout { what } => { print_runtime_err(target, bonnx_engine.Error.UnsupportedLayout { what }); 1 },
+        bonnx_engine.Error.InvalidNode { what } => { print_runtime_err(target, bonnx_engine.Error.InvalidNode { what }); 1 },
+        bonnx_engine.Error.InvalidAttribute { name } => { print_runtime_err(target, bonnx_engine.Error.InvalidAttribute { name }); 1 },
+        bonnx_engine.Error.MissingInput { name } => { print_runtime_err(target, bonnx_engine.Error.MissingInput { name }); 1 },
+        bonnx_engine.Error.MissingOutput { name } => { print_runtime_err(target, bonnx_engine.Error.MissingOutput { name }); 1 },
+        bonnx_engine.Error.MissingInitializer { name } => { print_runtime_err(target, bonnx_engine.Error.MissingInitializer { name }); 1 },
+        bonnx_engine.Error.ExternalDataUnsupported => { print_runtime_err(target, bonnx_engine.Error.ExternalDataUnsupported); 1 },
+        bonnx_engine.Error.IndexOutOfRange => { print_runtime_err(target, bonnx_engine.Error.IndexOutOfRange); 1 },
+        bonnx_engine.Error.NonContiguous { op } => { print_runtime_err(target, bonnx_engine.Error.NonContiguous { op }); 1 },
+        bonnx_core.Error.ShapeOverflow { .. } => { std.sys.Stdio.eprintln("bonnx: ${target}: shape overflow"); 1 },
+        bonnx_core.Error.LengthMismatch { expected, actual } => { print_core_err(target, bonnx_core.Error.LengthMismatch { expected, actual }); 1 },
+        bonnx_core.Error.RankMismatch { .. } => { std.sys.Stdio.eprintln("bonnx: ${target}: tensor rank mismatch"); 1 },
+        bonnx_core.Error.DTypeMismatch { .. } => { std.sys.Stdio.eprintln("bonnx: ${target}: tensor dtype mismatch"); 1 },
+        bonnx_core.Error.AxisOutOfBounds { .. } => { std.sys.Stdio.eprintln("bonnx: ${target}: axis out of bounds"); 1 },
+        bonnx_core.Error.IndexOutOfBounds { .. } => { std.sys.Stdio.eprintln("bonnx: ${target}: index out of bounds"); 1 },
+        bonnx_core.Error.BroadcastMismatch { .. } => { std.sys.Stdio.eprintln("bonnx: ${target}: broadcast mismatch"); 1 },
+        bonnx_core.Error.InvalidArgument { what } => { print_core_err(target, bonnx_core.Error.InvalidArgument { what }); 1 },
+        bonnx_core.Error.Unsupported { what } => { print_core_err(target, bonnx_core.Error.Unsupported { what }); 1 },
+    }
+}
+
+priv fn format_embed_line(model_path: str, vec: [f32], cached: bool, as_json: bool) -> str {
+    if as_json {
+        let payload = EmbedJson { model: model_path.clone(), dims: vec.len(), cached, embedding: vec.to_vec() }
+        return "${std.json.encode(payload)}\n"
+    }
+    "${bonnx_cache.format_vector(vec)}\n"
+}
+
+priv fn embed_run(
+    target: str,
+    texts: [str],
+    max_length: u64,
+    use_cache: bool,
+    as_json: bool,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, bonnx_cache.Cache, bonnx_engine.Compute } {
+    try {
+        let (model_path, model_dir) = resolve_model_and_tok_dir(target)?
+        let tok_path = std.path.join(model_dir, "tokenizer.json")
+        let tok_raw: str = std.sys.Fs.read_text(tok_path)?
+        let runner_opt: Option<bonnx_pipelines.MiniLm> = .None
+        for text in texts {
+            let key: Vec<u8> = if use_cache { bonnx_cache.embedding_cache_key(model_path, tok_raw, text) } else { Vec.new<u8>() }
+            if use_cache && bonnx_cache.Cache.get(key.view_of())? is .Some(blob) {
+                if bonnx_cache.decode_f32_vector(blob.view_of()) is .Some(values) {
+                    std.sys.Stdio.write_out(format_embed_line(model_path, values.view_of(), true, as_json))?
+                    continue
+                }
+            }
+            if runner_opt is .None {
+                let bytes: Vec<u8> = std.sys.Fs.read(model_path)?
+                let model = bonnx_model.Model.decode(bytes)?
+                let _ = std.mem.take(mut bytes)
+                let blobs = external_blobs(model, model_path, model_dir)?
+                let session = if blobs.len() > 0u64 {
+                    bonnx_runtime.Session.load_external(move model, blobs)?
+                } else {
+                    bonnx_runtime.Session.load(move model)?
+                }
+                let tok = bonnx_tokenizers.Tokenizer.from_tokenizer_json(tok_raw, max_length)?
+                runner_opt = Option.Some(bonnx_pipelines.MiniLm.from_tokenizer(move tok, move session, max_length))
+            }
+            let .Some(ref_runner) = runner_opt else { return 1 }
+            let vec = ref_runner.embed(text)?
+            let view = vec.f32_view() ?? []
+            if use_cache {
+                let encoded = bonnx_cache.encode_f32_vector(view)
+                bonnx_cache.Cache.put(key.view_of(), encoded.view_of())?
+            }
+            std.sys.Stdio.write_out(format_embed_line(model_path, view, false, as_json))?
+        }
+        0
+    } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bonnx: ${target}: failed to read model, tokenizer, or cache file"); 1 },
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("bonnx: ${target}: tokenizer is not valid UTF-8"); 1 },
+        std.json.Bad { .. } => { std.sys.Stdio.eprintln("bonnx: ${target}: malformed tokenizer.json"); 1 },
+        proto.Error { .. } => { std.sys.Stdio.eprintln("bonnx: ${target}: malformed ONNX protobuf"); 1 },
+        bonnx_model.Error.MissingGraph => { print_onnx_err(target, bonnx_model.Error.MissingGraph); 1 },
+        bonnx_model.Error.UnsupportedVersion { ir_version } => { print_onnx_err(target, bonnx_model.Error.UnsupportedVersion { ir_version }); 1 },
+        bonnx_model.Error.InvalidModel { what } => { print_onnx_err(target, bonnx_model.Error.InvalidModel { what }); 1 },
+        bonnx_model.Error.InvalidType { what } => { print_onnx_err(target, bonnx_model.Error.InvalidType { what }); 1 },
+        bonnx_model.Error.DecompressFailed { what } => { print_onnx_err(target, bonnx_model.Error.DecompressFailed { what }); 1 },
+        bonnx_wordpiece.Error.MissingSpecialToken { token } => { print_tok_err(target, bonnx_wordpiece.Error.MissingSpecialToken { token }); 1 },
+        bonnx_wordpiece.Error.InvalidTokenizerJson { what } => { print_tok_err(target, bonnx_wordpiece.Error.InvalidTokenizerJson { what }); 1 },
+        bonnx_engine.Error.UnsupportedOp { op } => { print_runtime_err(target, bonnx_engine.Error.UnsupportedOp { op }); 1 },
+        bonnx_engine.Error.UnsupportedDType { dtype } => { print_runtime_err(target, bonnx_engine.Error.UnsupportedDType { dtype }); 1 },
+        bonnx_engine.Error.UnsupportedCast { from, to } => { print_runtime_err(target, bonnx_engine.Error.UnsupportedCast { from, to }); 1 },
+        bonnx_engine.Error.UnsupportedLayout { what } => { print_runtime_err(target, bonnx_engine.Error.UnsupportedLayout { what }); 1 },
+        bonnx_engine.Error.InvalidNode { what } => { print_runtime_err(target, bonnx_engine.Error.InvalidNode { what }); 1 },
+        bonnx_engine.Error.InvalidAttribute { name } => { print_runtime_err(target, bonnx_engine.Error.InvalidAttribute { name }); 1 },
+        bonnx_engine.Error.MissingInput { name } => { print_runtime_err(target, bonnx_engine.Error.MissingInput { name }); 1 },
+        bonnx_engine.Error.MissingOutput { name } => { print_runtime_err(target, bonnx_engine.Error.MissingOutput { name }); 1 },
+        bonnx_engine.Error.MissingInitializer { name } => { print_runtime_err(target, bonnx_engine.Error.MissingInitializer { name }); 1 },
+        bonnx_engine.Error.ExternalDataUnsupported => { print_runtime_err(target, bonnx_engine.Error.ExternalDataUnsupported); 1 },
+        bonnx_engine.Error.IndexOutOfRange => { print_runtime_err(target, bonnx_engine.Error.IndexOutOfRange); 1 },
+        bonnx_engine.Error.NonContiguous { op } => { print_runtime_err(target, bonnx_engine.Error.NonContiguous { op }); 1 },
+        bonnx_core.Error.ShapeOverflow { .. } => { std.sys.Stdio.eprintln("bonnx: ${target}: shape overflow"); 1 },
+        bonnx_core.Error.LengthMismatch { expected, actual } => { print_core_err(target, bonnx_core.Error.LengthMismatch { expected, actual }); 1 },
+        bonnx_core.Error.RankMismatch { .. } => { std.sys.Stdio.eprintln("bonnx: ${target}: tensor rank mismatch"); 1 },
+        bonnx_core.Error.DTypeMismatch { .. } => { std.sys.Stdio.eprintln("bonnx: ${target}: tensor dtype mismatch"); 1 },
+        bonnx_core.Error.AxisOutOfBounds { .. } => { std.sys.Stdio.eprintln("bonnx: ${target}: axis out of bounds"); 1 },
+        bonnx_core.Error.IndexOutOfBounds { .. } => { std.sys.Stdio.eprintln("bonnx: ${target}: index out of bounds"); 1 },
+        bonnx_core.Error.BroadcastMismatch { .. } => { std.sys.Stdio.eprintln("bonnx: ${target}: broadcast mismatch"); 1 },
+        bonnx_core.Error.InvalidArgument { what } => { print_core_err(target, bonnx_core.Error.InvalidArgument { what }); 1 },
+        bonnx_core.Error.Unsupported { what } => { print_core_err(target, bonnx_core.Error.Unsupported { what }); 1 },
+        bonnx_cache.Error.Io => { print_store_err(bonnx_cache.Error.Io); 1 },
+        bonnx_cache.Error.Corrupt => { print_store_err(bonnx_cache.Error.Corrupt); 1 },
+        bonnx_cache.Error.Locked => { print_store_err(bonnx_cache.Error.Locked); 1 },
+        bonnx_cache.Error.Unavailable => { print_store_err(bonnx_cache.Error.Unavailable); 1 },
+        bonnx_cache.Error.InvalidKey => { print_store_err(bonnx_cache.Error.InvalidKey); 1 },
+    }
+}
+
+fn tokenize_text(path: str, text: str, max_length: u64, as_json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        let enc = if path.ends_with(".model") {
+            let data: Vec<u8> = std.sys.Fs.read(path)?
+            let sp = bonnx_tokenizers.Unigram.from_model_bytes(data.view_of(), max_length)?
+            sp.encode(text, max_length)
+        } else {
+            let raw: str = std.sys.Fs.read_text(path)?
+            let tok = bonnx_tokenizers.Tokenizer.from_tokenizer_json(raw, max_length)?
+            tok.encode(text, max_length)
+        }
+        if as_json {
+            let payload = TokenizeJson {
+                tokenizer: path.clone(),
+                count: enc.ids.len(),
+                ids: enc.ids,
+                tokens: enc.tokens,
+                attention_mask: enc.attention_mask,
+                type_ids: enc.type_ids,
+            }
+            std.sys.Stdio.write_out("${std.json.encode(payload)}\n")?
+            return 0
+        }
+        let out: str = ""
+        for i in 0..enc.ids.len() {
+            if i > 0u64 { out.push(" ") }
+            out.push(std.text.show(enc.ids[i]))
+        }
+        std.sys.Stdio.write_out("${out}\n")?
+        0
+    } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bonnx: failed to read tokenizer '${path}'"); 1 },
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("bonnx: ${path}: tokenizer file is not UTF-8"); 1 },
+        std.json.Bad { .. } => { std.sys.Stdio.eprintln("bonnx: ${path}: malformed tokenizer JSON"); 1 },
+        proto.Error { .. } => { std.sys.Stdio.eprintln("bonnx: ${path}: malformed SentencePiece .model protobuf"); 1 },
+        bonnx_wordpiece.Error.MissingSpecialToken { token } => { print_tok_err(path, bonnx_wordpiece.Error.MissingSpecialToken { token }); 1 },
+        bonnx_wordpiece.Error.InvalidTokenizerJson { what } => { print_tok_err(path, bonnx_wordpiece.Error.InvalidTokenizerJson { what }); 1 },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Argument parsing & composition root
+// ---------------------------------------------------------------------------
+
+fn read_stdin_lines() -> Option<Vec<str>> needs { std.sys.Stdio } {
+    let raw = try {
+        read_stdin_text()?
+    } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bonnx: failed to read stdin"); return Option.None },
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("bonnx: stdin is not valid UTF-8"); return Option.None },
+    }
+    let out: Vec<str> = Vec.new<str>()
+    for line in raw.lines() {
+        let trimmed = trim_trailing_newline(line)
+        if trimmed.len() > 0u64 { out.push(trimmed) }
+    }
+    Option.Some(out)
+}
+
+fn read_stdin_single() -> Option<str> needs { std.sys.Stdio } {
+    let raw = try {
+        read_stdin_text()?
+    } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bonnx: failed to read stdin"); return Option.None },
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("bonnx: stdin is not valid UTF-8"); return Option.None },
+    }
+    Option.Some(trim_trailing_newline(raw))
+}
+
+fn has_help_flag(args: [str]) -> bool {
+    for a in args {
+        if a == "--help" || a == "-h" { return true }
+    }
+    false
+}
+
+fn find_flag_value(args: [str], flag: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i + 1u64 < args.len() {
+        if args[i] == flag { return Option.Some(args[i + 1u64].clone()) }
+        i += 1u64
+    }
+    Option.None
+}
+
+fn has_flag(args: [str], flag: str) -> bool {
+    for a in args {
+        if a == flag { return true }
+    }
+    false
+}
+
+fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, bonnx_engine.Compute, bonnx_cache.Cache } {
+    if args.len() == 0u64 {
+        let _ = write_out_quiet(format_usage())
+        return 2
+    }
+    let cmd = args[0]
+    if cmd == "help" {
+        if args.len() > 1u64 { return write_out_quiet(command_help(args[1])) }
+        return write_out_quiet(format_usage())
+    }
+    if cmd == "--help" || cmd == "-h" {
+        return write_out_quiet(format_usage())
+    }
+    if has_help_flag(args.slice(1u64, args.len()).view_of()) {
+        return write_out_quiet(command_help(cmd))
+    }
+    if cmd == "version" {
+        return write_out_quiet("bonnx ${VERSION}\n")
+    }
+    if cmd == "inspect" {
+        let as_json = false
+        let pos: Vec<str> = Vec.new<str>()
+        for i in 1u64..args.len() {
+            if args[i] == "--json" { as_json = true } else { pos.push(args[i].clone()) }
+        }
+        if pos.len() < 1u64 {
+            std.sys.Stdio.eprintln("bonnx: inspect needs a model path")
+            return 2
+        }
+        return inspect_model(pos[0], as_json)
+    }
+    if cmd == "graph" {
+        if args.len() < 2u64 {
+            std.sys.Stdio.eprintln("bonnx: graph needs a model path")
+            return 2
+        }
+        return graph_dump(args[1])
+    }
+    if cmd == "diff" {
+        let as_json = false
+        let pos: Vec<str> = Vec.new<str>()
+        for i in 1u64..args.len() {
+            if args[i] == "--json" { as_json = true } else { pos.push(args[i].clone()) }
+        }
+        if pos.len() < 2u64 {
+            std.sys.Stdio.eprintln("bonnx: diff needs two model paths")
+            return 2
+        }
+        return diff_models(pos[0], pos[1], as_json)
+    }
+    if cmd == "repack" {
+        if args.len() < 3u64 {
+            std.sys.Stdio.eprintln("bonnx: repack needs input and output paths")
+            return 2
+        }
+        return repack_model(args[1], args[2])
+    }
+    if cmd == "bundle-info" {
+        let as_json = false
+        let pos: Vec<str> = Vec.new<str>()
+        for i in 1u64..args.len() {
+            if args[i] == "--json" { as_json = true } else { pos.push(args[i].clone()) }
+        }
+        if pos.len() < 1u64 {
+            std.sys.Stdio.eprintln("bonnx: bundle-info needs a .bonnx file path")
+            return 2
+        }
+        return bundle_info(pos[0], as_json)
+    }
+    if cmd == "bundle" {
+        let kind: str = "embed"
+        let compress = false
+        let no_snap = false
+        let max_length: u64 = 512u64
+        let pos: Vec<str> = Vec.new<str>()
+        let i: u64 = 1u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "--compress" { compress = true }
+            else if a == "--no-snapshot" { no_snap = true }
+            else if a == "--kind" {
+                if i + 1u64 >= args.len() {
+                    std.sys.Stdio.eprintln("bonnx: --kind requires 'embed' or 'rerank'")
+                    return 2
+                }
+                kind = args[i + 1u64].clone()
+                i += 1u64
+            } else if a == "--max-length" {
+                if i + 1u64 >= args.len() {
+                    std.sys.Stdio.eprintln("bonnx: --max-length requires a positive integer")
+                    return 2
+                }
+                let .Some(ml) = parse_pos_u64_flag(args[i + 1u64], "--max-length") else { return 2 }
+                max_length = ml
+                i += 1u64
+            } else {
+                pos.push(a.clone())
+            }
+            i += 1u64
+        }
+        if kind != "embed" && kind != "rerank" {
+            std.sys.Stdio.eprintln("bonnx: --kind must be 'embed' or 'rerank'")
+            return 2
+        }
+        if pos.len() < 2u64 {
+            std.sys.Stdio.eprintln("bonnx: bundle needs a model directory/file and output .bonnx path")
+            return 2
+        }
+        return build_bundle_cmd(pos[0], pos[1], kind, max_length, compress, !no_snap)
+    }
+    if cmd == "prune" {
+        if args.len() < 3u64 {
+            std.sys.Stdio.eprintln("bonnx: prune needs input and output paths")
+            return 2
+        }
+        return prune_model(args[1], args[2])
+    }
+    if cmd == "check" {
+        let as_json = false
+        let pos: Vec<str> = Vec.new<str>()
+        for i in 1u64..args.len() {
+            if args[i] == "--json" { as_json = true } else { pos.push(args[i].clone()) }
+        }
+        if pos.len() < 1u64 {
+            std.sys.Stdio.eprintln("bonnx: check needs a model path")
+            return 2
+        }
+        return check_model(pos[0], as_json)
+    }
+    if cmd == "ops" {
+        let as_json = false
+        let mode: str = ""
+        for i in 1u64..args.len() {
+            if args[i] == "--json" { as_json = true } else { mode = args[i].clone() }
+        }
+        return ops_command(mode, as_json)
+    }
+    if cmd == "optimize" {
+        let do_quantize = false
+        let pos: Vec<str> = Vec.new<str>()
+        for i in 1u64..args.len() {
+            if args[i] == "--quantize" { do_quantize = true } else { pos.push(args[i].clone()) }
+        }
+        if pos.len() < 2u64 {
+            std.sys.Stdio.eprintln("bonnx: optimize needs input and output paths")
+            return 2
+        }
+        return optimize_model(pos[0], pos[1], do_quantize)
+    }
+    if cmd == "quantize" {
+        if args.len() < 3u64 {
+            std.sys.Stdio.eprintln("bonnx: quantize needs input and output paths")
+            return 2
+        }
+        return quantize_model(args[1], args[2])
+    }
+    if cmd == "pack-external" {
+        if args.len() < 4u64 {
+            std.sys.Stdio.eprintln("bonnx: pack-external needs input, output.onnx and output.data paths")
+            return 2
+        }
+        return pack_external_model(args[1], args[2], args[3])
+    }
+    if cmd == "infer-shapes" {
+        if args.len() < 3u64 {
+            std.sys.Stdio.eprintln("bonnx: infer-shapes needs input and output paths")
+            return 2
+        }
+        return infer_shapes_model(args[1], args[2])
+    }
+    if cmd == "fold" {
+        if args.len() < 3u64 {
+            std.sys.Stdio.eprintln("bonnx: fold needs input and output paths")
+            return 2
+        }
+        return fold_model(args[1], args[2])
+    }
+    if cmd == "compress" {
+        if args.len() < 3u64 {
+            std.sys.Stdio.eprintln("bonnx: compress needs input and output paths")
+            return 2
+        }
+        return compress_model(args[1], args[2])
+    }
+    if cmd == "embed" {
+        let as_json = false
+        let batch = false
+        let use_cache = false
+        let max_length: u64 = 512u64
+        let pos: Vec<str> = Vec.new<str>()
+        let i: u64 = 1u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "--json" { as_json = true }
+            else if a == "--batch" { batch = true }
+            else if a == "--serial" { () }
+            else if a == "--cache" {
+                if i + 1u64 >= args.len() {
+                    std.sys.Stdio.eprintln("bonnx: --cache requires a directory path")
+                    return 2
+                }
+                use_cache = true
+                i += 1u64
+            } else if a == "--max-length" {
+                if i + 1u64 >= args.len() {
+                    std.sys.Stdio.eprintln("bonnx: --max-length requires a positive integer")
+                    return 2
+                }
+                let .Some(ml) = parse_pos_u64_flag(args[i + 1u64], "--max-length") else { return 2 }
+                max_length = ml
+                i += 1u64
+            } else {
+                pos.push(a.clone())
+            }
+            i += 1u64
+        }
+        if batch {
+            if pos.len() < 1u64 {
+                std.sys.Stdio.eprintln("bonnx: embed --batch needs a model directory or file")
+                return 2
+            }
+            let .Some(lines) = read_stdin_lines() else { return 1 }
+            return embed_run(pos[0], lines.view_of(), max_length, use_cache, as_json)
+        }
+        if pos.len() < 2u64 {
+            std.sys.Stdio.eprintln("bonnx: embed needs a model directory and text (or '-' for stdin, or '--batch')")
+            return 2
+        }
+        let texts: Vec<str> = if pos.len() == 2u64 && pos[1] == "-" {
+            let .Some(t) = read_stdin_single() else { return 1 }
+            [t]
+        } else {
+            [std.text.join(pos.slice(1u64, pos.len()), " ")]
+        }
+        return embed_run(pos[0], texts.view_of(), max_length, use_cache, as_json)
+    }
+    if cmd == "profile" {
+        let max_length: u64 = 512u64
+        let pos: Vec<str> = Vec.new<str>()
+        let i: u64 = 1u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "--serial" { () }
+            else if a == "--max-length" {
+                if i + 1u64 >= args.len() {
+                    std.sys.Stdio.eprintln("bonnx: --max-length requires a positive integer")
+                    return 2
+                }
+                let .Some(ml) = parse_pos_u64_flag(args[i + 1u64], "--max-length") else { return 2 }
+                max_length = ml
+                i += 1u64
+            } else {
+                pos.push(a.clone())
+            }
+            i += 1u64
+        }
+        if pos.len() < 2u64 {
+            std.sys.Stdio.eprintln("bonnx: profile needs a model directory and text")
+            return 2
+        }
+        let doc: str = if pos.len() >= 3u64 { pos[2].clone() } else { "" }
+        return profile_model(pos[0], pos[1], doc, max_length)
+    }
+    if cmd == "rerank" {
+        let as_json = false
+        let max_length: u64 = 512u64
+        let pos: Vec<str> = Vec.new<str>()
+        let i: u64 = 1u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "--json" { as_json = true }
+            else if a == "--serial" { () }
+            else if a == "--max-length" {
+                if i + 1u64 >= args.len() {
+                    std.sys.Stdio.eprintln("bonnx: --max-length requires a positive integer")
+                    return 2
+                }
+                let .Some(ml) = parse_pos_u64_flag(args[i + 1u64], "--max-length") else { return 2 }
+                max_length = ml
+                i += 1u64
+            } else {
+                pos.push(a.clone())
+            }
+            i += 1u64
+        }
+        if pos.len() < 3u64 {
+            std.sys.Stdio.eprintln("bonnx: rerank needs a model directory, query, and document (or '-' for stdin)")
+            return 2
+        }
+        let docs: Vec<str> = if pos.len() == 3u64 && pos[2] == "-" {
+            let .Some(lines) = read_stdin_lines() else { return 1 }
+            lines
+        } else {
+            pos.slice(2u64, pos.len())
+        }
+        return rerank_text(pos[0], pos[1], docs, max_length, as_json)
+    }
+    if cmd == "tokenize" {
+        let as_json = false
+        let max_length: u64 = 512u64
+        let pos: Vec<str> = Vec.new<str>()
+        let i: u64 = 1u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "--json" { as_json = true }
+            else if a == "--max-length" {
+                if i + 1u64 >= args.len() {
+                    std.sys.Stdio.eprintln("bonnx: --max-length requires a positive integer")
+                    return 2
+                }
+                let .Some(ml) = parse_pos_u64_flag(args[i + 1u64], "--max-length") else { return 2 }
+                max_length = ml
+                i += 1u64
+            } else {
+                pos.push(a.clone())
+            }
+            i += 1u64
+        }
+        if pos.len() < 2u64 {
+            std.sys.Stdio.eprintln("bonnx: tokenize needs a tokenizer path and text (or '-' for stdin)")
+            return 2
+        }
+        let text: str = if pos.len() == 2u64 && pos[1] == "-" {
+            let .Some(t) = read_stdin_single() else { return 1 }
+            t
+        } else {
+            std.text.join(pos.slice(1u64, pos.len()), " ")
+        }
+        return tokenize_text(pos[0], text, max_length, as_json)
+    }
+    if cmd == "shake" {
+        let pkg_name: str = "bonnx_model_rt"
+        let kind: str = "generic"
+        let tok_kind: str = "none"
+        let is_wasm = false
+        let as_json = false
+        let pos: Vec<str> = Vec.new<str>()
+        let i: u64 = 1u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "--wasm" { is_wasm = true }
+            else if a == "--json" { as_json = true }
+            else if a == "--name" && i + 1u64 < args.len() { pkg_name = args[i + 1u64].clone(); i += 1u64 }
+            else if a == "--kind" && i + 1u64 < args.len() { kind = args[i + 1u64].clone(); i += 1u64 }
+            else if a == "--tokenizer" && i + 1u64 < args.len() { tok_kind = args[i + 1u64].clone(); i += 1u64 }
+            else { pos.push(a.clone()) }
+            i += 1u64
+        }
+        if pos.len() < 2u64 {
+            std.sys.Stdio.eprintln("bonnx: shake needs <model.onnx|.bonnx> <out-dir> [--name <pkg>] [--tokenizer none|wordpiece|bpe|unigram] [--wasm] [--json]")
+            return 2
+        }
+        return shake_model_cmd(pos[0], pos[1], pkg_name, kind, tok_kind, is_wasm, as_json)
+    }
+    std.sys.Stdio.eprintln("bonnx: unknown command '${cmd}' (run 'bonnx --help' for usage)")
+    2
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let serial = has_flag(args.view_of(), "--serial")
+    if std.os.target() is .Wasm {
+        return provide { std.sys.MemFs, std.tasks.PoolTasks, bonnx_engine.Compute.Cpu, bonnx_engine.Compute.Parallel, bonnx_cache.Cache.Memory } {
+            dispatch(args)
+        }
+    }
+    if args.len() > 0u64 && args[0] == "embed" {
+        if find_flag_value(args.view_of(), "--cache") is .Some(cache_dir) {
+            if serial {
+                return provide { std.sys.SystemFs, bonnx_engine.Compute.Cpu, bonnx_cache.Cache.Kv(cache_dir) } {
+                    dispatch(args)
+                }
+            }
+            return provide { std.sys.SystemFs, std.tasks.PoolTasks, bonnx_engine.Compute.Cpu, bonnx_engine.Compute.Parallel, bonnx_cache.Cache.Kv(cache_dir) } {
+                dispatch(args)
+            }
+        }
+    }
+    if serial {
+        return provide { std.sys.SystemFs, bonnx_engine.Compute.Cpu, bonnx_cache.Cache.Memory } {
+            dispatch(args)
+        }
+    }
+    provide { std.sys.SystemFs, std.tasks.PoolTasks, bonnx_engine.Compute.Cpu, bonnx_engine.Compute.Parallel, bonnx_cache.Cache.Memory } {
+        dispatch(args)
+    }
+}

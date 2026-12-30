@@ -1,0 +1,57 @@
+---
+title: Contributing
+description: Prerequisites, verification gates, and documentation rules for bonnx.
+---
+
+## Prerequisites
+
+- **Blood** (`0.0.26` or later; add `~/.blood/bin` to `PATH`).
+- **Clang 16+**, **`lld`**, and **`wasm-ld`**.
+- Optional: **Bun**, **Node.js 18+**, and **Python 3.9+**.
+
+## Verification gate
+
+<Steps>
+<Step>
+### Check and lint Blood packages
+
+```sh
+blood check --format=compact --all-errors
+blood lint
+```
+</Step>
+<Step>
+### Run native and VM tests
+
+```sh
+blood test --engine native --timeout 30
+blood test --engine vm -k "agree on matmul"
+```
+</Step>
+<Step>
+### Check SDKs and docs
+
+```sh
+bunx tsc -p sdk/ts/tsconfig.json --noEmit
+bunx tsc -p sdk/ts/tsconfig.build.json
+bunx tsc -p examples/cf-worker/tsconfig.json --noEmit
+python3 -m py_compile sdk/python/src/bonnx/__init__.py
+cd apps/docs && bun run types:check && bun run build
+```
+</Step>
+<Step>
+### Build portable release artifacts
+
+```sh
+sh scripts/package.sh
+```
+</Step>
+</Steps>
+
+## Rules
+
+- Keep the engine pure Blood. Do not add C sources or external C libraries.
+- Keep `bonnx.wasm` and `bonnx_embed.wasm` free of Wasm imports.
+- Do not pass `BLOOD_CPU=native` when you build release archives.
+- Write all documentation in ASD-STE100 style. Use short sentences, active voice, and exact symbol names.
+- Do not commit `.onnx`, `.bonnx`, `.wasm`, `.so`, native binaries, or secrets.

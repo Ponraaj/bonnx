@@ -1,0 +1,206 @@
+namespace bonnx_runtime
+
+/// Inline every call to a model-local `FunctionProto` into its graph (including
+/// nested graphs in control-flow attributes). Sessions call this once at load
+/// time so execution only sees primitive and operator nodes.
+pub fn expand_local_functions(mut model: bonnx_model.Model) fails { bonnx_engine.Error } {
+    if model.functions.len() == 0u64 { return }
+    let functions = std.mem.take(mut model.functions)
+    let next_id: u64 = 0u64
+    expand_graph(mut model.graph, functions.view_of(), mut next_id, 0u64)?
+    model.functions = move functions
+}
+
+priv fn find_function(
+    functions: [bonnx_model.Function],
+    domain: str,
+    name: str,
+    overload: str,
+) -> Option<u64> {
+    for i in 0..functions.len() {
+        let f = functions[i]
+        if f.domain == domain && f.name == name && (overload.len() == 0u64 || f.overload == overload) {
+            return Option.Some(i)
+        }
+    }
+    Option.None
+}
+
+priv fn expand_graph(
+    mut graph: bonnx_model.Graph,
+    functions: [bonnx_model.Function],
+    mut next_id: u64,
+    depth: u64,
+) fails { bonnx_engine.Error } {
+    let old_nodes = std.mem.take(mut graph.nodes)
+    let out: Vec<bonnx_model.Node> = Vec.with_capacity(old_nodes.len())
+    for node in move old_nodes {
+        let replacement = expand_node(move node, functions, mut next_id, depth)?
+        for expanded in move replacement {
+            out.push(expanded)
+        }
+    }
+    graph.nodes = out
+}
+
+priv fn expand_node(
+    move node: bonnx_model.Node,
+    functions: [bonnx_model.Function],
+    mut next_id: u64,
+    depth: u64,
+) -> Vec<bonnx_model.Node> fails { bonnx_engine.Error } {
+    if depth > 32u64 { fail bonnx_engine.Error.InvalidNode { what: "local function recursion exceeds depth 32" } }
+    if find_function(functions, node.domain, node.op_type, node.overload) is .Some(index) {
+        return inline_function(move node, functions[index], functions, mut next_id, depth + 1u64)?
+    }
+    let old_attrs = std.mem.take(mut node.attributes)
+    let new_attrs: Vec<bonnx_model.Attribute> = Vec.with_capacity(old_attrs.len())
+    for attr in move old_attrs {
+        let graph_opt = Option.take(mut attr.graph)
+        if graph_opt is .Some(g) {
+            let sub = g.take()
+            expand_graph(mut sub, functions, mut next_id, depth)?
+            g.set(move sub)
+            attr.graph = Option.Some(g)
+        }
+        new_attrs.push(move attr)
+    }
+    node.attributes = new_attrs
+    let out: Vec<bonnx_model.Node> = [move node]
+    out
+}
+
+priv fn resolve_attr(
+    move a: bonnx_model.Attribute,
+    attrs: Map<str, bonnx_model.Attribute>,
+) -> bonnx_model.Attribute fails { bonnx_engine.Error } {
+    if a.ref_attr_name.len() == 0u64 { return a }
+    if attrs.get_view_str(a.ref_attr_name) is .Some(value) {
+        let resolved: bonnx_model.Attribute = value.to_owned()
+        if a.name.len() > 0u64 { resolved.name = a.name.clone() }
+        resolved.ref_attr_name = ""
+        return resolved
+    }
+    fail bonnx_engine.Error.InvalidAttribute { name: a.ref_attr_name.clone() }
+}
+
+priv fn inline_function(
+    move call: bonnx_model.Node,
+    function: bonnx_model.Function,
+    functions: [bonnx_model.Function],
+    mut next_id: u64,
+    depth: u64,
+) -> Vec<bonnx_model.Node> fails { bonnx_engine.Error } {
+    let invocation = next_id
+    next_id += 1u64
+    if call.inputs.len() > function.inputs.len() {
+        fail bonnx_engine.Error.InvalidNode { what: "local function call has too many inputs" }
+    }
+    if call.outputs.len() > function.outputs.len() {
+        fail bonnx_engine.Error.InvalidNode { what: "local function call has too many outputs" }
+    }
+
+    let values: Map<str, str> = Map.new<str, str>()
+    for i in 0..function.inputs.len() {
+        let actual: str = if i < call.inputs.len() { call.inputs[i].clone() } else { "" }
+        values.insert(function.inputs[i].clone(), actual)
+    }
+    let outputs: Map<str, str> = Map.new<str, str>()
+    for i in 0..function.outputs.len() {
+        let formal = function.outputs[i]
+        let actual: str = if i < call.outputs.len() { call.outputs[i].clone() } else { "" }
+        let target: str = if actual.len() > 0u64 {
+            actual
+        } else {
+            "__bonnx_fn${invocation}_unused_${formal}"
+        }
+        outputs.insert(formal.clone(), target)
+    }
+
+    let call_attrs = std.mem.take(mut call.attributes)
+    let attrs: Map<str, bonnx_model.Attribute> = Map.new<str, bonnx_model.Attribute>()
+    for a in function.attribute_protos {
+        let key = a.name.clone()
+        attrs.insert(key, a.clone())
+    }
+    for a in move call_attrs {
+        let key = a.name.clone()
+        attrs.insert(key, move a)
+    }
+
+    let produced: Map<str, bool> = Map.new<str, bool>()
+    let result: Vec<bonnx_model.Node> = Vec.new<bonnx_model.Node>()
+    for template in function.nodes {
+        let inputs: Vec<str> = Vec.with_capacity(template.inputs.len())
+        for j in 0..template.inputs.len() {
+            let name = template.inputs[j]
+            if name.len() == 0u64 {
+                inputs.push("")
+            } else if values.get_view_str(name) is .Some(actual) {
+                inputs.push(actual.to_owned())
+            } else {
+                fail bonnx_engine.Error.InvalidNode { what: "local function node references an undefined value" }
+            }
+        }
+        let node_outputs: Vec<str> = Vec.with_capacity(template.outputs.len())
+        for j in 0..template.outputs.len() {
+            let name = template.outputs[j]
+            if outputs.get_view_str(name) is .Some(target) {
+                let target_name: str = target.to_owned()
+                values.insert(name.clone(), target_name.clone())
+                produced.insert(name.clone(), true)
+                node_outputs.push(target_name)
+            } else {
+                let unique = "__bonnx_fn${invocation}_${name}"
+                values.insert(name.clone(), unique.clone())
+                node_outputs.push(unique)
+            }
+        }
+        let resolved_attrs: Vec<bonnx_model.Attribute> = Vec.with_capacity(template.attributes.len())
+        for j in 0..template.attributes.len() {
+            resolved_attrs.push(resolve_attr(template.attributes[j].clone(), attrs)?)
+        }
+        let inner = bonnx_model.Node {
+            name: template.name.clone(),
+            op_type: template.op_type.clone(),
+            domain: template.domain.clone(),
+            inputs,
+            outputs: node_outputs,
+            attributes: resolved_attrs,
+            metadata_props: template.metadata_props.clone(),
+            device_configurations: template.device_configurations.clone(),
+            doc_string: template.doc_string.clone(),
+            overload: template.overload.clone(),
+        }
+        let expanded = expand_node(move inner, functions, mut next_id, depth)?
+        for node in move expanded {
+            result.push(node)
+        }
+    }
+
+    // A function output that is directly one of its inputs needs an explicit
+    // passthrough node; ordinary outputs were already bound while inlining.
+    for i in 0..function.outputs.len() {
+        let formal = function.outputs[i]
+        if produced.get_view_str(formal) is .Some(_) { continue }
+        let is_input = false
+        for j in 0..function.inputs.len() {
+            if function.inputs[j] == formal { is_input = true }
+        }
+        let actual: str = if i < call.outputs.len() { call.outputs[i].clone() } else { "" }
+        if is_input {
+            if actual.len() > 0u64 {
+                let input_value: str = (values.get_view_str(formal) ?? "").to_owned()
+                let identity = bonnx_model.Node {
+                    op_type: "Identity",
+                    inputs: [input_value],
+                    outputs: [actual],
+                }
+                result.push(move identity)
+            }
+        } else if actual.len() > 0u64 {
+            fail bonnx_engine.Error.InvalidNode { what: "local function did not produce an output" }
+        }
+    }
+    result
+}

@@ -1,0 +1,58 @@
+namespace bonnx_cache
+
+test "embedding vector cache codec round-trips and rejects malformed data" {
+    let values: [f32; 3] = [1.5f32, -2.0f32, 0.0f32]
+    let bytes = encode_f32_vector(values)
+    let decoded = decode_f32_vector(bytes.view_of()) ?? []
+    assert decoded == values
+    assert decode_f32_vector([]) is .None
+    assert decode_f32_vector([1u8, 2, 3]) is .None
+    let truncated: Vec<u8> = [5u8, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    assert decode_f32_vector(truncated.view_of()) is .None
+    let k1 = embedding_cache_key("model.onnx", "{\"vocab\":{}}", "hello")
+    let k2 = embedding_cache_key("model.onnx", "{\"vocab\":{}}", "world")
+    let k3 = embedding_cache_key("other.onnx", "{\"vocab\":{}}", "hello")
+    assert k1 != k2 && k1 != k3
+    assert format_vector(values) == "1.5 -2.0 0.0"
+}
+
+test "Cache.Memory stores values per key" {
+    provide { Cache.Memory } {
+        let key: Vec<u8> = [1u8, 2, 3]
+        let other: Vec<u8> = [4u8]
+        assert Cache.get(key.view_of())? is .None
+        let value = encode_f32_vector([0.5f32, -0.25f32])
+        Cache.put(key.view_of(), value.view_of())?
+        let got = Cache.get(key.view_of())?
+        assert got is .Some(_)
+        let blob: Vec<u8> = got ?? []
+        let decoded: Vec<f32> = decode_f32_vector(blob.view_of()) ?? Vec.new<f32>()
+        assert decoded == [0.5f32, -0.25f32]
+        assert Cache.get(other.view_of())? is .None
+    }
+}
+
+test "Cache.Kv round-trips through pkg/kv" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td = std.r#test.TempDir.with_prefix("bonnx-kv-cache")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let key = embedding_cache_key("model.onnx", "tok-v1", "hello world")
+        let missing = embedding_cache_key("model.onnx", "tok-v1", "other")
+        provide { Cache.Kv(td.path().clone()) } {
+            Cache.put(key.view_of(), encode_f32_vector([0.25f32, -0.5f32, 0.75f32]).view_of())?
+            let got = Cache.get(key.view_of())?
+            assert got is .Some(_)
+            let blob: Vec<u8> = got ?? []
+            let values: Vec<f32> = decode_f32_vector(blob.view_of()) ?? Vec.new<f32>()
+            assert values == [0.25f32, -0.5f32, 0.75f32]
+            assert Cache.get(missing.view_of())? is .None
+        }
+        provide { Cache.Kv(td.path().clone()) } {
+            let got = Cache.get(key.view_of())?
+            assert got is .Some(_)
+            let blob: Vec<u8> = got ?? []
+            let values2: Vec<f32> = decode_f32_vector(blob.view_of()) ?? Vec.new<f32>()
+            assert values2 == [0.25f32, -0.5f32, 0.75f32]
+        }
+    }
+}

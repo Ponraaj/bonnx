@@ -1,0 +1,1498 @@
+namespace bonnx_runtime
+
+// Hybrid runtime value operators: optionals, sequences, string tensors and
+// ai.onnx.ml map values. Tensor-only operators continue through the dense
+// tensor dispatch in session.blood; these operators store results in the
+// parallel value frames while tensor results are stored in tensor frames.
+
+pub fn is_value_op(op: str) -> bool {
+    op == "Optional" || op == "OptionalGetElement" || op == "OptionalHasElement"
+        || op == "ConcatFromSequence" || op == "SequenceAt" || op == "SequenceConstruct"
+        || op == "SequenceEmpty" || op == "SequenceErase" || op == "SequenceInsert"
+        || op == "SequenceLength" || op == "SequenceMap" || op == "SplitToSequence"
+        || op == "RegexFullMatch" || op == "StringConcat" || op == "StringNormalizer"
+        || op == "StringSplit" || op == "TfIdfVectorizer" || op == "CastMap"
+        || op == "CategoryMapper" || op == "DictVectorizer" || op == "ZipMap"
+        || op == "LabelEncoder" || op == "Identity"
+}
+
+priv fn value_lookup_opt(session: Session, env: EnvStack, name: str) -> Option<bonnx_engine.Value> {
+    if name.len() == 0u64 { return Option.None }
+    if env_lookup_value(env, name) is .Some(v) { return Option.Some(v.to_owned()) }
+    if env_lookup_view(env, name) is .Some(t) { return Option.Some(bonnx_engine.Value.Tensor(t.to_owned())) }
+    if session.extra_initializers.get_view_str(name) is .Some(v) { return Option.Some(v.to_owned()) }
+    if session_init_view(session, name) is .Some(t) { return Option.Some(bonnx_engine.Value.Tensor(t.to_owned())) }
+    Option.None
+}
+
+priv fn value_lookup_required(session: Session, env: EnvStack, name: str) -> bonnx_engine.Value fails { bonnx_engine.Error } {
+    if value_lookup_opt(session, env, name) is .Some(v) { return v }
+    fail bonnx_engine.Error.MissingInput { name: name.clone() }
+}
+
+priv fn value_store(mut env: EnvStack, name: str, move value: bonnx_engine.Value) {
+    if name.len() == 0u64 { return }
+    match value {
+        .Tensor(t) => env_insert(mut env, name, move t),
+        .Strings(s) => env_insert_value(mut env, name, bonnx_engine.Value.Strings(s)),
+        .Sequence(seq) => env_insert_value(mut env, name, bonnx_engine.Value.Sequence(seq)),
+        .Optional(opt) => env_insert_value(mut env, name, bonnx_engine.Value.Optional(opt)),
+        .Map { keys, values } => env_insert_value(mut env, name, bonnx_engine.Value.Map { keys, values }),
+    }
+}
+
+priv fn frame_value_output(
+    session: Session,
+    mut frame_t: Map<str, bonnx_core.Tensor>,
+    mut frame_v: Map<str, bonnx_engine.Value>,
+    env: EnvStack,
+    name: str,
+) -> bonnx_engine.Value fails { bonnx_engine.Error } {
+    if frame_v.remove(name.clone()) is .Some(v) { return v }
+    if frame_t.remove(name.clone()) is .Some(t) { return bonnx_engine.Value.Tensor(t) }
+    if value_lookup_opt(session, env, name) is .Some(v) { return v }
+    fail bonnx_engine.Error.MissingOutput { name: name.clone() }
+}
+
+priv fn value_scalar_i64(move v: bonnx_engine.Value) -> i64 fails { bonnx_engine.Error } {
+    let t = bonnx_engine.Value.as_tensor(move v)?
+    match bonnx_engine.scalar_i64(t)? {
+        .Some(x) => x,
+        .None => fail bonnx_engine.Error.InvalidNode { what: "expected scalar integer tensor" },
+    }
+}
+
+priv fn attr_i64_or(node: bonnx_model.Node, name: str, fallback: i64) -> i64 {
+    bonnx_engine.attr_int(node.attributes, name) ?? fallback
+}
+
+priv fn attr_str_or(node: bonnx_model.Node, name: str, fallback: str) -> str {
+    bonnx_engine.attr_string(node.attributes, name) ?? fallback
+}
+
+priv fn str_bytes(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+priv fn bytes_str(bytes: [u8]) -> str {
+    std.text.from_utf8_slice(bytes) ?? std.text.from_utf8_lossy(bytes)
+}
+
+priv fn value_tensor_i64(move v: bonnx_engine.Value) -> Vec<i64> fails { bonnx_engine.Error } {
+    let t = bonnx_engine.Value.as_tensor(move v)?
+    bonnx_engine.tensor_i64_values(t)?
+}
+
+priv fn sequence_position(node: bonnx_model.Node, session: Session, env: EnvStack, seq_len: u64, is_insert: bool, pos_index: u64) -> u64 fails { bonnx_engine.Error } {
+    if node.inputs.len() <= pos_index || node.inputs[pos_index].len() == 0u64 {
+        if is_insert { return seq_len }
+        if seq_len == 0u64 { fail bonnx_engine.Error.IndexOutOfRange }
+        return seq_len - 1u64
+    }
+    let pos_v = value_lookup_required(session, env, node.inputs[pos_index])?
+    let pos = value_scalar_i64(move pos_v)?
+    let n = seq_len.to_i64()
+    let resolved = if pos < 0i64 { pos + n } else { pos }
+    if is_insert {
+        if resolved < 0i64 || resolved > n { fail bonnx_engine.Error.IndexOutOfRange }
+        return resolved.to_u64()
+    }
+    if resolved < 0i64 || resolved >= n { fail bonnx_engine.Error.IndexOutOfRange }
+    resolved.to_u64()
+}
+
+priv fn exec_sequence_construct(session: Session, node: bonnx_model.Node, env: EnvStack) -> bonnx_engine.Value fails { bonnx_engine.Error, bonnx_core.Error } {
+    let seq: Vec<bonnx_engine.Value> = Vec.with_capacity(node.inputs.len())
+    for name in node.inputs {
+        if name.len() == 0u64 { continue }
+        seq.push(value_lookup_required(session, env, name)?)
+    }
+    bonnx_engine.Value.Sequence(seq)
+}
+
+priv fn exec_sequence_at(session: Session, node: bonnx_model.Node, env: EnvStack) -> bonnx_engine.Value fails { bonnx_engine.Error, bonnx_core.Error } {
+    if node.inputs.len() < 2u64 { fail bonnx_engine.Error.InvalidNode { what: "SequenceAt needs sequence and index" } }
+    let seq = bonnx_engine.Value.as_sequence(value_lookup_required(session, env, node.inputs[0])?)?
+    let idx = value_scalar_i64(value_lookup_required(session, env, node.inputs[1])?)?
+    let n = seq.len().to_i64()
+    let resolved = if idx < 0i64 { idx + n } else { idx }
+    if resolved < 0i64 || resolved >= n { fail bonnx_engine.Error.IndexOutOfRange }
+    let i = resolved.to_u64()
+    let out = try { seq.remove(i)? } catch { std.NotFound {} => fail bonnx_engine.Error.IndexOutOfRange }
+    out
+}
+
+priv fn exec_sequence_insert(session: Session, node: bonnx_model.Node, env: EnvStack) -> bonnx_engine.Value fails { bonnx_engine.Error, bonnx_core.Error } {
+    if node.inputs.len() < 2u64 { fail bonnx_engine.Error.InvalidNode { what: "SequenceInsert needs sequence and tensor" } }
+    let seq_v = value_lookup_required(session, env, node.inputs[0])?
+    let item = value_lookup_required(session, env, node.inputs[1])?
+    let mut_seq = bonnx_engine.Value.as_sequence(seq_v)?
+    let pos = sequence_position(node, session, env, mut_seq.len(), true, 2u64)?
+    let _ = try { mut_seq.insert(pos, move item)? } catch { std.NotFound {} => fail bonnx_engine.Error.IndexOutOfRange }
+    bonnx_engine.Value.Sequence(mut_seq)
+}
+
+priv fn exec_sequence_erase(session: Session, node: bonnx_model.Node, env: EnvStack) -> bonnx_engine.Value fails { bonnx_engine.Error, bonnx_core.Error } {
+    if node.inputs.len() < 1u64 { fail bonnx_engine.Error.InvalidNode { what: "SequenceErase needs sequence" } }
+    let mut_seq = bonnx_engine.Value.as_sequence(value_lookup_required(session, env, node.inputs[0])?)?
+    let pos = sequence_position(node, session, env, mut_seq.len(), false, 1u64)?
+    let _ = try { mut_seq.remove(pos)? } catch { std.NotFound {} => fail bonnx_engine.Error.IndexOutOfRange }
+    bonnx_engine.Value.Sequence(mut_seq)
+}
+
+priv fn exec_split_to_sequence(session: Session, node: bonnx_model.Node, env: EnvStack) -> bonnx_engine.Value fails { bonnx_engine.Error, bonnx_core.Error } {
+    if node.inputs.len() < 1u64 { fail bonnx_engine.Error.InvalidNode { what: "SplitToSequence needs input" } }
+    let input = bonnx_engine.Value.as_tensor(value_lookup_required(session, env, node.inputs[0])?)?
+    let axis = attr_i64_or(node, "axis", 0i64)
+    let keepdims = attr_i64_or(node, "keepdims", 1i64) != 0i64
+    let dims = input.shape.dims()
+    let ax = input.shape.axis(axis) ?? fail bonnx_engine.Error.InvalidNode { what: "SplitToSequence axis out of range" }
+    let axis_dim = dims[ax]
+    let sizes: Vec<u64> = Vec.new<u64>()
+    let has_split = node.inputs.len() >= 2u64 && node.inputs[1].len() > 0u64
+    if has_split {
+        let split = bonnx_engine.Value.as_tensor(value_lookup_required(session, env, node.inputs[1])?)?
+        let vals = bonnx_engine.tensor_i64_values(split)?
+        let sdims = split.shape.dims()
+        if sdims.len() == 0u64 {
+            if vals.len() != 1u64 || vals[0] < 0i64 { fail bonnx_engine.Error.InvalidNode { what: "SplitToSequence scalar split invalid" } }
+            let chunk = vals[0].to_u64()
+            if chunk == 0u64 { fail bonnx_engine.Error.InvalidNode { what: "SplitToSequence split must be positive" } }
+            let n = axis_dim / chunk
+            let left = axis_dim - n * chunk
+            for _ in 0..n { sizes.push(chunk) }
+            if left > 0u64 { sizes.push(left) }
+        } else {
+            let total = 0u64
+            for v in vals {
+                if v < 0i64 { fail bonnx_engine.Error.InvalidNode { what: "SplitToSequence split must be non-negative" } }
+                let s = v.to_u64()
+                sizes.push(s)
+                total += s
+            }
+            if total != axis_dim { fail bonnx_engine.Error.InvalidNode { what: "SplitToSequence split sums to wrong size" } }
+        }
+    } else {
+        let remaining = axis_dim
+        for _ in 0..remaining { sizes.push(1u64) }
+    }
+    let seq: Vec<bonnx_engine.Value> = Vec.with_capacity(sizes.len())
+    let start = 0u64
+    let axis_json: Vec<i64> = [ax.to_i64()]
+    for size in sizes {
+        let ends = start + size
+        let starts_v: Vec<i64> = [start.to_i64()]
+        let ends_v: Vec<i64> = [ends.to_i64()]
+        let axes_v: Option<Vec<i64>> = Option.Some(axis_json.clone())
+        let chunk = bonnx_engine.slice_tensor(input, starts_v, ends_v, axes_v, Option.None)?
+        let kept = if has_split || keepdims {
+            chunk
+        } else {
+            bonnx_engine.squeeze_owned(move chunk, Option.Some([ax.to_i64()]))?
+        }
+        seq.push(bonnx_engine.Value.Tensor(move kept))
+        start = ends
+    }
+    bonnx_engine.Value.Sequence(seq)
+}
+
+priv fn exec_concat_from_sequence(session: Session, node: bonnx_model.Node, env: EnvStack) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    if node.inputs.len() < 1u64 { fail bonnx_engine.Error.InvalidNode { what: "ConcatFromSequence needs input" } }
+    let seq = bonnx_engine.Value.as_sequence(value_lookup_required(session, env, node.inputs[0])?)?
+    let axis = bonnx_engine.attr_int(node.attributes, "axis") ?? fail bonnx_engine.Error.InvalidAttribute { name: "axis" }
+    let new_axis = attr_i64_or(node, "new_axis", 0i64) != 0i64
+    let parts: Vec<bonnx_core.Tensor> = Vec.with_capacity(seq.len())
+    for item in move seq {
+        let t = bonnx_engine.Value.as_tensor(move item)?
+        if new_axis {
+            parts.push(bonnx_engine.unsqueeze_owned(move t, [axis])?)
+        } else {
+            parts.push(t)
+        }
+    }
+    let views: Vec<view bonnx_core.Tensor> = Vec.with_capacity(parts.len())
+    for i in 0..parts.len() { views.push(tensor_view_at(parts.view_of(), i)) }
+    bonnx_engine.concat_tensors(views.view_of(), axis)?
+}
+
+priv fn exec_string_concat(session: Session, node: bonnx_model.Node, env: EnvStack) -> bonnx_engine.StringTensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    if node.inputs.len() < 2u64 { fail bonnx_engine.Error.InvalidNode { what: "StringConcat needs 2 inputs" } }
+    let x = bonnx_engine.Value.as_strings(value_lookup_required(session, env, node.inputs[0])?)?
+    let y = bonnx_engine.Value.as_strings(value_lookup_required(session, env, node.inputs[1])?)?
+    let out_dims = bonnx_engine.broadcast_dims(x.shape, y.shape)?
+    let out_shape = bonnx_core.Shape.new(out_dims.clone())
+    let n = out_shape.numel() ?? 0u64
+    let data: Vec<Vec<u8>> = Vec.with_capacity(n)
+    if n == 0u64 { return bonnx_engine.StringTensor { shape: out_shape, data } }
+    let out_strides = out_shape.strides()
+    let xs = x.shape.strides()
+    let ys = y.shape.strides()
+    for i in 0..n {
+        let xi = bonnx_engine.broadcast_flat(i, out_dims.view_of(), out_strides.view_of(), x.shape, xs.view_of())
+        let yi = bonnx_engine.broadcast_flat(i, out_dims.view_of(), out_strides.view_of(), y.shape, ys.view_of())
+        let xb = x.data[xi].view_of()
+        let yb = y.data[yi].view_of()
+        let joined: Vec<u8> = Vec.with_capacity(xb.len() + yb.len())
+        joined.push_bytes(xb)
+        joined.push_bytes(yb)
+        data.push(joined)
+    }
+    bonnx_engine.StringTensor { shape: out_shape, data }
+}
+
+priv fn split_on_bytes(bytes: [u8], delimiter: [u8], maxsplit: Option<u64>) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    let n = bytes.len()
+    let dlen = delimiter.len()
+    let unlimited = maxsplit is .None
+    let limit = maxsplit ?? 0u64
+    if !unlimited && limit == 0u64 {
+        out.push(bytes.to_vec())
+        return out
+    }
+    let pos = 0u64
+    let splits = 0u64
+    while pos <= n {
+        if !unlimited && splits >= limit {
+            out.push(bytes[pos..n].to_vec())
+            return out
+        }
+        let found: Option<u64> = .None
+        if dlen > 0u64 && dlen <= n && pos + dlen <= n {
+            let k = pos
+            while k + dlen <= n {
+                let same = true
+                let j = 0u64
+                while j < dlen {
+                    if bytes[k + j] != delimiter[j] { same = false }
+                    j += 1u64
+                }
+                if same { found = .Some(k); k = n }
+                else { k += 1u64 }
+            }
+        }
+        if found is .Some(at) {
+            out.push(bytes[pos..at].to_vec())
+            pos = at + dlen
+            splits += 1u64
+        } else {
+            out.push(bytes[pos..n].to_vec())
+            return out
+        }
+    }
+    out
+}
+
+@inline
+priv fn ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+}
+
+priv fn split_on_whitespace(bytes: [u8], maxsplit: Option<u64>) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    let n = bytes.len()
+    let unlimited = maxsplit is .None
+    let limit = maxsplit ?? 0u64
+    let i = 0u64
+    while i < n && ascii_ws(bytes[i]) { i += 1u64 }
+    if i >= n { return out }
+    if !unlimited && limit == 0u64 {
+        out.push(bytes[i..n].to_vec())
+        return out
+    }
+    let splits = 0u64
+    while i < n {
+        if !unlimited && splits >= limit {
+            out.push(bytes[i..n].to_vec())
+            return out
+        }
+        let start = i
+        while i < n && !ascii_ws(bytes[i]) { i += 1u64 }
+        out.push(bytes[start..i].to_vec())
+        if i >= n { break }
+        while i < n && ascii_ws(bytes[i]) { i += 1u64 }
+        splits += 1u64
+        if i >= n { break }
+    }
+    out
+}
+
+priv fn exec_string_split(session: Session, node: bonnx_model.Node, env: EnvStack) -> (bonnx_engine.StringTensor, bonnx_core.Tensor) fails { bonnx_engine.Error, bonnx_core.Error } {
+    if node.inputs.len() < 1u64 { fail bonnx_engine.Error.InvalidNode { what: "StringSplit needs input" } }
+    let x = bonnx_engine.Value.as_strings(value_lookup_required(session, env, node.inputs[0])?)?
+    let delim_opt = bonnx_engine.attr_string(node.attributes, "delimiter")
+    let use_ws = delim_opt is .None || (delim_opt ?? "").len() == 0u64
+    let delim_b: Vec<u8> = if use_ws { Vec.new<u8>() } else { str_bytes(delim_opt ?? "") }
+    let maxsplit_opt = bonnx_engine.attr_int(node.attributes, "maxsplit")
+    let maxsplit: Option<u64> = if maxsplit_opt is .Some(ms) && ms >= 0i64 {
+        Option.Some(ms.to_u64())
+    } else {
+        Option.None
+    }
+    let count = x.data.len()
+    let parts: Vec<Vec<Vec<u8>>> = Vec.with_capacity(count)
+    let lengths: Vec<i64> = Vec.with_capacity(count)
+    let max_len: u64 = 0u64
+    for i in 0..count {
+        let toks = if use_ws {
+            split_on_whitespace(x.data[i].view_of(), maxsplit)
+        } else {
+            split_on_bytes(x.data[i].view_of(), delim_b.view_of(), maxsplit)
+        }
+        if toks.len() > max_len { max_len = toks.len() }
+        lengths.push(toks.len().to_i64())
+        parts.push(toks)
+    }
+    let in_dims = x.shape.dims()
+    let out_dims: Vec<u64> = Vec.with_capacity(in_dims.len() + 1u64)
+    for d in in_dims { out_dims.push(d) }
+    if count == 0u64 { out_dims.push(0u64) } else { out_dims.push(max_len) }
+    let y_shape = bonnx_core.Shape.new(out_dims)
+    let y_data: Vec<Vec<u8>> = Vec.with_capacity(count * max_len)
+    for i in 0..count {
+        let toks = std.mem.take(mut parts[i])
+        for t in move toks { y_data.push(t) }
+        let pad = max_len - lengths[i].to_u64()
+        for _ in 0..pad { y_data.push(Vec.new<u8>()) }
+    }
+    let y = bonnx_engine.StringTensor.new(move y_shape, move y_data)?
+    let z = bonnx_core.Tensor.i64(x.shape.clone(), move lengths)?
+    (y, z)
+}
+
+// Unicode accent folding for the Latin-1 Supplement and common Latin
+// Extended-A letters, mirroring the NFKD stripping done by ONNX's reference
+// StringNormalizer for basic cleaning cases.
+priv fn accent_base(cp: u32) -> u32 {
+    if cp < 128u32 { return cp }
+    if cp >= 768u32 && cp <= 879u32 { return 0u32 }
+    if cp >= 0x00c0u32 && cp <= 0x00c5u32 { return 65u32 }
+    if cp == 0x00c7u32 { return 67u32 }
+    if cp >= 0x00c8u32 && cp <= 0x00cbu32 { return 69u32 }
+    if cp >= 0x00ccu32 && cp <= 0x00cfu32 { return 73u32 }
+    if cp == 0x00d1u32 { return 78u32 }
+    if ((cp >= 0x00d2u32 && cp <= 0x00d6u32) || cp == 0x00d8u32) { return 79u32 }
+    if cp >= 0x00d9u32 && cp <= 0x00dcu32 { return 85u32 }
+    if cp == 0x00ddu32 { return 89u32 }
+    if cp >= 0x00e0u32 && cp <= 0x00e5u32 { return 97u32 }
+    if cp == 0x00e7u32 { return 99u32 }
+    if cp >= 0x00e8u32 && cp <= 0x00ebu32 { return 101u32 }
+    if cp >= 0x00ecu32 && cp <= 0x00efu32 { return 105u32 }
+    if cp == 0x00f1u32 { return 110u32 }
+    if ((cp >= 0x00f2u32 && cp <= 0x00f6u32) || cp == 0x00f8u32) { return 111u32 }
+    if cp >= 0x00f9u32 && cp <= 0x00fcu32 { return 117u32 }
+    if cp == 0x00fdu32 || cp == 0x00ffu32 { return 121u32 }
+    if cp >= 0x0100u32 && cp <= 0x017fu32 {
+        let even = cp & 1u32
+        let base = if even == 0u32 { cp } else { cp - 1u32 }
+        // Latin Extended-A majors: vowels and common consonants.
+        if base >= 0x0100u32 && base <= 0x0105u32 { return if cp == 0x0100u32 || cp == 0x0102u32 || cp == 0x0104u32 { 65u32 } else { 97u32 } }
+        if base >= 0x0106u32 && base <= 0x010du32 { return if cp == 0x0106u32 || cp == 0x0108u32 || cp == 0x010au32 || cp == 0x010cu32 { 67u32 } else { 99u32 } }
+        if base >= 0x010eu32 && base <= 0x0111u32 { return if cp == 0x010eu32 { 68u32 } else { 100u32 } }
+        if base >= 0x0112u32 && base <= 0x011bu32 { return if cp == 0x0112u32 || cp == 0x0114u32 || cp == 0x0116u32 || cp == 0x0118u32 || cp == 0x011au32 { 69u32 } else { 101u32 } }
+        if base >= 0x011cu32 && base <= 0x0123u32 { return if cp == 0x011cu32 || cp == 0x011eu32 || cp == 0x0120u32 || cp == 0x0122u32 { 71u32 } else { 103u32 } }
+        if base >= 0x0124u32 && base <= 0x0127u32 { return if cp == 0x0124u32 || cp == 0x0126u32 { 72u32 } else { 104u32 } }
+        if base >= 0x0128u32 && base <= 0x0131u32 { return if cp == 0x0128u32 || cp == 0x012au32 || cp == 0x012cu32 || cp == 0x012eu32 || cp == 0x0130u32 { 73u32 } else { 105u32 } }
+        if base >= 0x0132u32 && base <= 0x0133u32 { return if cp == 0x0132u32 { 73u32 } else { 105u32 } }
+        if base >= 0x0134u32 && base <= 0x0135u32 { return if cp == 0x0134u32 { 74u32 } else { 106u32 } }
+        if base >= 0x0136u32 && base <= 0x0138u32 { return if cp == 0x0136u32 { 75u32 } else { 107u32 } }
+        if base >= 0x0139u32 && base <= 0x0142u32 { return if cp == 0x0139u32 || cp == 0x013bu32 || cp == 0x013du32 || cp == 0x013fu32 || cp == 0x0141u32 { 76u32 } else { 108u32 } }
+        if base >= 0x0143u32 && base <= 0x014bu32 { return if cp == 0x0143u32 || cp == 0x0145u32 || cp == 0x0147u32 { 78u32 } else { 110u32 } }
+        if base >= 0x014cu32 && base <= 0x0151u32 { return if cp == 0x014cu32 || cp == 0x014eu32 || cp == 0x0150u32 { 79u32 } else { 111u32 } }
+        if base >= 0x0152u32 && base <= 0x0153u32 { return if cp == 0x0152u32 { 79u32 } else { 111u32 } }
+        if base >= 0x0154u32 && base <= 0x0159u32 { return if cp == 0x0154u32 || cp == 0x0156u32 || cp == 0x0158u32 { 82u32 } else { 114u32 } }
+        if base >= 0x015au32 && base <= 0x0161u32 { return if cp == 0x015au32 || cp == 0x015cu32 || cp == 0x015eu32 || cp == 0x0160u32 { 83u32 } else { 115u32 } }
+        if base >= 0x0162u32 && base <= 0x0167u32 { return if cp == 0x0162u32 || cp == 0x0164u32 || cp == 0x0166u32 { 84u32 } else { 116u32 } }
+        if base >= 0x0168u32 && base <= 0x0173u32 { return if cp == 0x0168u32 || cp == 0x016au32 || cp == 0x016cu32 || cp == 0x016eu32 || cp == 0x0170u32 || cp == 0x0172u32 { 85u32 } else { 117u32 } }
+        if base >= 0x0174u32 && base <= 0x0175u32 { return if cp == 0x0174u32 { 87u32 } else { 119u32 } }
+        if base >= 0x0176u32 && base <= 0x0178u32 { return if cp == 0x0176u32 || cp == 0x0178u32 { 89u32 } else { 121u32 } }
+        if base >= 0x0179u32 && base <= 0x017eu32 { return if cp == 0x0179u32 || cp == 0x017bu32 || cp == 0x017du32 { 90u32 } else { 122u32 } }
+    }
+    cp
+}
+
+priv fn strip_accents_bytes(bytes: [u8]) -> Vec<u8> {
+    let ascii = true
+    for b in bytes { if b >= 128u8 { ascii = false } }
+    if ascii { return bytes.to_vec() }
+    let text = bytes_str(bytes)
+    let out = std.text.Builder.new()
+    for c in text.chars() {
+        let mapped = accent_base(c)
+        if mapped != 0u32 { let _ = out.push_scalar(mapped) }
+    }
+    std.bytes.of_str(out.finish())
+}
+
+priv fn bytes_list_contains(list: Vec<Vec<u8>>, item: [u8]) -> bool {
+    for i in 0..list.len() {
+        if std.bytes.eq(list[i].view_of(), item) { return true }
+    }
+    false
+}
+
+priv fn remove_stopwords_text(text: [u8], stops: Vec<Vec<u8>>) -> Vec<u8> {
+    if stops.len() == 0u64 { return text.to_vec() }
+    let out: Vec<u8> = Vec.with_capacity(text.len())
+    let n = text.len()
+    let pos = 0u64
+    let first = true
+    while pos <= n {
+        let end = pos
+        while end < n && text[end] != 32u8 { end += 1u64 }
+        let tok = text[pos..end]
+        if !bytes_list_contains(stops, tok) {
+            if !first { out.push_byte(32u8) }
+            out.push_bytes(tok)
+            first = false
+        }
+        if end >= n { break }
+        pos = end + 1u64
+    }
+    out
+}
+
+priv fn upper_or_lower_bytes(bytes: [u8], action: str) -> Vec<u8> {
+    if action == "LOWER" { return str_bytes(std.text.lower(bytes_str(bytes))) }
+    if action == "UPPER" { return str_bytes(std.text.upper(bytes_str(bytes))) }
+    if action == "NONE" { return bytes.to_vec() }
+    bytes.to_vec()
+}
+
+priv fn exec_string_normalizer(session: Session, node: bonnx_model.Node, env: EnvStack) -> bonnx_engine.StringTensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    if node.inputs.len() < 1u64 { fail bonnx_engine.Error.InvalidNode { what: "StringNormalizer needs input" } }
+    let x = bonnx_engine.Value.as_strings(value_lookup_required(session, env, node.inputs[0])?)?
+    let dims = x.shape.dims()
+    let is_2d = dims.len() == 2u64
+    if dims.len() != 1u64 && !(is_2d && dims[0] == 1u64) {
+        fail bonnx_engine.Error.InvalidNode { what: "StringNormalizer expects [C] or [1,C] input" }
+    }
+    let action = bonnx_engine.attr_string(node.attributes, "case_change_action") ?? "NONE"
+    if action != "LOWER" && action != "UPPER" && action != "NONE" {
+        fail bonnx_engine.Error.InvalidAttribute { name: "case_change_action" }
+    }
+    let case_sensitive = (bonnx_engine.attr_int(node.attributes, "is_case_sensitive") ?? 0i64) != 0i64
+    let raw_stops: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    if bonnx_engine.attr_strings(node.attributes, "stopwords") is .Some(ws) {
+        for w in ws { raw_stops.push(str_bytes(w)) }
+    }
+    let norm_stops: Vec<Vec<u8>> = Vec.with_capacity(raw_stops.len())
+    for w in raw_stops {
+        norm_stops.push(upper_or_lower_bytes(w.view_of(), action))
+    }
+    let processed: Vec<Vec<u8>> = Vec.with_capacity(x.data.len())
+    for i in 0..x.data.len() {
+        let stripped = strip_accents_bytes(x.data[i].view_of())
+        let after_stops = if case_sensitive && raw_stops.len() > 0u64 {
+            remove_stopwords_text(stripped.view_of(), raw_stops)
+        } else {
+            move stripped
+        }
+        let cased = upper_or_lower_bytes(after_stops.view_of(), action)
+        let final = if !case_sensitive && norm_stops.len() > 0u64 {
+            remove_stopwords_text(cased.view_of(), norm_stops)
+        } else {
+            move cased
+        }
+        processed.push(final)
+    }
+    let kept: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    for s in move processed {
+        if s.len() > 0u64 { kept.push(s) }
+    }
+    if kept.len() == 0u64 { kept.push(Vec.new<u8>()) }
+    if is_2d {
+        bonnx_engine.StringTensor.new(bonnx_core.Shape.of_2(1u64, kept.len()), move kept)?
+    } else {
+        bonnx_engine.StringTensor.new(bonnx_core.Shape.of_1(kept.len()), move kept)?
+    }
+}
+
+priv fn exec_regex_full_match(session: Session, node: bonnx_model.Node, env: EnvStack) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    if node.inputs.len() < 1u64 { fail bonnx_engine.Error.InvalidNode { what: "RegexFullMatch needs input" } }
+    let x = bonnx_engine.Value.as_strings(value_lookup_required(session, env, node.inputs[0])?)?
+    let pattern = bonnx_engine.attr_string(node.attributes, "pattern") ?? fail bonnx_engine.Error.InvalidAttribute { name: "pattern" }
+    let matcher = try {
+        regex.Matcher.compile(pattern, regex.CompileOptions {})?
+    } catch {
+        _ => fail bonnx_engine.Error.InvalidAttribute { name: "pattern" },
+    }
+    let out: Vec<bool> = Vec.with_capacity(x.data.len())
+    for i in 0..x.data.len() {
+        let s = bytes_str(x.data[i].view_of())
+        out.push(matcher.matches(s))
+    }
+    bonnx_core.Tensor.bool(x.shape.clone(), move out)?
+}
+
+priv fn exec_optional(session: Session, node: bonnx_model.Node, env: EnvStack) -> bonnx_engine.Value fails { bonnx_engine.Error, bonnx_core.Error } {
+    if node.inputs.len() == 0u64 || node.inputs[0].len() == 0u64 {
+        return bonnx_engine.Value.Optional(Option.None)
+    }
+    if value_lookup_opt(session, env, node.inputs[0]) is .Some(v) {
+        return bonnx_engine.Value.Optional(Option.Some(Box.new(v)))
+    }
+    bonnx_engine.Value.Optional(Option.None)
+}
+
+priv fn exec_optional_get_element(session: Session, node: bonnx_model.Node, env: EnvStack) -> bonnx_engine.Value fails { bonnx_engine.Error, bonnx_core.Error } {
+    if node.inputs.len() == 0u64 || node.inputs[0].len() == 0u64 { fail bonnx_engine.Error.InvalidNode { what: "OptionalGetElement needs input" } }
+    let v = value_lookup_required(session, env, node.inputs[0])?
+    match v {
+        .Optional(opt) => match opt {
+            .Some(inner) => inner.take(),
+            .None => fail bonnx_engine.Error.InvalidNode { what: "OptionalGetElement on empty optional" },
+        },
+        other => other,
+    }
+}
+
+priv fn exec_optional_has_element(session: Session, node: bonnx_model.Node, env: EnvStack) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    let present = if node.inputs.len() == 0u64 || node.inputs[0].len() == 0u64 {
+        false
+    } else if value_lookup_opt(session, env, node.inputs[0]) is .Some(v) {
+        match v {
+            .Optional(opt) => opt.is_some(),
+            _ => true,
+        }
+    } else { false }
+    bonnx_core.Tensor.bool(bonnx_core.Shape.scalar(), [present])?
+}
+
+priv fn exec_sequence_map(session: Session, node: bonnx_model.Node, mut env: EnvStack) -> Vec<bonnx_engine.Value> needs { bonnx_engine.Compute } fails { bonnx_engine.Error, bonnx_core.Error } {
+    if node.inputs.len() < 1u64 { fail bonnx_engine.Error.InvalidNode { what: "SequenceMap needs input_sequence" } }
+    let body_idx = graph_attr_index(node.attributes, "body") ?? fail bonnx_engine.Error.InvalidAttribute { name: "body" }
+    if node.attributes[body_idx].graph is .Some(g) {
+        exec_sequence_map_body(session, node, mut env, g.view())?
+    } else {
+        fail bonnx_engine.Error.InvalidAttribute { name: "body" }
+    }
+}
+
+priv fn exec_sequence_map_body(
+    session: Session,
+    node: bonnx_model.Node,
+    mut env: EnvStack,
+    body: bonnx_model.Graph,
+) -> Vec<bonnx_engine.Value> needs { bonnx_engine.Compute } fails { bonnx_engine.Error, bonnx_core.Error } {
+    if body.inputs.len() != node.inputs.len() {
+        fail bonnx_engine.Error.InvalidNode { what: "SequenceMap body input count mismatch" }
+    }
+    if body.outputs.len() != node.outputs.len() {
+        fail bonnx_engine.Error.InvalidNode { what: "SequenceMap body output count mismatch" }
+    }
+    let mut_first = bonnx_engine.Value.as_sequence(value_lookup_required(session, env, node.inputs[0])?)?
+    let count = mut_first.len()
+    let extra_count = if node.inputs.len() > 1u64 { node.inputs.len() - 1u64 } else { 0u64 }
+    let is_seq: Vec<bool> = Vec.with_capacity(extra_count)
+    let seq_inputs: Vec<Vec<bonnx_engine.Value>> = Vec.with_capacity(extra_count)
+    let scalar_names: Vec<str> = Vec.with_capacity(extra_count)
+    for j in 0..extra_count {
+        let name = node.inputs[1u64 + j]
+        if name.len() == 0u64 { fail bonnx_engine.Error.MissingInput { name: name.clone() } }
+        let value = value_lookup_required(session, env, name)?
+        match value {
+            .Sequence(seq) => {
+                if seq.len() != count { fail bonnx_engine.Error.InvalidNode { what: "SequenceMap sequence length mismatch" } }
+                is_seq.push(true)
+                seq_inputs.push(seq)
+                scalar_names.push("")
+            },
+            _ => {
+                is_seq.push(false)
+                seq_inputs.push(Vec.new<bonnx_engine.Value>())
+                scalar_names.push(name.clone())
+            },
+        }
+    }
+    let accs: Vec<Vec<bonnx_engine.Value>> = Vec.with_capacity(body.outputs.len())
+    for _ in 0..body.outputs.len() { accs.push(Vec.new<bonnx_engine.Value>()) }
+    let first_rev: Vec<bonnx_engine.Value> = Vec.with_capacity(mut_first.len())
+    while mut_first.len() > 0u64 {
+        let v = try { mut_first.pop()? } catch { std.NotFound {} => fail bonnx_engine.Error.IndexOutOfRange }
+        first_rev.push(v)
+    }
+    let seq_revs: Vec<Vec<bonnx_engine.Value>> = Vec.with_capacity(extra_count)
+    for j in 0..extra_count {
+        let rev: Vec<bonnx_engine.Value> = Vec.with_capacity(seq_inputs[j].len())
+        while seq_inputs[j].len() > 0u64 {
+            let v = try { seq_inputs[j].pop()? } catch { std.NotFound {} => fail bonnx_engine.Error.IndexOutOfRange }
+            rev.push(v)
+        }
+        seq_revs.push(rev)
+    }
+    for step in 0..count {
+        env_push(mut env)
+        let first_val = try { first_rev.pop()? } catch { std.NotFound {} => fail bonnx_engine.Error.IndexOutOfRange }
+        value_store(mut env, body.inputs[0].name, first_val)
+        for j in 0..extra_count {
+            let v = if is_seq[j] {
+                try { seq_revs[j].pop()? } catch { std.NotFound {} => fail bonnx_engine.Error.IndexOutOfRange }
+            } else {
+                value_lookup_required(session, env, scalar_names[j])?
+            }
+            value_store(mut env, body.inputs[1u64 + j].name, v)
+        }
+        exec_graph(session, body, mut env)?
+        let (frame_t, frame_v) = env_pop_values(mut env)?
+        for o in 0..body.outputs.len() {
+            let out = frame_value_output(session, mut frame_t, mut frame_v, env, body.outputs[o].name)?
+            accs[o].push(out)
+        }
+        let _ = step
+    }
+    let results: Vec<bonnx_engine.Value> = Vec.with_capacity(accs.len())
+    for o in 0..accs.len() {
+        let seq = std.mem.take(mut accs[o])
+        results.push(bonnx_engine.Value.Sequence(seq))
+    }
+    results
+}
+
+priv struct TfidfGram {
+    start: u64
+    len: u64
+    out: u64
+}
+
+priv fn exec_tfidf_vectorizer(session: Session, node: bonnx_model.Node, env: EnvStack) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    if node.inputs.len() < 1u64 { fail bonnx_engine.Error.InvalidNode { what: "TfIdfVectorizer needs input" } }
+    let mode = bonnx_engine.attr_string(node.attributes, "mode") ?? fail bonnx_engine.Error.InvalidAttribute { name: "mode" }
+    if mode != "TF" && mode != "IDF" && mode != "TFIDF" {
+        fail bonnx_engine.Error.InvalidAttribute { name: "mode" }
+    }
+    let min_gram = (bonnx_engine.attr_int(node.attributes, "min_gram_length") ?? 1i64).to_u64()
+    let max_gram = (bonnx_engine.attr_int(node.attributes, "max_gram_length") ?? 1i64).to_u64()
+    if min_gram == 0u64 || max_gram < min_gram { fail bonnx_engine.Error.InvalidAttribute { name: "max_gram_length" } }
+    let max_skip = (bonnx_engine.attr_int(node.attributes, "max_skip_count") ?? 0i64).to_u64()
+    let ngram_counts = bonnx_engine.attr_ints(node.attributes, "ngram_counts") ?? fail bonnx_engine.Error.InvalidAttribute { name: "ngram_counts" }
+    let ngram_indexes = bonnx_engine.attr_ints(node.attributes, "ngram_indexes") ?? fail bonnx_engine.Error.InvalidAttribute { name: "ngram_indexes" }
+    let weights = bonnx_engine.attr_floats(node.attributes, "weights") ?? Vec.new<f32>()
+    if ngram_indexes.len() == 0u64 { fail bonnx_engine.Error.InvalidAttribute { name: "ngram_indexes" } }
+    let out_size: u64 = 0u64
+    for idx in ngram_indexes {
+        if idx < 0i64 { fail bonnx_engine.Error.InvalidAttribute { name: "ngram_indexes" } }
+        let u = idx.to_u64()
+        if u + 1u64 > out_size { out_size = u + 1u64 }
+    }
+
+    let pool_strings = bonnx_engine.attr_strings(node.attributes, "pool_strings")
+    let pool_ints = bonnx_engine.attr_ints(node.attributes, "pool_int64s")
+    let use_strings = pool_strings is .Some(_)
+    if use_strings && pool_ints is .Some(_) { fail bonnx_engine.Error.InvalidAttribute { name: "pool_int64s" } }
+    if !use_strings && pool_ints is .None { fail bonnx_engine.Error.InvalidAttribute { name: "pool_int64s" } }
+
+    let pool_tokens: Vec<i64> = Vec.new<i64>()
+    let str_ids: Map<str, i64> = Map.new<str, i64>()
+    if use_strings {
+        let words = match pool_strings {
+            .Some(v) => v,
+            .None => fail bonnx_engine.Error.InvalidAttribute { name: "pool_strings" },
+        }
+        let next: i64 = 1i64
+        for w in move words {
+            var_id_helper(mut str_ids, move w, mut next, mut pool_tokens)
+        }
+    } else {
+        let ints = match pool_ints {
+            .Some(v) => v,
+            .None => fail bonnx_engine.Error.InvalidAttribute { name: "pool_int64s" },
+        }
+        for v in ints { pool_tokens.push(v) }
+    }
+
+    let total_pool = pool_tokens.len()
+    let grams: Vec<TfidfGram> = Vec.new<TfidfGram>()
+    let gram_id: u64 = 0u64
+    for i in 0..ngram_counts.len() {
+        let size = i + 1u64
+        if ngram_counts[i] < 0i64 { fail bonnx_engine.Error.InvalidAttribute { name: "ngram_counts" } }
+        let start = ngram_counts[i].to_u64()
+        let end: u64 = if i + 1u64 < ngram_counts.len() {
+            if ngram_counts[i + 1u64] < 0i64 { fail bonnx_engine.Error.InvalidAttribute { name: "ngram_counts" } }
+            ngram_counts[i + 1u64].to_u64()
+        } else { total_pool }
+        if end > total_pool || start > end { fail bonnx_engine.Error.InvalidAttribute { name: "ngram_counts" } }
+        let ngrams = (end - start) / size
+        if size >= min_gram && size <= max_gram {
+            for k in 0..ngrams {
+                let gi = gram_id + k
+                if gi >= ngram_indexes.len() { fail bonnx_engine.Error.InvalidAttribute { name: "ngram_indexes" } }
+                let out_idx = ngram_indexes[gi]
+                if out_idx < 0i64 { fail bonnx_engine.Error.InvalidAttribute { name: "ngram_indexes" } }
+                grams.push(TfidfGram { start: start + k * size, len: size, out: out_idx.to_u64() })
+            }
+        }
+        gram_id += ngrams
+    }
+
+    let rank: u64 = 0u64
+    let rows: u64 = 1u64
+    let cols: u64 = 0u64
+    let flat: Vec<i64> = Vec.new<i64>()
+    if use_strings {
+        let xv = bonnx_engine.Value.as_strings(value_lookup_required(session, env, node.inputs[0])?)?
+        rank = xv.shape.rank()
+        let dims = xv.shape.dims()
+        if rank == 0u64 { cols = 1u64 }
+        else if rank == 1u64 { cols = dims[0] }
+        else if rank == 2u64 { rows = dims[0]; cols = dims[1] }
+        else { fail bonnx_engine.Error.InvalidNode { what: "TfIdfVectorizer expects rank 0, 1 or 2 input" } }
+        if rank == 2u64 && rows == 0u64 { fail bonnx_engine.Error.InvalidNode { what: "TfIdfVectorizer batch must be positive" } }
+        if rows * cols != xv.data.len() { fail bonnx_engine.Error.InvalidNode { what: "TfIdfVectorizer input shape mismatch" } }
+        for i in 0..xv.data.len() {
+            let text = bytes_str(xv.data[i].view_of())
+            let id = str_ids.lookup_str(text) ?? 0i64
+            flat.push(id)
+        }
+    } else {
+        let xt = bonnx_engine.Value.as_tensor(value_lookup_required(session, env, node.inputs[0])?)?
+        rank = xt.shape.rank()
+        let dims = xt.shape.dims()
+        if rank == 0u64 { cols = 1u64 }
+        else if rank == 1u64 { cols = dims[0] }
+        else if rank == 2u64 { rows = dims[0]; cols = dims[1] }
+        else { fail bonnx_engine.Error.InvalidNode { what: "TfIdfVectorizer expects rank 0, 1 or 2 input" } }
+        if rank == 2u64 && rows == 0u64 { fail bonnx_engine.Error.InvalidNode { what: "TfIdfVectorizer batch must be positive" } }
+        let vals = bonnx_engine.tensor_i64_values(xt)?
+        if rows * cols != vals.len() { fail bonnx_engine.Error.InvalidNode { what: "TfIdfVectorizer input shape mismatch" } }
+        for v in vals { flat.push(v) }
+    }
+
+    let freqs: Vec<u64> = Vec.filled(rows * out_size, 0u64)
+    for r in 0..rows {
+        let base = r * cols
+        let skip = 1u64
+        while skip <= max_skip + 1u64 {
+            let start_size: u64 = if skip == 1u64 { min_gram } else if min_gram < 2u64 { 2u64 } else { min_gram }
+            if start_size > max_gram { break }
+            let start = 0u64
+            while start < cols {
+                if start + (start_size - 1u64) * skip >= cols { break }
+                for gi in 0..grams.len() {
+                    if grams[gi].len < start_size || grams[gi].len > max_gram { continue }
+                    let last = start + (grams[gi].len - 1u64) * skip
+                    if last >= cols { continue }
+                    let ok = true
+                    for k in 0..grams[gi].len {
+                        let xv = flat[base + start + k * skip]
+                        let pv = pool_tokens[grams[gi].start + k]
+                        if xv != pv { ok = false }
+                    }
+                    if ok { freqs[r * out_size + grams[gi].out] += 1u64 }
+                }
+                start += 1u64
+            }
+            skip += 1u64
+        }
+    }
+
+    let out: Vec<f32> = Vec.with_capacity(rows * out_size)
+    for p in 0..rows * out_size {
+        let col = p % out_size
+        let f = freqs[p]
+        let value: f32 = if mode == "TF" {
+            f.to_f32()
+        } else if mode == "IDF" {
+            if weights.len() > 0u64 {
+                if f > 0u64 { if col < weights.len() { weights[col] } else { 1.0f32 } } else { 0.0f32 }
+            } else {
+                if f > 0u64 { 1.0f32 } else { 0.0f32 }
+            }
+        } else {
+            let w = if weights.len() > 0u64 {
+                if col < weights.len() { weights[col] } else { 1.0f32 }
+            } else { 1.0f32 }
+            w * f.to_f32()
+        }
+        out.push(value)
+    }
+    let shape = if rank == 2u64 { bonnx_core.Shape.of_2(rows, out_size) } else { bonnx_core.Shape.of_1(out_size) }
+    bonnx_core.Tensor.f32(move shape, move out)?
+}
+
+// Small helper used by TfIdf string-pool interning. Kept separate so the
+// ownership of the map and token vector stays explicit.
+priv fn var_id_helper(
+    mut ids: Map<str, i64>,
+    move word: str,
+    mut next: i64,
+    mut tokens: Vec<i64>,
+) {
+    if ids.lookup_str(word) is .Some(existing) {
+        tokens.push(existing)
+    } else {
+        ids.insert(word.clone(), next)
+        tokens.push(next)
+        next += 1i64
+    }
+}
+
+priv fn value_tensor_scalar_f64(t: bonnx_core.Tensor) -> f64 fails { bonnx_engine.Error } {
+    if t.numel() != 1u64 { fail bonnx_engine.Error.InvalidNode { what: "expected scalar numeric tensor" } }
+    match t.dtype() {
+        .F32 => (t.f32_view() ?? [])[0].to_f64(),
+        .F64 => (t.f64_view() ?? [])[0],
+        .I64 => (t.i64_view() ?? [])[0].to_f64(),
+        .I32 => (t.i32_view() ?? [])[0].to_f64(),
+        .I8 => (t.i8_view() ?? [])[0].to_f64(),
+        .U8 => (t.u8_view() ?? [])[0].to_f64(),
+        _ => fail bonnx_engine.Error.UnsupportedDType { dtype: t.dtype().to_onnx() },
+    }
+}
+
+priv fn value_tensor_scalar_i64(t: bonnx_core.Tensor) -> i64 fails { bonnx_engine.Error } {
+    if t.numel() != 1u64 { fail bonnx_engine.Error.InvalidNode { what: "expected scalar integer tensor" } }
+    match t.dtype() {
+        .I64 => (t.i64_view() ?? [])[0],
+        .I32 => (t.i32_view() ?? [])[0].to_i64(),
+        .I8 => (t.i8_view() ?? [])[0].to_i64(),
+        .U8 => (t.u8_view() ?? [])[0].to_i64(),
+        .F32 => (t.f32_view() ?? [])[0].to_i64(),
+        .F64 => (t.f64_view() ?? [])[0].to_i64(),
+        _ => fail bonnx_engine.Error.UnsupportedDType { dtype: t.dtype().to_onnx() },
+    }
+}
+
+priv fn value_number_f64(move v: bonnx_engine.Value) -> f64 fails { bonnx_engine.Error } {
+    match v {
+        .Tensor(t) => value_tensor_scalar_f64(t)?,
+        .Strings(s) => {
+            if s.data.len() != 1u64 { fail bonnx_engine.Error.InvalidNode { what: "expected scalar string" } }
+            let text = bytes_str(s.data[0].view_of())
+            try { std.num.parse_f64(text)? } catch { _ => fail bonnx_engine.Error.InvalidNode { what: "invalid float string" } }
+        },
+        _ => fail bonnx_engine.Error.InvalidNode { what: "expected numeric value" },
+    }
+}
+
+priv fn value_number_i64(move v: bonnx_engine.Value) -> i64 fails { bonnx_engine.Error } {
+    match v {
+        .Tensor(t) => value_tensor_scalar_i64(t)?,
+        .Strings(s) => {
+            if s.data.len() != 1u64 { fail bonnx_engine.Error.InvalidNode { what: "expected scalar string" } }
+            let text = bytes_str(s.data[0].view_of())
+            try { std.num.parse_i64(text)? } catch { _ => fail bonnx_engine.Error.InvalidNode { what: "invalid integer string" } }
+        },
+        _ => fail bonnx_engine.Error.InvalidNode { what: "expected integer value" },
+    }
+}
+
+priv fn value_string_bytes(move v: bonnx_engine.Value) -> Vec<u8> fails { bonnx_engine.Error } {
+    match v {
+        .Strings(s) => {
+            if s.data.len() != 1u64 { fail bonnx_engine.Error.InvalidNode { what: "expected scalar string" } }
+            s.data[0].clone()
+        },
+        .Tensor(t) => {
+            if t.numel() != 1u64 { fail bonnx_engine.Error.InvalidNode { what: "expected scalar value" } }
+            match t.dtype() {
+                .I64 => { let s = ""; std.text.push_i64(mut s, (t.i64_view() ?? [])[0]); str_bytes(s) },
+                .I32 => { let s = ""; std.text.push_i64(mut s, (t.i32_view() ?? [])[0].to_i64()); str_bytes(s) },
+                .F32 => { let s = ""; std.text.push_f32_shortest(mut s, (t.f32_view() ?? [])[0]); str_bytes(s) },
+                .F64 => { let s = ""; std.text.push_f64_shortest(mut s, (t.f64_view() ?? [])[0]); str_bytes(s) },
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: t.dtype().to_onnx() },
+            }
+        },
+        _ => fail bonnx_engine.Error.InvalidNode { what: "expected string or scalar value" },
+    }
+}
+
+priv fn value_key_i64(move v: bonnx_engine.Value) -> i64 fails { bonnx_engine.Error } {
+    value_number_i64(move v)?
+}
+
+priv fn value_key_string(move v: bonnx_engine.Value) -> Vec<u8> fails { bonnx_engine.Error } {
+    match v {
+        .Strings(s) => {
+            if s.data.len() != 1u64 { fail bonnx_engine.Error.InvalidNode { what: "expected scalar map key" } }
+            s.data[0].clone()
+        },
+        _ => fail bonnx_engine.Error.InvalidNode { what: "expected string map key" },
+    }
+}
+
+priv fn vec_pop_value(mut v: Vec<bonnx_engine.Value>) -> bonnx_engine.Value fails { bonnx_engine.Error } {
+    try { v.pop()? } catch { std.NotFound {} => fail bonnx_engine.Error.InvalidNode { what: "unexpected empty value map" } }
+}
+
+priv fn exec_cast_map(session: Session, node: bonnx_model.Node, env: EnvStack) -> bonnx_engine.Value fails { bonnx_engine.Error, bonnx_core.Error } {
+    if node.inputs.len() < 1u64 { fail bonnx_engine.Error.InvalidNode { what: "CastMap needs input" } }
+    let input = value_lookup_required(session, env, node.inputs[0])?
+    let (keys, values) = match input {
+        .Map { keys, values } => (keys, values),
+        _ => fail bonnx_engine.Error.InvalidNode { what: "CastMap expects a map" },
+    }
+    if keys.len() != values.len() { fail bonnx_engine.Error.InvalidNode { what: "CastMap map key/value length mismatch" } }
+    let n = keys.len()
+    let kval: Vec<i64> = Vec.with_capacity(n)
+    for i in 0..n {
+        if keys.get_view(i) is .Some(kv) {
+            kval.push(value_key_i64(kv.to_owned())?)
+        } else {
+            fail bonnx_engine.Error.InvalidNode { what: "CastMap missing key" }
+        }
+    }
+    // insertion sort both key and value arrays in ascending key order
+    let i = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && kval[j - 1u64] > kval[j] {
+            kval.swap(j - 1u64, j)
+            values.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+    values.reverse()
+    let form = bonnx_engine.attr_string(node.attributes, "map_form") ?? "DENSE"
+    if form != "DENSE" && form != "SPARSE" { fail bonnx_engine.Error.InvalidAttribute { name: "map_form" } }
+    let cast_to = bonnx_engine.attr_string(node.attributes, "cast_to") ?? "TO_FLOAT"
+    if cast_to != "TO_FLOAT" && cast_to != "TO_INT64" && cast_to != "TO_STRING" {
+        fail bonnx_engine.Error.InvalidAttribute { name: "cast_to" }
+    }
+    let out_len: u64 = if form == "DENSE" {
+        n
+    } else {
+        let mm = attr_i64_or(node, "max_map", 1i64)
+        if mm < 0i64 { fail bonnx_engine.Error.InvalidAttribute { name: "max_map" } }
+        mm.to_u64()
+    }
+    let shape = bonnx_core.Shape.of_1(out_len)
+    let data: Vec<bonnx_engine.Value> = values
+    if cast_to == "TO_FLOAT" {
+        let out: Vec<f32> = Vec.filled(out_len, 0.0f32)
+        for i in 0..n {
+            let dst = if form == "DENSE" {
+                i
+            } else {
+                let k = kval[i]
+                if k < 0i64 || k.to_u64() >= out_len { fail bonnx_engine.Error.InvalidNode { what: "CastMap sparse key out of range" } }
+                k.to_u64()
+            }
+            let v = vec_pop_value(mut data)?
+            out[dst] = value_number_f64(move v)?.to_f32()
+        }
+        return bonnx_engine.Value.Tensor(bonnx_core.Tensor.f32(shape, move out)?)
+    }
+    if cast_to == "TO_INT64" {
+        let out: Vec<i64> = Vec.filled(out_len, 0i64)
+        for i in 0..n {
+            let dst = if form == "DENSE" {
+                i
+            } else {
+                let k = kval[i]
+                if k < 0i64 || k.to_u64() >= out_len { fail bonnx_engine.Error.InvalidNode { what: "CastMap sparse key out of range" } }
+                k.to_u64()
+            }
+            let v = vec_pop_value(mut data)?
+            out[dst] = value_number_i64(move v)?
+        }
+        return bonnx_engine.Value.Tensor(bonnx_core.Tensor.i64(shape, move out)?)
+    }
+    let bytes: Vec<Vec<u8>> = Vec.with_capacity(out_len)
+    for _ in 0..out_len { bytes.push(Vec.new<u8>()) }
+    for i in 0..n {
+        let dst = if form == "DENSE" {
+            i
+        } else {
+            let k = kval[i]
+            if k < 0i64 || k.to_u64() >= out_len { fail bonnx_engine.Error.InvalidNode { what: "CastMap sparse key out of range" } }
+            k.to_u64()
+        }
+        let v = vec_pop_value(mut data)?
+        bytes[dst] = value_string_bytes(move v)?
+    }
+    bonnx_engine.Value.Strings(bonnx_engine.StringTensor.new(shape, move bytes)?)
+}
+
+priv fn exec_category_mapper(session: Session, node: bonnx_model.Node, env: EnvStack) -> bonnx_engine.Value fails { bonnx_engine.Error, bonnx_core.Error } {
+    if node.inputs.len() < 1u64 { fail bonnx_engine.Error.InvalidNode { what: "CategoryMapper needs input" } }
+    let input = value_lookup_required(session, env, node.inputs[0])?
+    let cats_i = bonnx_engine.attr_ints(node.attributes, "cats_int64s") ?? fail bonnx_engine.Error.InvalidAttribute { name: "cats_int64s" }
+    let cats_s_raw = bonnx_engine.attr_strings(node.attributes, "cats_strings") ?? fail bonnx_engine.Error.InvalidAttribute { name: "cats_strings" }
+    if cats_i.len() != cats_s_raw.len() { fail bonnx_engine.Error.InvalidAttribute { name: "cats_strings" } }
+    let cats_s: Vec<Vec<u8>> = Vec.with_capacity(cats_s_raw.len())
+    for s in cats_s_raw { cats_s.push(str_bytes(s)) }
+    match input {
+        .Strings(x) => {
+            let def = bonnx_engine.attr_int(node.attributes, "default_int64") ?? fail bonnx_engine.Error.InvalidAttribute { name: "default_int64" }
+            let out: Vec<i64> = Vec.with_capacity(x.data.len())
+            for i in 0..x.data.len() {
+                let mapped: i64 = def
+                let b = x.data[i].view_of()
+                for k in 0..cats_s.len() {
+                    if std.bytes.eq(cats_s[k].view_of(), b) { mapped = cats_i[k] }
+                }
+                out.push(mapped)
+            }
+            bonnx_engine.Value.Tensor(bonnx_core.Tensor.i64(x.shape.clone(), move out)?)
+        },
+        .Tensor(t) => {
+            let def = bonnx_engine.attr_string(node.attributes, "default_string") ?? fail bonnx_engine.Error.InvalidAttribute { name: "default_string" }
+            let def_b = str_bytes(def)
+            let vals = bonnx_engine.tensor_i64_values(t)?
+            let out: Vec<Vec<u8>> = Vec.with_capacity(vals.len())
+            for v in vals {
+                let mapped: Vec<u8> = def_b.clone()
+                for k in 0..cats_i.len() {
+                    if cats_i[k] == v { mapped = cats_s[k].clone() }
+                }
+                out.push(mapped)
+            }
+            bonnx_engine.Value.Strings(bonnx_engine.StringTensor.new(t.shape.clone(), move out)?)
+        },
+        _ => fail bonnx_engine.Error.InvalidNode { what: "CategoryMapper supports string or integer tensors" },
+    }
+}
+
+priv fn dict_entries_for_map(
+    move keys: Vec<bonnx_engine.Value>,
+    move values: Vec<bonnx_engine.Value>,
+    int_vocab: [i64],
+    str_vocab: [Vec<u8>],
+    use_int: bool,
+) -> Vec<(u64, bonnx_engine.Value)> fails { bonnx_engine.Error } {
+    if keys.len() != values.len() { fail bonnx_engine.Error.InvalidNode { what: "DictVectorizer map key/value length mismatch" } }
+    let out: Vec<(u64, bonnx_engine.Value)> = Vec.with_capacity(keys.len())
+    while keys.len() > 0u64 {
+        let key = vec_pop_value(mut keys)?
+        let val = vec_pop_value(mut values)?
+        let found: Option<u64> = .None
+        if use_int {
+            let k = value_key_i64(move key)?
+            for i in 0..int_vocab.len() {
+                if int_vocab[i] == k { found = .Some(i) }
+            }
+        } else {
+            let kb = value_key_string(move key)?
+            for i in 0..str_vocab.len() {
+                if std.bytes.eq(str_vocab[i].view_of(), kb.view_of()) { found = .Some(i) }
+            }
+        }
+        match found {
+            .Some(idx) => out.push((idx, move val)),
+            .None => fail bonnx_engine.Error.InvalidNode { what: "DictVectorizer key not in vocabulary" },
+        }
+    }
+    out
+}
+
+priv fn map_first_scalar_kind(move mv: bonnx_engine.Value) -> u64 {
+    match mv {
+        .Map { keys: _, values } => {
+            if values.len() == 0u64 { return 0u64 }
+            if values.get_view(0u64) is .Some(v) {
+                let owned = v.to_owned()
+                match owned {
+                    .Strings(_) => return 4u64,
+                    .Tensor(t) => {
+                        return match t.dtype() {
+                            .F64 => 2u64,
+                            .I64 => 3u64,
+                            .I32 => 3u64,
+                            _ => 1u64,
+                        }
+                    },
+                    _ => return 1u64,
+                }
+            }
+            0u64
+        },
+        _ => 0u64,
+    }
+}
+
+priv fn exec_dict_vectorizer(session: Session, node: bonnx_model.Node, env: EnvStack) -> bonnx_engine.Value fails { bonnx_engine.Error, bonnx_core.Error } {
+    if node.inputs.len() < 1u64 { fail bonnx_engine.Error.InvalidNode { what: "DictVectorizer needs input" } }
+    let input = value_lookup_required(session, env, node.inputs[0])?
+    let maps: Vec<bonnx_engine.Value> = Vec.new<bonnx_engine.Value>()
+    let is_sequence = false
+    match input {
+        .Map { keys, values } => {
+            maps.push(bonnx_engine.Value.Map { keys, values })
+        },
+        .Sequence(seq) => {
+            is_sequence = true
+            while seq.len() > 0u64 {
+                let m = vec_pop_value(mut seq)?
+                maps.push(m)
+            }
+            maps.reverse()
+        },
+        _ => fail bonnx_engine.Error.InvalidNode { what: "DictVectorizer expects a map or sequence of maps" },
+    }
+    let iv_opt = bonnx_engine.attr_ints(node.attributes, "int64_vocabulary")
+    let sv_opt = bonnx_engine.attr_strings(node.attributes, "string_vocabulary")
+    let use_int = iv_opt is .Some(_)
+    if use_int && sv_opt is .Some(_) { fail bonnx_engine.Error.InvalidAttribute { name: "string_vocabulary" } }
+    if !use_int && sv_opt is .None { fail bonnx_engine.Error.InvalidAttribute { name: "int64_vocabulary" } }
+    let int_vocab: Vec<i64> = if iv_opt is .Some(v) { v } else { Vec.new<i64>() }
+    let str_vocab: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    if sv_opt is .Some(ws) {
+        for w in ws { str_vocab.push(str_bytes(w)) }
+    }
+    let vocab_len: u64 = if use_int { int_vocab.len() } else { str_vocab.len() }
+    let rows: u64 = if is_sequence { maps.len() } else { 1u64 }
+    let kind: u64 = 0u64
+    for r in 0..maps.len() {
+        if kind == 0u64 {
+            if maps.get_view(r) is .Some(mv) {
+                let k = map_first_scalar_kind(mv.to_owned())
+                if k != 0u64 { kind = k }
+            }
+        }
+    }
+    let out_kind = if kind == 0u64 { 1u64 } else { kind }
+    let shape = if is_sequence { bonnx_core.Shape.of_2(rows, vocab_len) } else { bonnx_core.Shape.of_1(vocab_len) }
+    let total = rows * vocab_len
+    if out_kind == 4u64 {
+        let out: Vec<Vec<u8>> = Vec.with_capacity(total)
+        for _ in 0..total { out.push(Vec.new<u8>()) }
+        for r in 0..rows {
+            let mv = if maps.get_view(r) is .Some(v) { v.to_owned() } else { fail bonnx_engine.Error.InvalidNode { what: "DictVectorizer missing map" } }
+            let (keys, values) = match mv {
+                .Map { keys, values } => (keys, values),
+                _ => fail bonnx_engine.Error.InvalidNode { what: "DictVectorizer sequence element is not a map" },
+            }
+            let entries = dict_entries_for_map(move keys, move values, int_vocab.view_of(), str_vocab.view_of(), use_int)?
+            for e in move entries {
+                let idx = e.0
+                let val = e.1
+                out[r * vocab_len + idx] = value_string_bytes(move val)?
+            }
+        }
+        return bonnx_engine.Value.Strings(bonnx_engine.StringTensor.new(shape, move out)?)
+    }
+    if out_kind == 3u64 {
+        let out: Vec<i64> = Vec.filled(total, 0i64)
+        for r in 0..rows {
+            let mv = if maps.get_view(r) is .Some(v) { v.to_owned() } else { fail bonnx_engine.Error.InvalidNode { what: "DictVectorizer missing map" } }
+            let (keys, values) = match mv {
+                .Map { keys, values } => (keys, values),
+                _ => fail bonnx_engine.Error.InvalidNode { what: "DictVectorizer sequence element is not a map" },
+            }
+            let entries = dict_entries_for_map(move keys, move values, int_vocab.view_of(), str_vocab.view_of(), use_int)?
+            for e in move entries {
+                let idx = e.0
+                let val = e.1
+                out[r * vocab_len + idx] = value_number_i64(move val)?
+            }
+        }
+        return bonnx_engine.Value.Tensor(bonnx_core.Tensor.i64(shape, move out)?)
+    }
+    let out_f64: Vec<f64> = Vec.filled(total, 0.0f64)
+    for r in 0..rows {
+        let mv = if maps.get_view(r) is .Some(v) { v.to_owned() } else { fail bonnx_engine.Error.InvalidNode { what: "DictVectorizer missing map" } }
+        let (keys, values) = match mv {
+            .Map { keys, values } => (keys, values),
+            _ => fail bonnx_engine.Error.InvalidNode { what: "DictVectorizer sequence element is not a map" },
+        }
+        let entries = dict_entries_for_map(move keys, move values, int_vocab.view_of(), str_vocab.view_of(), use_int)?
+        for e in move entries {
+            let idx = e.0
+            let val = e.1
+            out_f64[r * vocab_len + idx] = value_number_f64(move val)?
+        }
+    }
+    if out_kind == 2u64 {
+        return bonnx_engine.Value.Tensor(bonnx_core.Tensor.f64(shape, move out_f64)?)
+    }
+    let out: Vec<f32> = Vec.with_capacity(total)
+    for v in out_f64 { out.push(v.to_f32()) }
+    bonnx_engine.Value.Tensor(bonnx_core.Tensor.f32(shape, move out)?)
+}
+
+priv fn exec_zip_map(session: Session, node: bonnx_model.Node, env: EnvStack) -> bonnx_engine.Value fails { bonnx_engine.Error, bonnx_core.Error } {
+    if node.inputs.len() < 1u64 { fail bonnx_engine.Error.InvalidNode { what: "ZipMap needs input" } }
+    let xt = bonnx_engine.Value.as_tensor(value_lookup_required(session, env, node.inputs[0])?)?
+    let vals = xt.f32_view() ?? fail bonnx_engine.Error.UnsupportedDType { dtype: xt.dtype().to_onnx() }
+    let dims = xt.shape.dims()
+    let rows: u64 = if dims.len() == 1u64 { 1u64 } else if dims.len() == 2u64 { dims[0] } else {
+        fail bonnx_engine.Error.InvalidNode { what: "ZipMap expects rank-1 or rank-2 input" }
+    }
+    let cols: u64 = if dims.len() == 1u64 { dims[0] } else { dims[1] }
+    let labels_i_opt = bonnx_engine.attr_ints(node.attributes, "classlabels_int64s")
+    let labels_s_opt = bonnx_engine.attr_strings(node.attributes, "classlabels_strings")
+    let use_strings = labels_s_opt is .Some(_)
+    if use_strings && labels_i_opt is .Some(_) { fail bonnx_engine.Error.InvalidAttribute { name: "classlabels_int64s" } }
+    if !use_strings && labels_i_opt is .None { fail bonnx_engine.Error.InvalidAttribute { name: "classlabels_int64s" } }
+    let labels_i: Vec<i64> = if labels_i_opt is .Some(v) { v } else { Vec.new<i64>() }
+    let labels_s: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    if labels_s_opt is .Some(ws) { for w in ws { labels_s.push(str_bytes(w)) } }
+    let nlabels = if use_strings { labels_s.len() } else { labels_i.len() }
+    if cols != nlabels { fail bonnx_engine.Error.InvalidNode { what: "ZipMap columns must match class label count" } }
+    let seq: Vec<bonnx_engine.Value> = Vec.with_capacity(rows)
+    for r in 0..rows {
+        let keys: Vec<bonnx_engine.Value> = Vec.with_capacity(nlabels)
+        let values: Vec<bonnx_engine.Value> = Vec.with_capacity(nlabels)
+        for c in 0..nlabels {
+            if use_strings {
+                let key_st = bonnx_engine.StringTensor.scalar(labels_s[c].view_of())
+                keys.push(bonnx_engine.Value.Strings(key_st))
+            } else {
+                keys.push(bonnx_engine.Value.Tensor(bonnx_core.Tensor.i64(bonnx_core.Shape.scalar(), [labels_i[c]])?))
+            }
+            values.push(bonnx_engine.Value.Tensor(bonnx_core.Tensor.f32(bonnx_core.Shape.scalar(), [vals[r * cols + c]])?))
+        }
+        seq.push(bonnx_engine.Value.Map { keys, values })
+    }
+    bonnx_engine.Value.Sequence(seq)
+}
+
+priv fn onnx_tensor_strings(raw: bonnx_model.Tensor) -> Option<Vec<Vec<u8>>> {
+    if raw.data_type != 8i32 { return Option.None }
+    let out: Vec<Vec<u8>> = Vec.with_capacity(raw.string_data.len())
+    for s in raw.string_data { out.push(s.clone()) }
+    Option.Some(out)
+}
+
+priv fn onnx_tensor_i64s(raw: bonnx_model.Tensor) -> Vec<i64> fails { bonnx_engine.Error, bonnx_core.Error } {
+    if raw.int64_data.len() > 0u64 {
+        let out: Vec<i64> = Vec.with_capacity(raw.int64_data.len())
+        for v in raw.int64_data { out.push(v) }
+        return out
+    }
+    if raw.int32_data.len() > 0u64 {
+        let out: Vec<i64> = Vec.with_capacity(raw.int32_data.len())
+        for v in raw.int32_data { out.push(v.to_i64()) }
+        return out
+    }
+    if raw.raw_data.len() > 0u64 {
+        let t = bonnx_engine.convert_tensor(raw)?
+        let out: Vec<i64> = Vec.with_capacity(t.numel())
+        match t.dtype() {
+            .I64 => { for v in t.i64_view() ?? [] { out.push(v) } },
+            .I32 => { for v in t.i32_view() ?? [] { out.push(v.to_i64()) } },
+            .I8 => { for v in t.i8_view() ?? [] { out.push(v.to_i64()) } },
+            .U8 => { for v in t.u8_view() ?? [] { out.push(v.to_i64()) } },
+            _ => fail bonnx_engine.Error.UnsupportedDType { dtype: t.dtype().to_onnx() },
+        }
+        return out
+    }
+    let out: Vec<i64> = Vec.new<i64>()
+    out
+}
+
+priv fn onnx_tensor_f32s(raw: bonnx_model.Tensor) -> Vec<f32> fails { bonnx_engine.Error, bonnx_core.Error } {
+    if raw.float_data.len() > 0u64 {
+        let out: Vec<f32> = Vec.with_capacity(raw.float_data.len())
+        for v in raw.float_data { out.push(v) }
+        return out
+    }
+    if raw.int32_data.len() > 0u64 {
+        let out: Vec<f32> = Vec.with_capacity(raw.int32_data.len())
+        for v in raw.int32_data { out.push(v.to_f32()) }
+        return out
+    }
+    if raw.raw_data.len() > 0u64 {
+        let t = bonnx_engine.convert_tensor(raw)?
+        let out: Vec<f32> = Vec.with_capacity(t.numel())
+        match t.dtype() {
+            .F32 => { for v in t.f32_view() ?? [] { out.push(v) } },
+            .F64 => { for v in t.f64_view() ?? [] { out.push(v.to_f32()) } },
+            .I64 => { for v in t.i64_view() ?? [] { out.push(v.to_f32()) } },
+            .I32 => { for v in t.i32_view() ?? [] { out.push(v.to_f32()) } },
+            _ => fail bonnx_engine.Error.UnsupportedDType { dtype: t.dtype().to_onnx() },
+        }
+        return out
+    }
+    let out: Vec<f32> = Vec.new<f32>()
+    out
+}
+
+priv fn exec_label_encoder(session: Session, node: bonnx_model.Node, env: EnvStack) -> bonnx_engine.Value fails { bonnx_engine.Error, bonnx_core.Error } {
+    if node.inputs.len() < 1u64 { fail bonnx_engine.Error.InvalidNode { what: "LabelEncoder needs input" } }
+    let input = value_lookup_required(session, env, node.inputs[0])?
+    match input {
+        .Strings(xs) => {
+            let keys: Vec<Vec<u8>> = if bonnx_engine.attr_strings(node.attributes, "keys_strings") is .Some(ks) {
+                let v: Vec<Vec<u8>> = Vec.with_capacity(ks.len())
+                for s in ks { v.push(str_bytes(s)) }
+                v
+            } else if bonnx_engine.attr_tensor(node.attributes, "keys_tensor") is .Some(raw) {
+                onnx_tensor_strings(raw) ?? fail bonnx_engine.Error.InvalidAttribute { name: "keys_tensor" }
+            } else {
+                fail bonnx_engine.Error.InvalidAttribute { name: "keys_strings" }
+            }
+            // Values may be strings, int64/int16, or floats.
+            let vals_s_opt = bonnx_engine.attr_strings(node.attributes, "values_strings")
+            let vals_t_opt = bonnx_engine.attr_tensor(node.attributes, "values_tensor")
+            let vals_i_opt = bonnx_engine.attr_ints(node.attributes, "values_int64s")
+            let vals_f_opt = bonnx_engine.attr_floats(node.attributes, "values_floats")
+            let use_strings = vals_s_opt is .Some(_)
+                || (vals_t_opt is .Some(rt) && rt.data_type == 8i32)
+            if use_strings {
+                let vals: Vec<Vec<u8>> = if vals_s_opt is .Some(vs) {
+                    let v: Vec<Vec<u8>> = Vec.with_capacity(vs.len())
+                    for s in vs { v.push(str_bytes(s)) }
+                    v
+                } else if vals_t_opt is .Some(rt) {
+                    onnx_tensor_strings(rt) ?? fail bonnx_engine.Error.InvalidAttribute { name: "values_tensor" }
+                } else { Vec.new<Vec<u8>>() }
+                let def: Vec<u8> = if bonnx_engine.attr_string(node.attributes, "default_string") is .Some(ds) {
+                    str_bytes(ds)
+                } else if bonnx_engine.attr_tensor(node.attributes, "default_tensor") is .Some(dt) {
+                    if onnx_tensor_strings(dt) is .Some(dv) && dv.len() > 0u64 { dv[0].clone() } else { Vec.new<u8>() }
+                } else { str_bytes("_Unused") }
+                let out: Vec<Vec<u8>> = Vec.with_capacity(xs.data.len())
+                for i in 0..xs.data.len() {
+                    let mapped = def.clone()
+                    let b = xs.data[i].view_of()
+                    for k in 0..keys.len() {
+                        if std.bytes.eq(keys[k].view_of(), b) && k < vals.len() { mapped = vals[k].clone() }
+                    }
+                    out.push(mapped)
+                }
+                return bonnx_engine.Value.Strings(bonnx_engine.StringTensor.new(xs.shape.clone(), move out)?)
+            }
+            let use_float = vals_f_opt is .Some(_)
+                || (vals_t_opt is .Some(rt) && (rt.data_type == 1i32 || rt.data_type == 11i32))
+            if use_float {
+                let vals_f: Vec<f32> = if vals_f_opt is .Some(vf) {
+                    vf
+                } else if vals_t_opt is .Some(rt) {
+                    onnx_tensor_f32s(rt)?
+                } else { Vec.new<f32>() }
+                let def_f: f32 = if bonnx_engine.attr_float(node.attributes, "default_float") is .Some(df) {
+                    df
+                } else if bonnx_engine.attr_tensor(node.attributes, "default_tensor") is .Some(dt) {
+                    let dv = onnx_tensor_f32s(dt)?
+                    if dv.len() > 0u64 { dv[0] } else { 0.0f32 }
+                } else { 0.0f32 }
+                let out: Vec<f32> = Vec.with_capacity(xs.data.len())
+                for i in 0..xs.data.len() {
+                    let mapped = def_f
+                    let b = xs.data[i].view_of()
+                    for k in 0..keys.len() {
+                        if std.bytes.eq(keys[k].view_of(), b) && k < vals_f.len() { mapped = vals_f[k] }
+                    }
+                    out.push(mapped)
+                }
+                return bonnx_engine.Value.Tensor(bonnx_core.Tensor.f32(xs.shape.clone(), move out)?)
+            }
+            let vals_i: Vec<i64> = if vals_i_opt is .Some(vi) {
+                vi
+            } else if vals_t_opt is .Some(rt) {
+                onnx_tensor_i64s(rt)?
+            } else { Vec.new<i64>() }
+            let def_i: i64 = if bonnx_engine.attr_int(node.attributes, "default_int64") is .Some(di) {
+                di
+            } else if bonnx_engine.attr_tensor(node.attributes, "default_tensor") is .Some(dt) {
+                let dv = onnx_tensor_i64s(dt)?
+                if dv.len() > 0u64 { dv[0] } else { -1i64 }
+            } else { -1i64 }
+            let out: Vec<i64> = Vec.with_capacity(xs.data.len())
+            for i in 0..xs.data.len() {
+                let mapped = def_i
+                let b = xs.data[i].view_of()
+                for k in 0..keys.len() {
+                    if std.bytes.eq(keys[k].view_of(), b) && k < vals_i.len() { mapped = vals_i[k] }
+                }
+                out.push(mapped)
+            }
+            bonnx_engine.Value.Tensor(bonnx_core.Tensor.i64(xs.shape.clone(), move out)?)
+        },
+        .Tensor(t) => {
+            let keys_i = bonnx_engine.attr_ints(node.attributes, "keys_int64s")
+            let keys_f = bonnx_engine.attr_floats(node.attributes, "keys_floats")
+            let vals_i = bonnx_engine.attr_ints(node.attributes, "values_int64s")
+            let vals_f = bonnx_engine.attr_floats(node.attributes, "values_floats")
+            if bonnx_engine.attr_strings(node.attributes, "keys_strings") is .Some(_) || bonnx_engine.attr_strings(node.attributes, "values_strings") is .Some(_) {
+                fail bonnx_engine.Error.UnsupportedLayout { what: "LabelEncoder tensor input with string attributes is unsupported" }
+            }
+            let default_i = bonnx_engine.attr_int(node.attributes, "default_int64") ?? -1i64
+            let default_f = bonnx_engine.attr_float(node.attributes, "default_float") ?? 0.0f32
+            let y = label_encoder_tensor(t, keys_i, keys_f, vals_i, vals_f, default_i, default_f)?
+            bonnx_engine.Value.Tensor(y)
+        },
+        _ => fail bonnx_engine.Error.InvalidNode { what: "LabelEncoder expects string or tensor input" },
+    }
+}
+
+priv fn exec_value_node(
+    session: Session,
+    node: bonnx_model.Node,
+    mut env: EnvStack,
+) needs { bonnx_engine.Compute } fails { bonnx_engine.Error, bonnx_core.Error } {
+    let op = node.op_type
+    if op == "Optional" {
+        let v = exec_optional(session, node, env)?
+        if node.outputs.len() > 0u64 { value_store(mut env, node.outputs[0], move v) }
+    } else if op == "OptionalGetElement" {
+        let v = exec_optional_get_element(session, node, env)?
+        if node.outputs.len() > 0u64 { value_store(mut env, node.outputs[0], move v) }
+    } else if op == "OptionalHasElement" {
+        let t = exec_optional_has_element(session, node, env)?
+        if node.outputs.len() > 0u64 { value_store(mut env, node.outputs[0], bonnx_engine.Value.Tensor(move t)) }
+    } else if op == "SequenceConstruct" {
+        let v = exec_sequence_construct(session, node, env)?
+        if node.outputs.len() > 0u64 { value_store(mut env, node.outputs[0], move v) }
+    } else if op == "SequenceEmpty" {
+        if node.outputs.len() > 0u64 { value_store(mut env, node.outputs[0], bonnx_engine.Value.Sequence(Vec.new<bonnx_engine.Value>())) }
+    } else if op == "SequenceAt" {
+        let v = exec_sequence_at(session, node, env)?
+        if node.outputs.len() > 0u64 { value_store(mut env, node.outputs[0], move v) }
+    } else if op == "SequenceInsert" {
+        let v = exec_sequence_insert(session, node, env)?
+        if node.outputs.len() > 0u64 { value_store(mut env, node.outputs[0], move v) }
+    } else if op == "SequenceErase" {
+        let v = exec_sequence_erase(session, node, env)?
+        if node.outputs.len() > 0u64 { value_store(mut env, node.outputs[0], move v) }
+    } else if op == "SequenceLength" {
+        if node.inputs.len() < 1u64 { fail bonnx_engine.Error.InvalidNode { what: "SequenceLength needs input" } }
+        let seq = bonnx_engine.Value.as_sequence(value_lookup_required(session, env, node.inputs[0])?)?
+        let len_t = bonnx_core.Tensor.i64(bonnx_core.Shape.scalar(), [seq.len().to_i64()])?
+        if node.outputs.len() > 0u64 { value_store(mut env, node.outputs[0], bonnx_engine.Value.Tensor(move len_t)) }
+    } else if op == "SequenceMap" {
+        let results = exec_sequence_map(session, node, mut env)?
+        if results.len() > node.outputs.len() { fail bonnx_engine.Error.InvalidNode { what: "SequenceMap output count mismatch" } }
+        let ri = results.len()
+        while ri > 0u64 {
+            ri -= 1u64
+            let v = results.pop() ?? fail bonnx_engine.Error.InvalidNode { what: "SequenceMap output drain failed" }
+            if ri < node.outputs.len() { value_store(mut env, node.outputs[ri], move v) }
+        }
+    } else if op == "SplitToSequence" {
+        let v = exec_split_to_sequence(session, node, env)?
+        if node.outputs.len() > 0u64 { value_store(mut env, node.outputs[0], move v) }
+    } else if op == "ConcatFromSequence" {
+        let t = exec_concat_from_sequence(session, node, env)?
+        if node.outputs.len() > 0u64 { value_store(mut env, node.outputs[0], bonnx_engine.Value.Tensor(move t)) }
+    } else if op == "StringConcat" {
+        let y = exec_string_concat(session, node, env)?
+        if node.outputs.len() > 0u64 { value_store(mut env, node.outputs[0], bonnx_engine.Value.Strings(y)) }
+    } else if op == "StringSplit" {
+        let (y, z) = exec_string_split(session, node, env)?
+        if node.outputs.len() > 0u64 { value_store(mut env, node.outputs[0], bonnx_engine.Value.Strings(y)) }
+        if node.outputs.len() > 1u64 { value_store(mut env, node.outputs[1], bonnx_engine.Value.Tensor(move z)) }
+    } else if op == "StringNormalizer" {
+        let y = exec_string_normalizer(session, node, env)?
+        if node.outputs.len() > 0u64 { value_store(mut env, node.outputs[0], bonnx_engine.Value.Strings(y)) }
+    } else if op == "RegexFullMatch" {
+        let y = exec_regex_full_match(session, node, env)?
+        if node.outputs.len() > 0u64 { value_store(mut env, node.outputs[0], bonnx_engine.Value.Tensor(move y)) }
+    } else if op == "TfIdfVectorizer" {
+        let y = exec_tfidf_vectorizer(session, node, env)?
+        if node.outputs.len() > 0u64 { value_store(mut env, node.outputs[0], bonnx_engine.Value.Tensor(move y)) }
+    } else if op == "CastMap" {
+        let y = exec_cast_map(session, node, env)?
+        if node.outputs.len() > 0u64 { value_store(mut env, node.outputs[0], move y) }
+    } else if op == "CategoryMapper" {
+        let y = exec_category_mapper(session, node, env)?
+        if node.outputs.len() > 0u64 { value_store(mut env, node.outputs[0], move y) }
+    } else if op == "DictVectorizer" {
+        let y = exec_dict_vectorizer(session, node, env)?
+        if node.outputs.len() > 0u64 { value_store(mut env, node.outputs[0], move y) }
+    } else if op == "ZipMap" {
+        let y = exec_zip_map(session, node, env)?
+        if node.outputs.len() > 0u64 { value_store(mut env, node.outputs[0], move y) }
+    } else if op == "LabelEncoder" {
+        let y = exec_label_encoder(session, node, env)?
+        if node.outputs.len() > 0u64 { value_store(mut env, node.outputs[0], move y) }
+    } else if op == "Identity" {
+        if node.inputs.len() < 1u64 { fail bonnx_engine.Error.InvalidNode { what: "Identity needs input" } }
+        let y = value_lookup_required(session, env, node.inputs[0])?
+        if node.outputs.len() > 0u64 { value_store(mut env, node.outputs[0], move y) }
+    } else {
+        fail bonnx_engine.Error.UnsupportedOp { op: op.clone() }
+    }
+}

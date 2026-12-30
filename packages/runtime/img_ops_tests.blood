@@ -1,0 +1,389 @@
+namespace bonnx_runtime
+
+test "ConvTranspose 2-D stride, padding and bias" {
+    let x = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.new([1u64, 1u64, 2u64, 2u64]),
+        [1.0f32, 1.0, 1.0, 1.0],
+    )?
+    let w = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.new([1u64, 1u64, 2u64, 2u64]),
+        [1.0f32, 1.0, 1.0, 1.0],
+    )?
+    let y = conv_transpose2d_tensor(x, w, Option.None, Option.None, Option.None, Option.None, Option.None, Option.None, 1u64, "NOTSET")?
+    assert y.shape == bonnx_core.Shape.new([1u64, 1u64, 3u64, 3u64])
+    assert y.f32_view() == Option.Some([1.0f32, 2.0, 1.0, 2.0, 4.0, 2.0, 1.0, 2.0, 1.0])
+    let bias = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(1u64), [0.5f32])?
+    let yb = conv_transpose2d_tensor(x, w, Option.Some(bias), Option.Some([2i64, 2i64]), Option.None, Option.None, Option.None, Option.None, 1u64, "NOTSET")?
+    assert yb.shape == bonnx_core.Shape.new([1u64, 1u64, 4u64, 4u64])
+    assert yb.f32_view() == Option.Some([1.5f32, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5])
+}
+
+test "LpPool and MaxUnpool" {
+    let x = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.new([1u64, 1u64, 2u64, 2u64]),
+        [1.0f32, 2.0, 3.0, 4.0],
+    )?
+    let lp2 = lp_pool_tensor(x, [2i64, 2i64], [1i64, 1i64], [0i64, 0i64, 0i64, 0i64], [1i64, 1i64], 2i64, "NOTSET")?
+    assert lp2.shape == bonnx_core.Shape.new([1u64, 1u64, 1u64, 1u64])
+    let lv = lp2.f32_view() ?? []
+    assert std.f32.abs(lv[0] - std.f32.sqrt(30.0f32)) < 0.00001f32
+    let lp1 = lp_pool_tensor(x, [1i64, 2i64], [1i64, 1i64], [0i64, 0i64, 0i64, 0i64], [1i64, 1i64], 1i64, "NOTSET")?
+    assert lp1.shape == bonnx_core.Shape.new([1u64, 1u64, 2u64, 1u64])
+    assert lp1.f32_view() == Option.Some([3.0f32, 7.0])
+
+    let unpool_x = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.new([1u64, 1u64, 2u64, 2u64]),
+        [10.0f32, 20.0, 30.0, 40.0],
+    )?
+    let idx = bonnx_core.Tensor.i64(
+        bonnx_core.Shape.new([1u64, 1u64, 2u64, 2u64]),
+        [3i64, 0, 1, 2],
+    )?
+    let os = bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(4u64), [1i64, 1, 2, 2])?
+    let unpooled = max_unpool_tensor(unpool_x, idx, Option.Some(os), [1i64, 1i64], [0i64, 0i64, 0i64, 0i64], [1i64, 1i64])?
+    assert unpooled.f32_view() == Option.Some([20.0f32, 30.0, 40.0, 10.0])
+}
+
+test "Resize nearest/linear and Upsample" {
+    let x = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.of_2(2u64, 2u64),
+        [1.0f32, 2.0, 3.0, 4.0],
+    )?
+    let scales = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(2u64), [2.0f32, 2.0])?
+    let nearest_opts = ResizeOptions {
+        mode: "nearest",
+        coordinate_transformation_mode: "asymmetric",
+        nearest_mode: "floor",
+        extrapolation_value: 0.0f32,
+        keep_aspect_ratio_policy: "stretch",
+        antialias: false,
+    }
+    let n = resize_tensor(x, Option.Some(scales.clone()), Option.None, Option.None, nearest_opts)?
+    assert n.shape == bonnx_core.Shape.of_2(4u64, 4u64)
+    assert n.f32_view() == Option.Some([
+        1.0f32, 1.0, 2.0, 2.0,
+        1.0f32, 1.0, 2.0, 2.0,
+        3.0f32, 3.0, 4.0, 4.0,
+        3.0f32, 3.0, 4.0, 4.0,
+    ])
+    let up = upsample_tensor(x, scales, "nearest")?
+    assert up.f32_view() == n.f32_view()
+
+    let sizes = bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(2u64), [4i64, 4])?
+    let linear_opts = ResizeOptions {
+        mode: "linear",
+        coordinate_transformation_mode: "half_pixel",
+        nearest_mode: "round_prefer_floor",
+        extrapolation_value: 0.0f32,
+        keep_aspect_ratio_policy: "stretch",
+        antialias: false,
+    }
+    let lin = resize_tensor(x, Option.None, Option.Some(sizes), Option.None, linear_opts)?
+    let lv = lin.f32_view() ?? []
+    let expected: [f32; 16] = [
+        1.0f32, 1.25, 1.75, 2.0,
+        1.5f32, 1.75, 2.25, 2.5,
+        2.5f32, 2.75, 3.25, 3.5,
+        3.0f32, 3.25, 3.75, 4.0,
+    ]
+    for i in 0..16u64 { assert std.f32.abs(lv[i] - expected[i]) < 0.00001f32 }
+}
+
+test "session dispatches Resize, ConvTranspose and SoftmaxCrossEntropyLoss" {
+    let model = bonnx_model.Model {
+        ir_version: 8i64,
+        graph: bonnx_model.Graph {
+            name: "img_loss",
+            initializers: [
+                bonnx_model.Tensor { name: "scales", dims: [2i64], data_type: 1i32, float_data: [2.0f32, 2.0] },
+                bonnx_model.Tensor { name: "labels", dims: [2i64], data_type: 7i32, int64_data: [0i64, 1] },
+            ],
+            nodes: [
+                bonnx_model.Node {
+                    op_type: "Resize",
+                    inputs: ["x", "", "scales"],
+                    outputs: ["r"],
+                    attributes: [
+                        bonnx_model.Attribute { name: "mode", attr_type: 3, s: Option.Some([110u8, 101, 97, 114, 101, 115, 116]) },
+                        bonnx_model.Attribute { name: "coordinate_transformation_mode", attr_type: 3, s: Option.Some([97u8, 115, 121, 109, 109, 101, 116, 114, 105, 99]) },
+                        bonnx_model.Attribute { name: "nearest_mode", attr_type: 3, s: Option.Some([102u8, 108, 111, 111, 114]) },
+                    ],
+                },
+                bonnx_model.Node {
+                    op_type: "SoftmaxCrossEntropyLoss",
+                    inputs: ["scores", "labels"],
+                    outputs: ["loss"],
+                    attributes: [
+                        bonnx_model.Attribute { name: "reduction", attr_type: 3, s: Option.Some([109u8, 101, 97, 110]) },
+                    ],
+                },
+            ],
+            inputs: [
+                bonnx_model.ValueInfo { name: "x" },
+                bonnx_model.ValueInfo { name: "scores" },
+            ],
+            outputs: [
+                bonnx_model.ValueInfo { name: "r" },
+                bonnx_model.ValueInfo { name: "loss" },
+            ],
+        },
+        opsets: [bonnx_model.OpsetImport { domain: "", version: 19i64 }],
+    }
+    let session = Session.load(model)?
+    let inputs: Map<str, bonnx_core.Tensor> = Map.new<str, bonnx_core.Tensor>()
+    inputs.insert("x", bonnx_core.Tensor.f32(bonnx_core.Shape.of_2(2u64, 2u64), [1.0f32, 2.0, 3.0, 4.0])?)
+    inputs.insert("scores", bonnx_core.Tensor.f32(bonnx_core.Shape.of_2(2u64, 2u64), [0.0f32, 0.0, 0.0, 0.0])?)
+    let outputs = provide { bonnx_engine.Compute.Cpu } { session.run(inputs)? }
+    assert outputs.get_str("r")?.shape == bonnx_core.Shape.of_2(4u64, 4u64)
+    let loss = outputs.get_str("loss")?.f32_view() ?? []
+    assert std.f32.abs(loss[0] - std.f32.ln(2.0f32)) < 0.00001f32
+}
+
+test "Resize cubic, antialias, aspect policy and tf_crop match ONNX reference" {
+    let data = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.new([1u64, 1u64, 4u64, 4u64]),
+        [
+            1.0f32, 2.0, 3.0, 4.0,
+            5.0f32, 6.0, 7.0, 8.0,
+            9.0f32, 10.0, 11.0, 12.0,
+            13.0f32, 14.0, 15.0, 16.0,
+        ],
+    )?
+    // Cubic upsampling with scales [1,1,2,2].
+    let scales_up = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(4u64), [1.0f32, 1.0, 2.0, 2.0])?
+    let cubic_opts = ResizeOptions {
+        mode: "cubic",
+        coordinate_transformation_mode: "half_pixel",
+        nearest_mode: "round_prefer_floor",
+        extrapolation_value: 0.0f32,
+        keep_aspect_ratio_policy: "stretch",
+        antialias: false,
+    }
+    let cub = resize_tensor(data, Option.Some(scales_up), Option.None, Option.None, cubic_opts)?
+    assert cub.shape == bonnx_core.Shape.new([1u64, 1u64, 8u64, 8u64])
+    let cv = cub.f32_view() ?? []
+    let row0: [f32; 8] = [0.47265625f32, 0.76953125, 1.24609375, 1.875, 2.28125, 2.91015625, 3.38671875, 3.68359375]
+    for i in 0..8u64 { assert std.f32.abs(cv[i] - row0[i]) < 0.0001f32 }
+
+    // Cubic antialias downsampling and exclude_outside/cubic_coeff_a.
+    let scales_down = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(4u64), [1.0f32, 1.0, 0.6, 0.6])?
+    let ca_opts = ResizeOptions {
+        mode: "cubic",
+        coordinate_transformation_mode: "half_pixel",
+        nearest_mode: "round_prefer_floor",
+        extrapolation_value: 0.0f32,
+        keep_aspect_ratio_policy: "stretch",
+        antialias: true,
+    }
+    let ca = resize_tensor(data, Option.Some(scales_down.clone()), Option.None, Option.None, ca_opts)?
+    let cav = ca.f32_view() ?? []
+    assert ca.shape == bonnx_core.Shape.new([1u64, 1u64, 2u64, 2u64])
+    assert std.f32.abs(cav[0] - 2.5180721f32) < 0.001f32
+    assert std.f32.abs(cav[3] - 11.357142f32) < 0.001f32
+    let scales_down08 = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(4u64), [1.0f32, 1.0, 0.8, 0.8])?
+    let ex_opts = ResizeOptions {
+        mode: "cubic",
+        coordinate_transformation_mode: "half_pixel",
+        nearest_mode: "round_prefer_floor",
+        extrapolation_value: 0.0f32,
+        keep_aspect_ratio_policy: "stretch",
+        antialias: false,
+        cubic_coeff_a: -0.5f32,
+        exclude_outside: true,
+    }
+    let ex = resize_tensor(data, Option.Some(scales_down08), Option.None, Option.None, ex_opts)?
+    let exv = ex.f32_view() ?? []
+    assert ex.shape == bonnx_core.Shape.new([1u64, 1u64, 3u64, 3u64])
+    assert std.f32.abs(exv[0] - 1.36812675f32) < 0.001f32
+    assert std.f32.abs(exv[8] - 14.59417652f32) < 0.001f32
+
+    // Linear antialias downsampling with scale 0.6.
+    let aa_opts = ResizeOptions {
+        mode: "linear",
+        coordinate_transformation_mode: "half_pixel",
+        nearest_mode: "round_prefer_floor",
+        extrapolation_value: 0.0f32,
+        keep_aspect_ratio_policy: "stretch",
+        antialias: true,
+    }
+    let aa = resize_tensor(data, Option.Some(scales_down), Option.None, Option.None, aa_opts)?
+    assert aa.shape == bonnx_core.Shape.new([1u64, 1u64, 2u64, 2u64])
+    assert aa.f32_view() == Option.Some([2.875f32, 4.5, 9.375, 11.0])
+
+    // tf_crop_and_resize with ROI and explicit 3x3 sizes.
+    let roi = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(8u64), [0.0f32, 0.0, 0.4, 0.6, 1.0, 1.0, 0.6, 0.8])?
+    let sizes = bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(4u64), [1i64, 1, 3, 3])?
+    let crop_opts = ResizeOptions {
+        mode: "linear",
+        coordinate_transformation_mode: "tf_crop_and_resize",
+        nearest_mode: "round_prefer_floor",
+        extrapolation_value: 0.0f32,
+        keep_aspect_ratio_policy: "stretch",
+        antialias: false,
+    }
+    let cropped = resize_tensor_with_roi(data, Option.Some(roi), Option.None, Option.Some(sizes), Option.None, crop_opts)?
+    assert cropped.shape == bonnx_core.Shape.new([1u64, 1u64, 3u64, 3u64])
+    let crv = cropped.f32_view() ?? []
+    let expected_crop: [f32; 9] = [7.6f32, 7.9, 8.2, 8.8, 9.1, 9.4, 10.0, 10.3, 10.6]
+    for i in 0..9u64 { assert std.f32.abs(crv[i] - expected_crop[i]) < 0.001f32 }
+
+    // Aspect-ratio policies on axes [2,3]: sizes [7,8] -> 7x7 (not_larger) or 8x8 (not_smaller).
+    let sizes2 = bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(2u64), [7i64, 8])?
+    let small_opts = ResizeOptions {
+        mode: "nearest",
+        coordinate_transformation_mode: "half_pixel",
+        nearest_mode: "round_prefer_floor",
+        extrapolation_value: 0.0f32,
+        keep_aspect_ratio_policy: "not_larger",
+        antialias: false,
+    }
+    let small = resize_tensor(data, Option.None, Option.Some(sizes2.clone()), Option.Some([2i64, 3]), small_opts)?
+    assert small.shape == bonnx_core.Shape.new([1u64, 1u64, 7u64, 7u64])
+    let large_opts = ResizeOptions {
+        mode: "nearest",
+        coordinate_transformation_mode: "half_pixel",
+        nearest_mode: "round_prefer_floor",
+        extrapolation_value: 0.0f32,
+        keep_aspect_ratio_policy: "not_smaller",
+        antialias: false,
+    }
+    let large = resize_tensor(data, Option.None, Option.Some(sizes2), Option.Some([2i64, 3]), large_opts)?
+    assert large.shape == bonnx_core.Shape.new([1u64, 1u64, 8u64, 8u64])
+}
+
+test "conv_transpose 3-D NCDHW computes expected output and bias" {
+    let x = bonnx_core.Tensor.f32(bonnx_core.Shape.new([1u64, 1u64, 2u64, 1u64, 1u64]), [1.0f32, 2.0f32])?
+    let w = bonnx_core.Tensor.f32(bonnx_core.Shape.new([1u64, 1u64, 2u64, 1u64, 1u64]), [3.0f32, 4.0f32])?
+    let b = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(1u64), [0.5f32])?
+    // d_in=2, k=2, stride=1 -> d_out=3: [1*3, 1*4 + 2*3, 2*4] + 0.5 = [3.5, 10.5, 8.5]
+    let y = conv_transpose2d_tensor(
+        x, w, Option.Some(b),
+        Option.Some([1i64, 1i64, 1i64]),
+        Option.None,
+        Option.None,
+        Option.None,
+        Option.None,
+        1u64,
+        "NOTSET",
+    )?
+    assert y.shape.dims() == [1u64, 1u64, 3u64, 1u64, 1u64]
+    assert y.f32_view() == Option.Some([3.5f32, 10.5f32, 8.5f32])
+}
+
+test "ConvTranspose 1-D fast path matches reference with stride padding bias and batch" {
+    // x: [2, 1, 3], w: [1, 1, 2], stride=2, pads=[1, 1], output_padding=[0, 1]
+    let x = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.new([2u64, 1u64, 3u64]),
+        [1.0f32, 2.0, 3.0, -1.0f32, 0.5, 2.0],
+    )?
+    let w = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.new([1u64, 1u64, 2u64]),
+        [1.0f32, -2.0f32],
+    )?
+    let b = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(1u64), [0.5f32])?
+    let y = conv_transpose2d_tensor(
+        x, w, Option.Some(b),
+        Option.Some([2i64]),
+        Option.Some([1i64, 1i64]),
+        Option.None,
+        Option.Some([1i64]),
+        Option.None,
+        1u64,
+        "NOTSET",
+    )?
+    assert y.shape.dims() == [2u64, 1u64, 5u64]
+    // ow = (3-1)*2 - 1 - 1 + 2 + 1 = 5
+    // batch0 raw: ix0 -> ox0=-2; ix1 -> ox1=1:2, ox2=-4; ix2 -> ox3=3, ox4=-6
+    //   + bias 0.5 => [-1.5, 2.5, -3.5, 3.5, -5.5]
+    // batch1 raw: [-1,0.5,2] => ox0=2, ox1=0.5, ox2=-1, ox3=2, ox4=-4
+    //   + bias 0.5 => [2.5, 1.0, -0.5, 2.5, -3.5]
+    let expected: [f32; 10] = [-1.5f32, 2.5, -3.5, 3.5, -5.5, 2.5f32, 1.0, -0.5, 2.5, -3.5]
+    let yv = y.f32_view() ?? []
+    for i in 0..10u64 { assert std.f32.abs(yv[i] - expected[i]) < 0.00001f32 }
+
+    // Rank-4 equivalent: [2, 1, 1, 3] with strides [1, 2], pads [0, 1, 0, 1].
+    let x4 = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.new([2u64, 1u64, 1u64, 3u64]),
+        [1.0f32, 2.0, 3.0, -1.0f32, 0.5, 2.0],
+    )?
+    let w4 = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.new([1u64, 1u64, 1u64, 2u64]),
+        [1.0f32, -2.0f32],
+    )?
+    let y4 = conv_transpose2d_tensor(
+        x4, w4, Option.Some(b),
+        Option.Some([1i64, 2i64]),
+        Option.Some([0i64, 1i64, 0i64, 1i64]),
+        Option.None,
+        Option.Some([0i64, 1i64]),
+        Option.None,
+        1u64,
+        "NOTSET",
+    )?
+    assert y4.shape.dims() == [2u64, 1u64, 1u64, 5u64]
+    let y4v = y4.f32_view() ?? []
+    for i in 0..10u64 { assert std.f32.abs(y4v[i] - expected[i]) < 0.00001f32 }
+}
+
+test "ConvTranspose 1-D fast path matches reference with groups dilation and long tails" {
+    // n=1, cin=4 (2 groups of 2), cout=4 (2 per group), lin=19, kw=3, dw=2, sw=1, pad=2.
+    let n: u64 = 1u64
+    let cin: u64 = 4u64
+    let cout: u64 = 4u64
+    let group: u64 = 2u64
+    let lin: u64 = 19u64
+    let kw: u64 = 3u64
+    let dw: u64 = 2u64
+    let sw: u64 = 1u64
+    let p1: i64 = 2i64
+    let ow: u64 = (lin - 1u64) * sw + (kw - 1u64) * dw + 1u64 - 2u64 * p1.to_u64()
+    let xdata: Vec<f32> = Vec.with_capacity(cin * lin)
+    for i in 0..cin * lin {
+        xdata.push(((i * 13u64 + 5u64) % 17u64).to_f32() - 8.0f32)
+    }
+    let wdata: Vec<f32> = Vec.with_capacity(cin * (cout / group) * kw)
+    for i in 0..cin * (cout / group) * kw {
+        wdata.push(((i * 7u64 + 1u64) % 11u64).to_f32() * 0.25f32 - 1.0f32)
+    }
+    let bdata: Vec<f32> = Vec.with_capacity(cout)
+    for i in 0..cout { bdata.push(0.25f32 * (i.to_f32() + 1.0f32)) }
+    let x = bonnx_core.Tensor.f32(bonnx_core.Shape.new([n, cin, lin]), xdata)?
+    let w = bonnx_core.Tensor.f32(bonnx_core.Shape.new([cin, cout / group, kw]), wdata)?
+    let b = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(cout), bdata)?
+    let y = conv_transpose2d_tensor(
+        x, w, Option.Some(b),
+        Option.Some([sw.to_i64()]),
+        Option.Some([p1, p1]),
+        Option.Some([dw.to_i64()]),
+        Option.None,
+        Option.None,
+        group,
+        "NOTSET",
+    )?
+    assert y.shape.dims() == [n, cout, ow]
+    let yv = y.f32_view() ?? []
+    let xv = x.f32_view() ?? []
+    let wv = w.f32_view() ?? []
+    let bv = b.f32_view() ?? []
+    let cout_g = cout / group
+    let cin_g = cin / group
+    for oc in 0..cout {
+        let g = oc / cout_g
+        for ox in 0..ow {
+            let acc = bv[oc]
+            for icg in 0..cin_g {
+                let ic = g * cin_g + icg
+                for kx in 0..kw {
+                    let numer = ox.to_i64() + p1 - kx.to_i64() * dw.to_i64()
+                    if numer >= 0i64 && numer % sw.to_i64() == 0i64 {
+                        let ix = numer / sw.to_i64()
+                        if ix >= 0i64 && ix < lin.to_i64() {
+                            acc += xv[ic * lin + ix.to_u64()] * wv[(ic * cout_g + (oc - g * cout_g)) * kw + kx]
+                        }
+                    }
+                }
+            }
+            assert std.f32.abs(yv[oc * ow + ox] - acc) < 0.00001f32
+        }
+    }
+}

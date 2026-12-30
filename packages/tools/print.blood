@@ -1,0 +1,109 @@
+namespace bonnx_tools
+
+/// Format a tensor's dtype/dims summary without dumping its element data.
+pub fn brief_tensor(t: bonnx_model.Tensor) -> str {
+    let out: str = ""
+    out.push("dtype=${t.data_type}[")
+    let first = true
+    for d in t.dims {
+        if !first { out.push(",") }
+        first = false
+        std.text.push_i64(mut out, d)
+    }
+    out.push("]")
+    out
+}
+
+/// Format an attribute value compactly for graph inspection.
+pub fn describe_attribute(a: bonnx_model.Attribute) -> str {
+    let out: str = "${a.name}="
+    match a.attr_type {
+        1 => {
+            if a.f is .Some(v) { out.push(std.text.show(v)) }
+        },
+        2 => {
+            if a.i is .Some(v) { std.text.push_i64(mut out, v) }
+        },
+        3 => out.push("<string>"),
+        4 => {
+            if a.tensor is .Some(t) { out.push(brief_tensor(t)) }
+        },
+        5 => out.push("<graph>"),
+        6 => {
+            out.push("[")
+            let first = true
+            for v in a.floats {
+                if !first { out.push(",") }
+                first = false
+                out.push(std.text.show(v))
+            }
+            out.push("]")
+        },
+        7 => {
+            out.push("[")
+            let first = true
+            for v in a.ints {
+                if !first { out.push(",") }
+                first = false
+                std.text.push_i64(mut out, v)
+            }
+            out.push("]")
+        },
+        8 => out.push("<strings>"),
+        9 => out.push("<tensors>"),
+        10 => out.push("<graphs>"),
+        11 => out.push("<sparse_tensor>"),
+        12 => out.push("<sparse_tensors>"),
+        13 => out.push("<type_proto>"),
+        14 => out.push("<type_protos>"),
+        _ => out.push("<unknown>"),
+    }
+    out
+}
+
+/// One-line summary of a node: op, optional overload, inputs -> outputs and
+/// attributes.
+pub fn describe_node(n: bonnx_model.Node) -> str {
+    let out: str = ""
+    out.push(n.op_type)
+    if n.overload.len() > 0u64 { out.push(".${n.overload}") }
+    if n.domain.len() > 0u64 && n.domain != "ai.onnx" { out.push("@${n.domain}") }
+    if n.name.len() > 0u64 { out.push(" ${n.name}") }
+    out.push(" (")
+    let first = true
+    for input in n.inputs {
+        if !first { out.push(", ") }
+        first = false
+        if input.len() == 0u64 { out.push("_") } else { out.push(input) }
+    }
+    out.push(") -> (")
+    first = true
+    for output in n.outputs {
+        if !first { out.push(", ") }
+        first = false
+        out.push(output)
+    }
+    out.push(")")
+    let first_attr = true
+    for attr in n.attributes {
+        if first_attr { out.push(" [") } else { out.push(", ") }
+        first_attr = false
+        out.push(describe_attribute(attr))
+    }
+    if !first_attr { out.push("]") }
+    out
+}
+
+/// Multi-line graph dump used by `bonnx graph` and inspection tooling.
+pub fn describe_graph(g: bonnx_model.Graph) -> str {
+    let out: str = "graph ${g.name}: nodes=${g.nodes.len()} initializers=${g.initializers.len()}\n"
+    for i in 0..g.nodes.len() {
+        let node = g.nodes[i]
+        out.push("  ${i}: ${describe_node(node)}\n")
+    }
+    out.push("initializers:\n")
+    for t in g.initializers {
+        out.push("  ${t.name} ${brief_tensor(t)}\n")
+    }
+    out
+}

@@ -1,0 +1,65 @@
+---
+title: CLI Reference
+description: Command reference for bonnx and bonnx-embed.
+---
+
+Use `bonnx` to inspect, validate, optimize, quantize, bundle, and run ONNX models.
+Use `bonnx-embed` when you only need WordPiece embeddings and want a smaller native binary.
+
+## Commands
+
+| Command | Syntax | Action |
+| --- | --- | --- |
+| `inspect` | `bonnx inspect [--json] <model>` | Print metadata, opsets, IO, initializers, and op counts. |
+| `graph` | `bonnx graph <model>` | Print graph nodes and connections. |
+| `check` | `bonnx check [--json] <model\|bundle>` | Validate IR, opsets, shapes, external data, subgraphs, and op coverage. |
+| `diff` | `bonnx diff [--json] <a.onnx> <b.onnx>` | Compare file size, node counts, IO, and op deltas. |
+| `ops` | `bonnx ops [--json] [all\|implemented\|missing]` | List ONNX v1.24 operator coverage. |
+| `tokenize` | `bonnx tokenize [--json] [--max-length N] <tok> <text>` | Tokenize text with WordPiece, BPE, Unigram, or SentencePiece `.model`. |
+| `embed` | `bonnx embed [--json] [--cache db] [--max-length N] [--serial] [--batch] <model> <text>` | Compute L2-normalized mean-pooled embeddings. |
+| `rerank` | `bonnx rerank [--json] [--max-length N] [--serial] <model> <query> <doc...>` | Score query and document pairs. |
+| `profile` | `bonnx profile [--max-length N] [--serial] <model> <text> [doc]` | Print stage timings, per-op timings, fusions, and allocation counts. |
+| `optimize` | `bonnx optimize [--quantize] <in> <out[.zst]>` | Run `fold_constants`, `prune_unused`, and `infer_shapes`. |
+| `fold` | `bonnx fold <in> <out[.zst]>` | Fold `Constant` nodes into initializers. |
+| `infer-shapes` | `bonnx infer-shapes <in> <out[.zst]>` | Infer missing intermediate `value_info` shapes and types. |
+| `prune` | `bonnx prune <in> <out[.zst]>` | Remove unreachable nodes and initializers. |
+| `quantize` | `bonnx quantize <in> <out[.zst]>` | Quantize 2-D `f32` `MatMul` weights and large `Gather` tables to int8. |
+| `pack-external` | `bonnx pack-external <in> <out.onnx> <out.data>` | Split tensor payloads into an 8-byte-aligned external file. |
+| `bundle` | `bonnx bundle [--kind embed\|rerank] [--compress] [--no-snapshot] [--max-length N] <model> <out.bonnx>` | Create a `.bonnx` bundle with optional `PackedI8` snapshot. |
+| `bundle-info` | `bonnx bundle-info [--json] <file.bonnx>` | Read metadata JSON without decompressing weights. |
+| `compress` | `bonnx compress <in.onnx> <out.onnx.zst>` | Zstd-compress an ONNX file. |
+| `repack` | `bonnx repack <in> <out[.zst]>` | Re-encode a model through `bonnx_tools`. |
+| `version` | `bonnx version` | Print CLI version. |
+
+## Common workflows
+
+<Steps>
+<Step>
+### Validate a model
+
+```sh
+bonnx check --json model.onnx
+```
+</Step>
+<Step>
+### Optimize and quantize
+
+```sh
+bonnx optimize --quantize model.onnx model.q8.onnx.zst
+```
+</Step>
+<Step>
+### Package a `.bonnx` bundle
+
+```sh
+bonnx bundle --kind embed --compress all-MiniLM-L6-v2 minilm.strip.zst.bonnx
+bonnx bundle-info --json minilm.strip.zst.bonnx
+```
+</Step>
+</Steps>
+
+## `bonnx-embed`
+
+`bonnx-embed` is a smaller native binary built from `packages/embed_cli`.
+It links `bonnx_engine` (23 transformer ops) and `bonnx_wordpiece` only.
+Use `bonnx-embed` when you deploy WordPiece embedding models on constrained hosts.

@@ -1,0 +1,891 @@
+namespace bonnx_runtime
+
+// ---------------------------------------------------------------------------
+// AffineGrid
+// ---------------------------------------------------------------------------
+
+pub fn affine_grid_tensor(
+    theta: bonnx_core.Tensor,
+    size_tensor: bonnx_core.Tensor,
+    align_corners: bool,
+) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    if theta.dtype() != bonnx_core.DType.F32 && theta.dtype() != bonnx_core.DType.F64 {
+        fail bonnx_engine.Error.UnsupportedDType { dtype: theta.dtype().to_onnx() }
+    }
+    let size_vals = bonnx_engine.tensor_i64_values(size_tensor)?
+    if size_vals.len() != 4u64 && size_vals.len() != 5u64 {
+        fail bonnx_engine.Error.InvalidNode { what: "AffineGrid size must have 4 or 5 entries" }
+    }
+    let rank = size_vals.len()
+    let n = size_vals[0].to_u64()
+    let dim = rank - 2u64
+    let td = theta.shape.dims()
+    if td.len() != 3u64 || td[0] != n || td[1] != dim || td[2] != dim + 1u64 {
+        fail bonnx_engine.Error.InvalidNode { what: "AffineGrid theta shape mismatch" }
+    }
+    let spatial: Vec<u64> = Vec.with_capacity(dim)
+    for i in 2..rank { spatial.push(size_vals[i].to_u64()) }
+    let mut_out_dims: Vec<u64> = Vec.with_capacity(rank)
+    mut_out_dims.push(n)
+    for d in spatial { mut_out_dims.push(d) }
+    mut_out_dims.push(dim)
+    let out_shape = bonnx_core.Shape.new(mut_out_dims)
+    let spatial_count = bonnx_engine.product_dims(spatial.view_of(), 0u64, dim)
+    let is_f32 = theta.dtype() == bonnx_core.DType.F32
+    let out_f64: Vec<f64> = Vec.with_capacity(out_shape.numel() ?? 0u64)
+    let tv_f32: [f32] = if is_f32 { theta.f32_view() ?? [] } else { [] }
+    let tv_f64: [f64] = if !is_f32 { theta.f64_view() ?? [] } else { [] }
+    let spatial_strides: Vec<u64> = Vec.filled(dim, 1u64)
+    if dim > 0u64 {
+        let k = dim
+        let p = 1u64
+        while k > 0u64 {
+            k -= 1u64
+            spatial_strides[k] = p
+            p *= spatial[k]
+        }
+    }
+    for b in 0..n {
+        for si in 0..spatial_count {
+            let coords: Vec<f64> = Vec.with_capacity(dim)
+            // Spatial axes order is [D,H,W] but theta coordinates are [x,y,z]
+            // i.e. reverse of the spatial axes.
+            for d in 0..dim {
+                let sdim = dim - 1u64 - d
+                let size = spatial[sdim]
+                let pos = (si / spatial_strides[sdim]) % size
+                let val: f64 = if align_corners {
+                    if size <= 1u64 { 0.0f64 } else { -1.0f64 + 2.0f64 * pos.to_f64() / (size - 1u64).to_f64() }
+                } else {
+                    -1.0f64 + (2.0f64 * pos.to_f64() + 1.0f64) / size.to_f64()
+                }
+                coords.push(val)
+            }
+            for row in 0..dim {
+                let base = (b * dim + row) * (dim + 1u64)
+                let acc = if is_f32 { tv_f32[base + dim].to_f64() } else { tv_f64[base + dim] }
+                for d in 0..dim {
+                    let th = if is_f32 { tv_f32[base + d].to_f64() } else { tv_f64[base + d] }
+                    acc += th * coords[d]
+                }
+                out_f64.push(acc)
+            }
+        }
+    }
+    if is_f32 {
+        let out: Vec<f32> = Vec.with_capacity(out_f64.len())
+        for v in out_f64 { out.push(v.to_f32()) }
+        return bonnx_core.Tensor.f32(out_shape, out)?
+    }
+    bonnx_core.Tensor.f64(out_shape, out_f64)?
+}
+
+// ---------------------------------------------------------------------------
+// Col2Im (2-D)
+// ---------------------------------------------------------------------------
+
+pub fn col2im_tensor(
+    input: bonnx_core.Tensor,
+    image_shape: [i64],
+    block_shape: [i64],
+    strides_attr: Option<Vec<i64>>,
+    pads_attr: Option<Vec<i64>>,
+    dilations_attr: Option<Vec<i64>>,
+) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    if image_shape.len() != 2u64 || block_shape.len() != 2u64 {
+        fail bonnx_engine.Error.UnsupportedLayout { what: "Col2Im currently supports 2-D images and blocks" }
+    }
+    if input.rank() != 3u64 && input.rank() != 4u64 {
+        fail bonnx_engine.Error.InvalidNode { what: "Col2Im expects rank-3 or rank-4 input" }
+    }
+    let strides: Vec<i64> = strides_attr ?? [1i64, 1i64]
+    let pads: Vec<i64> = pads_attr ?? [0i64, 0i64, 0i64, 0i64]
+    let dilations: Vec<i64> = dilations_attr ?? [1i64, 1i64]
+    if strides.len() != 2u64 || pads.len() != 4u64 || dilations.len() != 2u64 {
+        fail bonnx_engine.Error.InvalidNode { what: "Col2Im attribute rank mismatch" }
+    }
+    let out_h = image_shape[0].to_u64()
+    let out_w = image_shape[1].to_u64()
+    let kh = block_shape[0].to_u64()
+    let kw = block_shape[1].to_u64()
+    let sh = strides[0].to_u64(); let sw = strides[1].to_u64()
+    let dh = dilations[0].to_u64(); let dw = dilations[1].to_u64()
+    if sh == 0u64 || sw == 0u64 || dh == 0u64 || dw == 0u64 || kh == 0u64 || kw == 0u64 {
+        fail bonnx_engine.Error.InvalidNode { what: "Col2Im invalid block/stride/dilation" }
+    }
+    let in_dims = input.shape.dims()
+    let batched = input.rank() == 4u64
+    let n: u64 = if batched { in_dims[0] } else { 1u64 }
+    let c_blocks: u64 = if batched { in_dims[1] } else { in_dims[0] }
+    let h_col: u64 = if batched { in_dims[2] } else { in_dims[1] }
+    let w_col: u64 = if batched { in_dims[3] } else { in_dims[2] }
+    let kernel_area = kh * kw
+    if c_blocks % kernel_area != 0u64 { fail bonnx_engine.Error.InvalidNode { what: "Col2Im channel count not divisible by block area" } }
+    let channels = c_blocks / kernel_area
+    let p_top = pads[0]; let p_left = pads[1]; let p_bottom = pads[2]; let p_right = pads[3]
+    let expect_h_col_i = (out_h.to_i64() + p_top + p_bottom - dh.to_i64() * (kh.to_i64() - 1i64) - 1i64) / sh.to_i64() + 1i64
+    let expect_w_col_i = (out_w.to_i64() + p_left + p_right - dw.to_i64() * (kw.to_i64() - 1i64) - 1i64) / sw.to_i64() + 1i64
+    if h_col != expect_h_col_i.to_u64() || w_col != expect_w_col_i.to_u64() {
+        fail bonnx_engine.Error.InvalidNode { what: "Col2Im block grid shape mismatch" }
+    }
+    let out_shape = if batched {
+        bonnx_core.Shape.new([n, channels, out_h, out_w])
+    } else { bonnx_core.Shape.new([channels, out_h, out_w]) }
+    if input.dtype() == bonnx_core.DType.F32 || input.dtype() == bonnx_core.DType.F64 {
+        let is_f32 = input.dtype() == bonnx_core.DType.F32
+        let out_f64: Vec<f64> = Vec.filled(out_shape.numel() ?? 0u64, 0.0f64)
+        for bi in 0..n {
+            for ch in 0..channels {
+                for ky in 0..kh {
+                    for kx in 0..kw {
+                        let c_col = ch * kernel_area + ky * kw + kx
+                        for hc in 0..h_col {
+                            let h_im_i = hc.to_i64() * sh.to_i64() - p_top + ky.to_i64() * dh.to_i64()
+                            if h_im_i < 0i64 || h_im_i >= out_h.to_i64() { continue }
+                            for wc in 0..w_col {
+                                let w_im_i = wc.to_i64() * sw.to_i64() - p_left + kx.to_i64() * dw.to_i64()
+                                if w_im_i < 0i64 || w_im_i >= out_w.to_i64() { continue }
+                                let in_idx = if batched {
+                                    ((bi * c_blocks + c_col) * h_col + hc) * w_col + wc
+                                } else {
+                                    (c_col * h_col + hc) * w_col + wc
+                                }
+                                let val: f64 = if is_f32 { (input.f32_view() ?? [])[in_idx].to_f64() } else { (input.f64_view() ?? [])[in_idx] }
+                                let out_idx = if batched {
+                                    ((bi * channels + ch) * out_h + h_im_i.to_u64()) * out_w + w_im_i.to_u64()
+                                } else {
+                                    (ch * out_h + h_im_i.to_u64()) * out_w + w_im_i.to_u64()
+                                }
+                                out_f64[out_idx] += val
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if is_f32 {
+            let out: Vec<f32> = Vec.with_capacity(out_f64.len())
+            for v in out_f64 { out.push(v.to_f32()) }
+            return bonnx_core.Tensor.f32(out_shape, out)?
+        }
+        return bonnx_core.Tensor.f64(out_shape, out_f64)?
+    }
+    fail bonnx_engine.Error.UnsupportedDType { dtype: input.dtype().to_onnx() }
+}
+
+// ---------------------------------------------------------------------------
+// GridSample (4-D input)
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn gs_denorm(n: f64, length: u64, align_corners: bool) -> f64 {
+    if align_corners { (n + 1.0f64) / 2.0f64 * (length - 1u64).to_f64() }
+    else { ((n + 1.0f64) * length.to_f64() - 1.0f64) / 2.0f64 }
+}
+
+@inline
+priv fn gs_reflect(v: f64, lo: f64, hi: f64) -> f64 {
+    let rng = hi - lo
+    if rng == 0.0f64 { return lo }
+    let f = v
+    if f < lo {
+        let dx = lo - f
+        let n = std.f64.floor(dx / rng)
+        let r = dx - n * rng
+        if (n.to_i64() % 2i64) == 0i64 { return lo + r }
+        return hi - r
+    }
+    if f > hi {
+        let dx = f - hi
+        let n = std.f64.floor(dx / rng)
+        let r = dx - n * rng
+        if (n.to_i64() % 2i64) == 0i64 { return hi - r }
+        return lo + r
+    }
+    f
+}
+
+@inline
+priv fn gs_pixel(x: bonnx_core.Tensor, is_f32: bool, idx: u64) -> f64 {
+    if is_f32 { (x.f32_view() ?? [])[idx].to_f64() } else { (x.f64_view() ?? [])[idx] }
+}
+
+@inline
+priv fn gs_pad_index(i: i64, dim: u64, border_min: f64, border_max: f64, padding_mode: str) -> i64 fails { bonnx_engine.Error } {
+    if padding_mode == "zeros" {
+        if i < 0i64 || i >= dim.to_i64() { return -999999999i64 }
+        return i
+    }
+    if padding_mode == "border" {
+        if i < 0i64 { return 0i64 }
+        if i >= dim.to_i64() { return dim.to_i64() - 1i64 }
+        return i
+    }
+    if padding_mode == "reflection" {
+        let r = gs_reflect(i.to_f64(), border_min, border_max)
+        return r.to_i64()
+    }
+    fail bonnx_engine.Error.InvalidAttribute { name: "padding_mode" }
+}
+
+@inline
+priv fn gs_sample(
+    x: bonnx_core.Tensor,
+    is_f32: bool,
+    n: u64, c: u64, c_count: u64, h: u64, w: u64,
+    iy: i64, ix: i64,
+    padding_mode: str,
+    bmin_y: f64, bmax_y: f64, bmin_x: f64, bmax_x: f64,
+) -> f64 fails { bonnx_engine.Error } {
+    let py = gs_pad_index(iy, h, bmin_y, bmax_y, padding_mode)?
+    let px = gs_pad_index(ix, w, bmin_x, bmax_x, padding_mode)?
+    if py < 0i64 || px < 0i64 || py >= h.to_i64() || px >= w.to_i64() { return 0.0f64 }
+    gs_pixel(x, is_f32, ((n * c_count + c) * h + py.to_u64()) * w + px.to_u64())
+}
+
+@inline
+priv fn gs_cubic_coeffs(x: f64) -> (f64, f64, f64, f64) {
+    let a = -0.75f64
+    let t = std.f64.abs(x)
+    let c0 = ((a * (t + 1.0f64) - 5.0f64 * a) * (t + 1.0f64) + 8.0f64 * a) * (t + 1.0f64) - 4.0f64 * a
+    let c1 = ((a + 2.0f64) * t - (a + 3.0f64)) * t * t + 1.0f64
+    let t2 = 1.0f64 - t
+    let c2 = ((a + 2.0f64) * t2 - (a + 3.0f64)) * t2 * t2 + 1.0f64
+    let t3 = 2.0f64 - t
+    let c3 = ((a * t3 - 5.0f64 * a) * t3 + 8.0f64 * a) * t3 - 4.0f64 * a
+    (c0, c1, c2, c3)
+}
+
+pub fn grid_sample_tensor(
+    x: bonnx_core.Tensor,
+    grid: bonnx_core.Tensor,
+    mode: str,
+    padding_mode: str,
+    align_corners: bool,
+) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    if x.dtype() != bonnx_core.DType.F32 && x.dtype() != bonnx_core.DType.F64 {
+        fail bonnx_engine.Error.UnsupportedDType { dtype: x.dtype().to_onnx() }
+    }
+    if mode != "linear" && mode != "bilinear" && mode != "nearest" && mode != "cubic" && mode != "bicubic" {
+        fail bonnx_engine.Error.InvalidAttribute { name: "mode" }
+    }
+    if padding_mode != "zeros" && padding_mode != "border" && padding_mode != "reflection" {
+        fail bonnx_engine.Error.InvalidAttribute { name: "padding_mode" }
+    }
+    let xd = x.shape.dims()
+    let gd = grid.shape.dims()
+    if xd.len() != 4u64 || gd.len() != 4u64 || gd[3] != 2u64 {
+        fail bonnx_engine.Error.UnsupportedLayout { what: "GridSample currently supports 4-D NCHW input and [N,Ho,Wo,2] grid" }
+    }
+    let n = xd[0]; let c = xd[1]; let h = xd[2]; let w = xd[3]
+    if gd[0] != n { fail bonnx_engine.Error.InvalidNode { what: "GridSample batch mismatch" } }
+    let ho = gd[1]; let wo = gd[2]
+    let out_shape = bonnx_core.Shape.new([n, c, ho, wo])
+    let is_f32 = x.dtype() == bonnx_core.DType.F32
+    let gd_f32: [f32] = if grid.dtype() == bonnx_core.DType.F32 { grid.f32_view() ?? [] } else { [] }
+    let gd_f64: [f64] = if grid.dtype() == bonnx_core.DType.F64 { grid.f64_view() ?? [] } else { [] }
+    let gv_f32 = grid.dtype() == bonnx_core.DType.F32
+    let out_f64: Vec<f64> = Vec.with_capacity(n * c * ho * wo)
+    let bmin_x = if align_corners { 0.0f64 } else { -0.5f64 }
+    let bmax_x = if align_corners { (w - 1u64).to_f64() } else { w.to_f64() - 0.5f64 }
+    let bmin_y = if align_corners { 0.0f64 } else { -0.5f64 }
+    let bmax_y = if align_corners { (h - 1u64).to_f64() } else { h.to_f64() - 0.5f64 }
+    for ni in 0..n {
+        for oy in 0..ho {
+            for ox in 0..wo {
+                let gi = ((ni * ho + oy) * wo + ox) * 2u64
+                let nx: f64 = if gv_f32 { gd_f32[gi].to_f64() } else { gd_f64[gi] }
+                let ny: f64 = if gv_f32 { gd_f32[gi + 1u64].to_f64() } else { gd_f64[gi + 1u64] }
+                let mut_ix = gs_denorm(nx, w, align_corners)
+                let mut_iy = gs_denorm(ny, h, align_corners)
+                let ix0 = mut_ix
+                let iy0 = mut_iy
+                if ix0 < bmin_x || ix0 > bmax_x {
+                    if padding_mode == "border" {
+                        mut_ix = std.num.min(std.num.max(ix0, 0.0f64), (w - 1u64).to_f64())
+                    } else if padding_mode == "reflection" {
+                        mut_ix = gs_reflect(ix0, bmin_x, bmax_x)
+                    }
+                }
+                if iy0 < bmin_y || iy0 > bmax_y {
+                    if padding_mode == "border" {
+                        mut_iy = std.num.min(std.num.max(iy0, 0.0f64), (h - 1u64).to_f64())
+                    } else if padding_mode == "reflection" {
+                        mut_iy = gs_reflect(iy0, bmin_y, bmax_y)
+                    }
+                }
+                for ci in 0..c {
+                    let val: f64 = if mode == "nearest" {
+                        let rx = std.f64.round_ties_even(mut_ix).to_i64()
+                        let ry = std.f64.round_ties_even(mut_iy).to_i64()
+                        let px = if rx < bmin_x.to_i64() || rx > bmax_x.to_i64() {
+                            if padding_mode == "border" { std.num.min(std.num.max(rx, 0i64), (w - 1u64).to_i64()) }
+                            else if padding_mode == "reflection" { gs_reflect(rx.to_f64(), bmin_x, bmax_x).to_i64() }
+                            else { rx }
+                        } else { rx }
+                        let py = if ry < bmin_y.to_i64() || ry > bmax_y.to_i64() {
+                            if padding_mode == "border" { std.num.min(std.num.max(ry, 0i64), (h - 1u64).to_i64()) }
+                            else if padding_mode == "reflection" { gs_reflect(ry.to_f64(), bmin_y, bmax_y).to_i64() }
+                            else { ry }
+                        } else { ry }
+                        if px < 0i64 || px >= w.to_i64() || py < 0i64 || py >= h.to_i64() { 0.0f64 }
+                        else { gs_pixel(x, is_f32, ((ni * c + ci) * h + py.to_u64()) * w + px.to_u64()) }
+                    } else if mode == "cubic" || mode == "bicubic" {
+                        let yf = std.f64.floor(mut_iy)
+                        let xf = std.f64.floor(mut_ix)
+                        let cfy = gs_cubic_coeffs(mut_iy - yf)
+                        let cfx = gs_cubic_coeffs(mut_ix - xf)
+                        let fy: [f64; 4] = [cfy.0, cfy.1, cfy.2, cfy.3]
+                        let fx: [f64; 4] = [cfx.0, cfx.1, cfx.2, cfx.3]
+                        let mut_res = 0.0f64
+                        for iy in 0..4u64 {
+                            let mut_v = 0.0f64
+                            for ix in 0..4u64 {
+                                let p = gs_sample(x, is_f32, ni, ci, c, h, w, yf.to_i64() - 1i64 + iy.to_i64(), xf.to_i64() - 1i64 + ix.to_i64(), padding_mode, bmin_y, bmax_y, bmin_x, bmax_x)?
+                                mut_v += fx[ix] * p
+                            }
+                            mut_res += fy[iy] * mut_v
+                        }
+                        mut_res
+                    } else {
+                        let xf = std.f64.floor(mut_ix)
+                        let yf = std.f64.floor(mut_iy)
+                        let fx = mut_ix - xf
+                        let fy = mut_iy - yf
+                        let p00 = gs_sample(x, is_f32, ni, ci, c, h, w, yf.to_i64(), xf.to_i64(), padding_mode, bmin_y, bmax_y, bmin_x, bmax_x)?
+                        let p01 = gs_sample(x, is_f32, ni, ci, c, h, w, yf.to_i64(), xf.to_i64() + 1i64, padding_mode, bmin_y, bmax_y, bmin_x, bmax_x)?
+                        let p10 = gs_sample(x, is_f32, ni, ci, c, h, w, yf.to_i64() + 1i64, xf.to_i64(), padding_mode, bmin_y, bmax_y, bmin_x, bmax_x)?
+                        let p11 = gs_sample(x, is_f32, ni, ci, c, h, w, yf.to_i64() + 1i64, xf.to_i64() + 1i64, padding_mode, bmin_y, bmax_y, bmin_x, bmax_x)?
+                        p00 * (1.0f64 - fx) * (1.0f64 - fy) + p01 * fx * (1.0f64 - fy) + p10 * (1.0f64 - fx) * fy + p11 * fx * fy
+                    }
+                    out_f64.push(val)
+                }
+            }
+        }
+    }
+    if is_f32 {
+        let out: Vec<f32> = Vec.with_capacity(out_f64.len())
+        for v in out_f64 { out.push(v.to_f32()) }
+        return bonnx_core.Tensor.f32(out_shape, out)?
+    }
+    bonnx_core.Tensor.f64(out_shape, out_f64)?
+}
+
+// ---------------------------------------------------------------------------
+// RoiAlign / MaxRoiPool
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn roi_pixel_f64(x: bonnx_core.Tensor, is_f32: bool, idx: u64) -> f64 {
+    if is_f32 { (x.f32_view() ?? [])[idx].to_f64() } else { (x.f64_view() ?? [])[idx] }
+}
+
+pub fn roi_align_tensor(
+    x: bonnx_core.Tensor,
+    rois: bonnx_core.Tensor,
+    batch_indices: bonnx_core.Tensor,
+    output_height: u64,
+    output_width: u64,
+    sampling_ratio: u64,
+    spatial_scale: f32,
+    mode: str,
+    half_pixel: bool,
+) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    if x.rank() != 4u64 || rois.rank() != 2u64 || rois.shape.dims()[1] != 4u64 {
+        fail bonnx_engine.Error.InvalidNode { what: "RoiAlign expects X [N,C,H,W] and rois [R,4]" }
+    }
+    if mode != "avg" && mode != "max" { fail bonnx_engine.Error.InvalidAttribute { name: "mode" } }
+    if x.dtype() != bonnx_core.DType.F32 && x.dtype() != bonnx_core.DType.F64 {
+        fail bonnx_engine.Error.UnsupportedDType { dtype: x.dtype().to_onnx() }
+    }
+    let xd = x.shape.dims()
+    let n = xd[0]; let c = xd[1]; let h = xd[2]; let w = xd[3]
+    let num_rois = rois.shape.dims()[0]
+    let is_f32 = x.dtype() == bonnx_core.DType.F32
+    let rv: [f32] = if rois.dtype() == bonnx_core.DType.F32 { rois.f32_view() ?? [] } else { [] }
+    let rv64: [f64] = if rois.dtype() == bonnx_core.DType.F64 { rois.f64_view() ?? [] } else { [] }
+    let r_is_f32 = rois.dtype() == bonnx_core.DType.F32
+    let bidx64: [i64] = if batch_indices.dtype() == bonnx_core.DType.I64 {
+        batch_indices.i64_view() ?? []
+    } else { [] }
+    let bidx32: [i32] = if batch_indices.dtype() == bonnx_core.DType.I32 {
+        batch_indices.i32_view() ?? []
+    } else { [] }
+    let has_bidx64 = batch_indices.dtype() == bonnx_core.DType.I64
+    if !has_bidx64 && batch_indices.dtype() != bonnx_core.DType.I32 {
+        fail bonnx_engine.Error.UnsupportedDType { dtype: batch_indices.dtype().to_onnx() }
+    }
+    let out_shape = bonnx_core.Shape.new([num_rois, c, output_height, output_width])
+    let out: Vec<f64> = Vec.with_capacity(num_rois * c * output_height * output_width)
+    let offset: f64 = if half_pixel { 0.5f64 } else { 0.0f64 }
+    for r in 0..num_rois {
+        let bi: i64 = if has_bidx64 { bidx64[r] } else { bidx32[r].to_i64() }
+        if bi < 0i64 || bi >= n.to_i64() { fail bonnx_engine.Error.InvalidNode { what: "RoiAlign batch index out of range" } }
+        let batch = bi.to_u64()
+        let base_r = r * 4u64
+        let r0: f64 = if r_is_f32 { rv[base_r].to_f64() } else { rv64[base_r] }
+        let r1: f64 = if r_is_f32 { rv[base_r + 1u64].to_f64() } else { rv64[base_r + 1u64] }
+        let r2: f64 = if r_is_f32 { rv[base_r + 2u64].to_f64() } else { rv64[base_r + 2u64] }
+        let r3: f64 = if r_is_f32 { rv[base_r + 3u64].to_f64() } else { rv64[base_r + 3u64] }
+        let scale = spatial_scale.to_f64()
+        let roi_start_w = r0 * scale - offset
+        let roi_start_h = r1 * scale - offset
+        let roi_end_w = r2 * scale - offset
+        let roi_end_h = r3 * scale - offset
+        let roi_width_raw = roi_end_w - roi_start_w
+        let roi_height_raw = roi_end_h - roi_start_h
+        let roi_width = if half_pixel { roi_width_raw } else { std.num.max(roi_width_raw, 1.0f64) }
+        let roi_height = if half_pixel { roi_height_raw } else { std.num.max(roi_height_raw, 1.0f64) }
+        let bin_h = roi_height / output_height.to_f64()
+        let bin_w = roi_width / output_width.to_f64()
+        let grid_h: u64 = if sampling_ratio > 0u64 { sampling_ratio } else {
+            let g = std.f64.ceil(roi_height / output_height.to_f64())
+            if g < 1.0f64 { 1u64 } else { g.to_u64() }
+        }
+        let grid_w: u64 = if sampling_ratio > 0u64 { sampling_ratio } else {
+            let g = std.f64.ceil(roi_width / output_width.to_f64())
+            if g < 1.0f64 { 1u64 } else { g.to_u64() }
+        }
+        let count = std.num.max(grid_h * grid_w, 1u64).to_f64()
+        for ci in 0..c {
+            for ph in 0..output_height {
+                for pw in 0..output_width {
+                    let acc = if mode == "max" { std.f64.NEG_INFINITY } else { 0.0f64 }
+                    for iy in 0..grid_h {
+                        let yy = roi_start_h + ph.to_f64() * bin_h + (iy.to_f64() + 0.5f64) * bin_h / grid_h.to_f64()
+                        for ix in 0..grid_w {
+                            let xx = roi_start_w + pw.to_f64() * bin_w + (ix.to_f64() + 0.5f64) * bin_w / grid_w.to_f64()
+                            let sample: f64 = if yy < -1.0f64 || yy > h.to_f64() || xx < -1.0f64 || xx > w.to_f64() {
+                                0.0f64
+                            } else {
+                                let y = std.num.max(yy, 0.0f64)
+                                let xc = std.num.max(xx, 0.0f64)
+                                let y_low = std.f64.floor(y).to_u64()
+                                let x_low = std.f64.floor(xc).to_u64()
+                                let y_high = if y_low >= h - 1u64 { y_low } else { y_low + 1u64 }
+                                let x_high = if x_low >= w - 1u64 { x_low } else { x_low + 1u64 }
+                                let yc = if y_low >= h - 1u64 { y_low.to_f64() } else { y }
+                                let xcc = if x_low >= w - 1u64 { x_low.to_f64() } else { xc }
+                                let ly = yc - y_low.to_f64()
+                                let lx = xcc - x_low.to_f64()
+                                let hy = 1.0f64 - ly
+                                let hx = 1.0f64 - lx
+                                let base = (batch * c + ci) * h * w
+                                let p00 = roi_pixel_f64(x, is_f32, base + y_low * w + x_low)
+                                let p01 = roi_pixel_f64(x, is_f32, base + y_low * w + x_high)
+                                let p10 = roi_pixel_f64(x, is_f32, base + y_high * w + x_low)
+                                let p11 = roi_pixel_f64(x, is_f32, base + y_high * w + x_high)
+                                hy * hx * p00 + hy * lx * p01 + ly * hx * p10 + ly * lx * p11
+                            }
+                            if mode == "max" {
+                                if sample > acc { acc = sample }
+                            } else { acc += sample }
+                        }
+                    }
+                    let val = if mode == "max" {
+                        if acc == std.f64.NEG_INFINITY { 0.0f64 } else { acc }
+                    } else { acc / count }
+                    out.push(val)
+                }
+            }
+        }
+    }
+    if is_f32 {
+        let out32: Vec<f32> = Vec.with_capacity(out.len())
+        for v in out { out32.push(v.to_f32()) }
+        return bonnx_core.Tensor.f32(out_shape, out32)?
+    }
+    bonnx_core.Tensor.f64(out_shape, out)?
+}
+
+pub fn max_roi_pool_tensor(
+    x: bonnx_core.Tensor,
+    rois: bonnx_core.Tensor,
+    pooled_shape: [i64],
+    spatial_scale: f32,
+) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    if x.rank() != 4u64 || rois.rank() != 2u64 || rois.shape.dims()[1] != 5u64 {
+        fail bonnx_engine.Error.InvalidNode { what: "MaxRoiPool expects X [N,C,H,W] and rois [R,5]" }
+    }
+    if pooled_shape.len() != 2u64 || pooled_shape[0] <= 0i64 || pooled_shape[1] <= 0i64 {
+        fail bonnx_engine.Error.InvalidAttribute { name: "pooled_shape" }
+    }
+    let xd = x.shape.dims()
+    let n = xd[0]; let c = xd[1]; let h = xd[2]; let w = xd[3]
+    let ph = pooled_shape[0].to_u64(); let pw = pooled_shape[1].to_u64()
+    let num_rois = rois.shape.dims()[0]
+    let out_shape = bonnx_core.Shape.new([num_rois, c, ph, pw])
+    if x.dtype() == bonnx_core.DType.F32 {
+        let xv = x.f32_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f32 view" }
+        let rv = rois.f32_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f32 view" }
+        let out: Vec<f32> = Vec.with_capacity(num_rois * c * ph * pw)
+        for r in 0..num_rois {
+            let b = rv[r * 5u64].to_u64()
+            if b >= n { fail bonnx_engine.Error.InvalidNode { what: "MaxRoiPool batch index out of range" } }
+            let start_w = std.f32.round_ties_even(rv[r * 5u64 + 1u64] * spatial_scale).to_i64()
+            let start_h = std.f32.round_ties_even(rv[r * 5u64 + 2u64] * spatial_scale).to_i64()
+            let end_w = std.f32.round_ties_even(rv[r * 5u64 + 3u64] * spatial_scale).to_i64()
+            let end_h = std.f32.round_ties_even(rv[r * 5u64 + 4u64] * spatial_scale).to_i64()
+            let roi_h_i = std.num.max(end_h - start_h + 1i64, 1i64)
+            let roi_w_i = std.num.max(end_w - start_w + 1i64, 1i64)
+            for ci in 0..c {
+                for oy in 0..ph {
+                    for ox in 0..pw {
+                        let hstart_f = start_h.to_f64() + (oy.to_f64() * roi_h_i.to_f64() / ph.to_f64())
+                        let hend_f = start_h.to_f64() + ((oy + 1u64).to_f64() * roi_h_i.to_f64() / ph.to_f64())
+                        let wstart_f = start_w.to_f64() + (ox.to_f64() * roi_w_i.to_f64() / pw.to_f64())
+                        let wend_f = start_w.to_f64() + ((ox + 1u64).to_f64() * roi_w_i.to_f64() / pw.to_f64())
+                        let hs = std.num.max(std.f64.floor(hstart_f).to_i64(), 0i64)
+                        let he = std.num.min(std.f64.ceil(hend_f).to_i64(), h.to_i64())
+                        let ws = std.num.max(std.f64.floor(wstart_f).to_i64(), 0i64)
+                        let we = std.num.min(std.f64.ceil(wend_f).to_i64(), w.to_i64())
+                        let acc = 0.0f32
+                        if hs < he && ws < we {
+                            let best = std.f32.NEG_INFINITY
+                            for y in hs..he {
+                                for xx in ws..we {
+                                    let v = xv[((b * c + ci) * h + y.to_u64()) * w + xx.to_u64()]
+                                    if v > best { best = v }
+                                }
+                            }
+                            acc = best
+                        }
+                        out.push(acc)
+                    }
+                }
+            }
+        }
+        return bonnx_core.Tensor.f32(out_shape, out)?
+    }
+    fail bonnx_engine.Error.UnsupportedDType { dtype: x.dtype().to_onnx() }
+}
+
+// ---------------------------------------------------------------------------
+// DeformConv (2-D NCHW)
+// ---------------------------------------------------------------------------
+
+priv fn deform_scalar(t: bonnx_core.Tensor, idx: u64) -> f64 fails { bonnx_engine.Error } {
+    match t.dtype() {
+        .F32 => (t.f32_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f32 view" })[idx].to_f64(),
+        .F64 => (t.f64_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f64 view" })[idx],
+        _ => fail bonnx_engine.Error.UnsupportedDType { dtype: t.dtype().to_onnx() },
+    }
+}
+
+priv fn deform_bilinear(
+    x: bonnx_core.Tensor,
+    is_f32: bool,
+    n: u64,
+    c: u64,
+    cin: u64,
+    ih: u64,
+    iw: u64,
+    y: f64,
+    xv: f64,
+) -> f64 {
+    let yf = std.f64.floor(y).to_i64()
+    let xf = std.f64.floor(xv).to_i64()
+    let fy = y - yf.to_f64()
+    let fx = xv - xf.to_f64()
+    let y0 = yf
+    let y1 = yf + 1i64
+    let x0 = xf
+    let x1 = xf + 1i64
+    let p00: f64 = if y0 >= 0i64 && y0 < ih.to_i64() && x0 >= 0i64 && x0 < iw.to_i64() {
+        gs_pixel(x, is_f32, ((n * cin + c) * ih + y0.to_u64()) * iw + x0.to_u64())
+    } else { 0.0f64 }
+    let p01: f64 = if y0 >= 0i64 && y0 < ih.to_i64() && x1 >= 0i64 && x1 < iw.to_i64() {
+        gs_pixel(x, is_f32, ((n * cin + c) * ih + y0.to_u64()) * iw + x1.to_u64())
+    } else { 0.0f64 }
+    let p10: f64 = if y1 >= 0i64 && y1 < ih.to_i64() && x0 >= 0i64 && x0 < iw.to_i64() {
+        gs_pixel(x, is_f32, ((n * cin + c) * ih + y1.to_u64()) * iw + x0.to_u64())
+    } else { 0.0f64 }
+    let p11: f64 = if y1 >= 0i64 && y1 < ih.to_i64() && x1 >= 0i64 && x1 < iw.to_i64() {
+        gs_pixel(x, is_f32, ((n * cin + c) * ih + y1.to_u64()) * iw + x1.to_u64())
+    } else { 0.0f64 }
+    p00 * (1.0f64 - fx) * (1.0f64 - fy)
+        + p01 * fx * (1.0f64 - fy)
+        + p10 * (1.0f64 - fx) * fy
+        + p11 * fx * fy
+}
+
+priv fn deform_trilinear(
+    x: bonnx_core.Tensor,
+    is_f32: bool,
+    n: u64,
+    c: u64,
+    cin: u64,
+    id_len: u64,
+    ih: u64,
+    iw: u64,
+    z: f64,
+    y: f64,
+    xv: f64,
+) -> f64 {
+    let zf = std.f64.floor(z).to_i64()
+    let yf = std.f64.floor(y).to_i64()
+    let xf = std.f64.floor(xv).to_i64()
+    let fz = z - zf.to_f64()
+    let fy = y - yf.to_f64()
+    let fx = xv - xf.to_f64()
+    let base = (n * cin + c) * id_len
+    let acc = 0.0f64
+    for dz in 0..2i64 {
+        let zi = zf + dz
+        if zi < 0i64 || zi >= id_len.to_i64() { continue }
+        let wz = if dz == 0i64 { 1.0f64 - fz } else { fz }
+        for dy in 0..2i64 {
+            let yi = yf + dy
+            if yi < 0i64 || yi >= ih.to_i64() { continue }
+            let wy = if dy == 0i64 { 1.0f64 - fy } else { fy }
+            for dx in 0..2i64 {
+                let xi = xf + dx
+                if xi < 0i64 || xi >= iw.to_i64() { continue }
+                let wx = if dx == 0i64 { 1.0f64 - fx } else { fx }
+                let idx = ((base + zi.to_u64()) * ih + yi.to_u64()) * iw + xi.to_u64()
+                acc += gs_pixel(x, is_f32, idx) * wz * wy * wx
+            }
+        }
+    }
+    acc
+}
+
+priv fn deform_conv3d_tensor(
+    x: bonnx_core.Tensor,
+    w: bonnx_core.Tensor,
+    offset: bonnx_core.Tensor,
+    bias: Option<view bonnx_core.Tensor>,
+    mask: Option<view bonnx_core.Tensor>,
+    strides_attr: Option<Vec<i64>>,
+    pads_attr: Option<Vec<i64>>,
+    dilations_attr: Option<Vec<i64>>,
+    kernel_attr: Option<Vec<i64>>,
+    group: u64,
+    offset_group: u64,
+) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    let xd = x.shape.dims(); let wd = w.shape.dims(); let od = offset.shape.dims()
+    let n = xd[0]; let cin = xd[1]; let id_len = xd[2]; let ih = xd[3]; let iw = xd[4]
+    let oc = wd[0]; let cin_g = wd[1]; let kd = wd[2]; let kh = wd[3]; let kw = wd[4]
+    if group == 0u64 || offset_group == 0u64 { fail bonnx_engine.Error.InvalidAttribute { name: "group" } }
+    if cin != cin_g * group || oc % group != 0u64 { fail bonnx_engine.Error.InvalidNode { what: "DeformConv 3-D channel/group mismatch" } }
+    if cin % offset_group != 0u64 { fail bonnx_engine.Error.InvalidNode { what: "DeformConv 3-D offset_group mismatch" } }
+    let kvol = kd * kh * kw
+    if od.len() != 5u64 || od[0] != n || od[1] != offset_group * kvol * 3u64 {
+        fail bonnx_engine.Error.InvalidNode { what: "DeformConv 3-D offset shape mismatch" }
+    }
+    if kernel_attr is .Some(ka) {
+        if ka.len() != 3u64 || ka[0].to_u64() != kd || ka[1].to_u64() != kh || ka[2].to_u64() != kw {
+            fail bonnx_engine.Error.InvalidAttribute { name: "kernel_shape" }
+        }
+    }
+    let strides: Vec<i64> = strides_attr ?? [1i64, 1i64, 1i64]
+    let dilations: Vec<i64> = dilations_attr ?? [1i64, 1i64, 1i64]
+    let pads: Vec<i64> = pads_attr ?? [0i64, 0i64, 0i64, 0i64, 0i64, 0i64]
+    if strides.len() != 3u64 || dilations.len() != 3u64 || pads.len() != 6u64 {
+        fail bonnx_engine.Error.InvalidNode { what: "DeformConv 3-D attribute rank mismatch" }
+    }
+    if strides[0] <= 0i64 || strides[1] <= 0i64 || strides[2] <= 0i64 || dilations[0] <= 0i64 || dilations[1] <= 0i64 || dilations[2] <= 0i64 {
+        fail bonnx_engine.Error.InvalidAttribute { name: "strides" }
+    }
+    let od_len = od[2]; let oh = od[3]; let ow = od[4]
+    let spatial_out = od_len * oh * ow
+    let is_f32 = x.dtype() == bonnx_core.DType.F32
+    let w_data: Vec<f64> = Vec.with_capacity(w.numel())
+    for i in 0..w.numel() { w_data.push(deform_scalar(w, i)?) }
+    let off_data: Vec<f64> = Vec.with_capacity(offset.numel())
+    for i in 0..offset.numel() { off_data.push(deform_scalar(offset, i)?) }
+    let mask_c = offset_group * kvol
+    let has_mask = mask is .Some(_)
+    let mask_data: Vec<f64> = if mask is .Some(mt) {
+        if mt.rank() != 5u64 || mt.shape.dims()[0] != n || mt.shape.dims()[1] != mask_c
+            || mt.shape.dims()[2] != od_len || mt.shape.dims()[3] != oh || mt.shape.dims()[4] != ow {
+            fail bonnx_engine.Error.InvalidNode { what: "DeformConv 3-D mask shape mismatch" }
+        }
+        let md: Vec<f64> = Vec.with_capacity(mt.numel())
+        for i in 0..mt.numel() { md.push(deform_scalar(mt, i)?) }
+        md
+    } else { Vec.new<f64>() }
+    let bias_data: Vec<f64> = if bias is .Some(bt) {
+        if bt.numel() != oc { fail bonnx_engine.Error.InvalidNode { what: "DeformConv 3-D bias length mismatch" } }
+        let bd: Vec<f64> = Vec.with_capacity(oc)
+        for i in 0..oc { bd.push(deform_scalar(bt, i)?) }
+        bd
+    } else { Vec.new<f64>() }
+    let out: Vec<f64> = Vec.filled(n * oc * spatial_out, 0.0f64)
+    let ocs_per_group = oc / group
+    let ics_per_og = cin / offset_group
+    for ni in 0..n {
+        for oci in 0..oc {
+            for ici in 0..cin {
+                if ici / cin_g != oci / ocs_per_group { continue }
+                let og = ici / ics_per_og
+                for oz in 0..od_len {
+                    let base_z = -pads[0] + strides[0] * oz.to_i64()
+                    for oy in 0..oh {
+                        let base_y = -pads[1] + strides[1] * oy.to_i64()
+                        for ox in 0..ow {
+                            let base_x = -pads[2] + strides[2] * ox.to_i64()
+                            let o_pix = (oz * oh + oy) * ow + ox
+                            let acc = 0.0f64
+                            for kz in 0..kd {
+                                for ky in 0..kh {
+                                    for kx in 0..kw {
+                                        let kpos = (kz * kh + ky) * kw + kx
+                                        let off_ch = (og * kvol + kpos) * 3u64
+                                        let off_idx = (ni * od[1] + off_ch) * spatial_out + o_pix
+                                        let sz = (base_z + kz.to_i64() * dilations[0]).to_f64() + off_data[off_idx]
+                                        let sy = (base_y + ky.to_i64() * dilations[1]).to_f64() + off_data[off_idx + spatial_out]
+                                        let sx = (base_x + kx.to_i64() * dilations[2]).to_f64() + off_data[off_idx + 2u64 * spatial_out]
+                                        let sample = deform_trilinear(x, is_f32, ni, ici, cin, id_len, ih, iw, sz, sy, sx)
+                                        let wv = w_data[(oci * cin_g + (ici % cin_g)) * kvol + kpos]
+                                        let mv: f64 = if has_mask {
+                                            mask_data[(ni * mask_c + (og * kvol + kpos)) * spatial_out + o_pix]
+                                        } else { 1.0f64 }
+                                        acc += sample * wv * mv
+                                    }
+                                }
+                            }
+                            out[(ni * oc + oci) * spatial_out + o_pix] += acc
+                        }
+                    }
+                }
+            }
+            if bias is .Some(_) {
+                let b = bias_data[oci]
+                let base = (ni * oc + oci) * spatial_out
+                for p in 0..spatial_out { out[base + p] += b }
+            }
+        }
+    }
+    let out_shape = bonnx_core.Shape.new([n, oc, od_len, oh, ow])
+    if is_f32 {
+        let out32: Vec<f32> = Vec.with_capacity(out.len())
+        for v in out { out32.push(v.to_f32()) }
+        return bonnx_core.Tensor.f32(out_shape, out32)?
+    }
+    bonnx_core.Tensor.f64(out_shape, out)?
+}
+
+pub fn deform_conv_tensor(
+    x: bonnx_core.Tensor,
+    w: bonnx_core.Tensor,
+    offset: bonnx_core.Tensor,
+    bias: Option<view bonnx_core.Tensor>,
+    mask: Option<view bonnx_core.Tensor>,
+    strides_attr: Option<Vec<i64>>,
+    pads_attr: Option<Vec<i64>>,
+    dilations_attr: Option<Vec<i64>>,
+    kernel_attr: Option<Vec<i64>>,
+    group: u64,
+    offset_group: u64,
+) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    if x.dtype() != bonnx_core.DType.F32 && x.dtype() != bonnx_core.DType.F64 {
+        fail bonnx_engine.Error.UnsupportedDType { dtype: x.dtype().to_onnx() }
+    }
+    if x.rank() == 5u64 && w.rank() == 5u64 && offset.rank() == 5u64 {
+        return deform_conv3d_tensor(x, w, offset, bias, mask, strides_attr, pads_attr, dilations_attr, kernel_attr, group, offset_group)?
+    }
+    if x.rank() != 4u64 || w.rank() != 4u64 || offset.rank() != 4u64 {
+        fail bonnx_engine.Error.UnsupportedLayout { what: "DeformConv supports 4-D NCHW and 5-D NCDHW input" }
+    }
+    let xd = x.shape.dims()
+    let wd = w.shape.dims()
+    let od = offset.shape.dims()
+    let n = xd[0]; let cin = xd[1]; let ih = xd[2]; let iw = xd[3]
+    let oc = wd[0]; let cin_g = wd[1]; let kh = wd[2]; let kw = wd[3]
+    if group == 0u64 || offset_group == 0u64 { fail bonnx_engine.Error.InvalidAttribute { name: "group" } }
+    if cin != cin_g * group || oc % group != 0u64 { fail bonnx_engine.Error.InvalidNode { what: "DeformConv channel/group mismatch" } }
+    if cin % offset_group != 0u64 { fail bonnx_engine.Error.InvalidNode { what: "DeformConv offset_group mismatch" } }
+    if od.len() != 4u64 || od[0] != n || od[1] != offset_group * kh * kw * 2u64 {
+        fail bonnx_engine.Error.InvalidNode { what: "DeformConv offset shape mismatch" }
+    }
+    if kernel_attr is .Some(ka) {
+        if ka.len() != 2u64 || ka[0] < 0i64 || ka[1] < 0i64 || ka[0].to_u64() != kh || ka[1].to_u64() != kw {
+            fail bonnx_engine.Error.InvalidAttribute { name: "kernel_shape" }
+        }
+    }
+    let strides: Vec<i64> = strides_attr ?? [1i64, 1i64]
+    let dilations: Vec<i64> = dilations_attr ?? [1i64, 1i64]
+    let pads: Vec<i64> = pads_attr ?? [0i64, 0i64, 0i64, 0i64]
+    if strides.len() != 2u64 || dilations.len() != 2u64 || pads.len() != 4u64 {
+        fail bonnx_engine.Error.InvalidNode { what: "DeformConv attribute rank mismatch" }
+    }
+    if strides[0] <= 0i64 || strides[1] <= 0i64 || dilations[0] <= 0i64 || dilations[1] <= 0i64 {
+        fail bonnx_engine.Error.InvalidAttribute { name: "strides" }
+    }
+    let oh = od[2]; let ow = od[3]
+    let expected_h = ((ih.to_i64() - ((kh - 1u64) * dilations[0].to_u64() + 1u64).to_i64() + pads[0] + pads[2]) / strides[0] + 1i64).to_u64()
+    let expected_w = ((iw.to_i64() - ((kw - 1u64) * dilations[1].to_u64() + 1u64).to_i64() + pads[1] + pads[3]) / strides[1] + 1i64).to_u64()
+    if oh != expected_h || ow != expected_w { fail bonnx_engine.Error.InvalidNode { what: "DeformConv output shape mismatch" } }
+    let is_f32 = x.dtype() == bonnx_core.DType.F32
+    let w_data: Vec<f64> = Vec.with_capacity(w.numel())
+    for i in 0..w.numel() { w_data.push(deform_scalar(w, i)?) }
+    let off_data: Vec<f64> = Vec.with_capacity(offset.numel())
+    for i in 0..offset.numel() { off_data.push(deform_scalar(offset, i)?) }
+    let mask_c = offset_group * kh * kw
+    let has_mask = mask is .Some(_)
+    let mask_data: Vec<f64> = if mask is .Some(mt) {
+        if mt.rank() != 4u64 || mt.shape.dims()[0] != n || mt.shape.dims()[1] != mask_c
+            || mt.shape.dims()[2] != oh || mt.shape.dims()[3] != ow {
+            fail bonnx_engine.Error.InvalidNode { what: "DeformConv mask shape mismatch" }
+        }
+        let md: Vec<f64> = Vec.with_capacity(mt.numel())
+        for i in 0..mt.numel() { md.push(deform_scalar(mt, i)?) }
+        md
+    } else { Vec.new<f64>() }
+    let bias_data: Vec<f64> = if bias is .Some(bt) {
+        if bt.numel() != oc { fail bonnx_engine.Error.InvalidNode { what: "DeformConv bias length mismatch" } }
+        let bd: Vec<f64> = Vec.with_capacity(oc)
+        for i in 0..oc { bd.push(deform_scalar(bt, i)?) }
+        bd
+    } else { Vec.new<f64>() }
+    let out: Vec<f64> = Vec.filled(n * oc * oh * ow, 0.0f64)
+    let ics_per_group = cin_g
+    let ocs_per_group = oc / group
+    let ics_per_og = cin / offset_group
+    for ni in 0..n {
+        for oci in 0..oc {
+            for ici in 0..cin {
+                if ici / ics_per_group != oci / ocs_per_group { continue }
+                let og = ici / ics_per_og
+                for oy in 0..oh {
+                    let base_y = -pads[0] + strides[0] * oy.to_i64()
+                    for ox in 0..ow {
+                        let base_x = -pads[1] + strides[1] * ox.to_i64()
+                        let acc = 0.0f64
+                        for ky in 0..kh {
+                            for kx in 0..kw {
+                                let kpos = ky * kw + kx
+                                let off_ch = (og * kh * kw + kpos) * 2u64
+                                let off_idx = ((ni * od[1] + off_ch) * oh + oy) * ow + ox
+                                let off_y = off_data[off_idx]
+                                let off_x = off_data[off_idx + (oh * ow)]
+                                let sy = (base_y + ky.to_i64() * dilations[0]).to_f64() + off_y
+                                let sx = (base_x + kx.to_i64() * dilations[1]).to_f64() + off_x
+                                let sample = deform_bilinear(x, is_f32, ni, ici, cin, ih, iw, sy, sx)
+                                let wv = w_data[((oci * cin_g + (ici % ics_per_group)) * kh + ky) * kw + kx]
+                                let mv: f64 = if has_mask {
+                                    mask_data[((ni * mask_c + (og * kh * kw + kpos)) * oh + oy) * ow + ox]
+                                } else { 1.0f64 }
+                                acc += sample * wv * mv
+                            }
+                        }
+                        out[((ni * oc + oci) * oh + oy) * ow + ox] += acc
+                    }
+                }
+            }
+            if bias is .Some(_) {
+                let b = bias_data[oci]
+                let base = (ni * oc + oci) * oh * ow
+                for p in 0..oh * ow { out[base + p] += b }
+            }
+        }
+    }
+    let out_shape = bonnx_core.Shape.new([n, oc, oh, ow])
+    if is_f32 {
+        let out32: Vec<f32> = Vec.with_capacity(out.len())
+        for v in out { out32.push(v.to_f32()) }
+        return bonnx_core.Tensor.f32(out_shape, out32)?
+    }
+    bonnx_core.Tensor.f64(out_shape, out)?
+}

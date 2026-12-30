@@ -1,0 +1,285 @@
+namespace bonnx_pipelines
+
+/// Convert a tokenizer output into the three ONNX inputs BERT/MiniLM expects.
+pub fn input_tensors(
+    move enc: bonnx_wordpiece.Encoding,
+) -> Map<str, bonnx_core.Tensor> fails { bonnx_core.Error } {
+    let n = enc.ids.len()
+    let ids = bonnx_core.Tensor.i64(bonnx_core.Shape.of_2(1u64, n), enc.ids)?
+    let types = bonnx_core.Tensor.i64(bonnx_core.Shape.of_2(1u64, n), enc.type_ids)?
+    let mask = bonnx_core.Tensor.i64(bonnx_core.Shape.of_2(1u64, n), enc.attention_mask)?
+    let inputs: Map<str, bonnx_core.Tensor> = Map.new<str, bonnx_core.Tensor>()
+    inputs.insert("input_ids", move ids)
+    inputs.insert("attention_mask", move mask)
+    inputs.insert("token_type_ids", move types)
+    inputs
+}
+
+/// Attention-mask mean pooling for `[batch, seq, hidden]` token embeddings,
+/// with optional L2 normalization of each pooled row.
+pub fn mean_pool_normalize(
+    hidden: bonnx_core.Tensor,
+    mask: bonnx_core.Tensor,
+    normalize: bool,
+) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    if hidden.rank() != 3u64 { fail bonnx_engine.Error.InvalidNode { what: "mean_pool needs rank-3 hidden state" } }
+    if mask.rank() != 2u64 { fail bonnx_engine.Error.InvalidNode { what: "mean_pool needs rank-2 mask" } }
+    let hd = hidden.shape.dims()
+    let md = mask.shape.dims()
+    let batch = hd[0]
+    let seq = hd[1]
+    let features = hd[2]
+    if md[0] != batch || md[1] != seq { fail bonnx_engine.Error.InvalidNode { what: "mean_pool batch/seq mismatch" } }
+    let hv = hidden.f32_view() ?? fail bonnx_engine.Error.UnsupportedDType { dtype: hidden.dtype().to_onnx() }
+    let mv = mask.i64_view() ?? fail bonnx_engine.Error.InvalidNode { what: "mean_pool mask must be i64" }
+    let out: Vec<f32> = Vec.filled(batch * features, 0.0f32)
+    for b in 0..batch {
+        let sum: Vec<f32> = Vec.filled(features, 0.0f32)
+        let count = 0u64
+        for s in 0..seq {
+            if mv[b * seq + s] == 0i64 { continue }
+            count += 1u64
+            let base = (b * seq + s) * features
+            for f in 0..features { sum[f] += hv[base + f] }
+        }
+        let denom: f32 = if count == 0u64 { 1.0f32 } else { count.to_f32() }
+        let out_base = b * features
+        let norm_sq = 0.0f32
+        for f in 0..features {
+            let value = sum[f] / denom
+            out[out_base + f] = value
+            norm_sq += value * value
+        }
+        if normalize {
+            let norm = std.f32.sqrt(norm_sq)
+            let scale: f32 = if norm > 0.0f32 { 1.0f32 / norm } else { 1.0f32 }
+            for f in 0..features { out[out_base + f] = out[out_base + f] * scale }
+        }
+    }
+    bonnx_core.Tensor.f32(bonnx_core.Shape.of_2(batch, features), move out)?
+}
+
+/// Optional L2 normalization for `[batch, features]` already-pooled embeddings.
+pub fn normalize_rows(
+    x: bonnx_core.Tensor,
+    normalize: bool,
+) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    if x.rank() != 2u64 { fail bonnx_engine.Error.InvalidNode { what: "normalize_rows needs rank-2 tensor" } }
+    if !normalize { return x.clone() }
+    let d = x.shape.dims()
+    let batch = d[0]
+    let features = d[1]
+    let xv = x.f32_view() ?? fail bonnx_engine.Error.UnsupportedDType { dtype: x.dtype().to_onnx() }
+    let out: Vec<f32> = Vec.filled(batch * features, 0.0f32)
+    for b in 0..batch {
+        let base = b * features
+        let norm_sq = 0.0f32
+        for f in 0..features {
+            let v = xv[base + f]
+            norm_sq += v * v
+        }
+        let norm = std.f32.sqrt(norm_sq)
+        let scale: f32 = if norm > 0.0f32 { 1.0f32 / norm } else { 1.0f32 }
+        for f in 0..features { out[base + f] = xv[base + f] * scale }
+    }
+    bonnx_core.Tensor.f32(bonnx_core.Shape.of_2(batch, features), move out)?
+}
+
+/// Pool rank-3 token states `[batch, seq, hidden]` via attention-mask mean pooling,
+/// or pass through rank-2 pooled embeddings `[batch, hidden]`, with optional L2 normalization.
+pub fn pool_or_normalize(
+    out: bonnx_core.Tensor,
+    mask: bonnx_core.Tensor,
+    normalize: bool,
+) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    if out.rank() == 3u64 {
+        mean_pool_normalize(out, mask, normalize)?
+    } else if out.rank() == 2u64 {
+        normalize_rows(out, normalize)?
+    } else {
+        fail bonnx_engine.Error.InvalidNode { what: "embedding output must be rank-2 or rank-3" }
+    }
+}
+
+/// Choose the primary embedding output name from `graph` without hardcoding one architecture.
+/// Checks `sentence_embedding`, `last_hidden_state`, `token_embeddings`, and `pooler_output`,
+/// falling back to the first graph output.
+pub fn pick_embed_output_name(graph: bonnx_model.Graph) -> str {
+    let preferred: [str] = ["sentence_embedding", "last_hidden_state", "token_embeddings", "pooler_output"]
+    for want in preferred {
+        for output in graph.outputs {
+            if output.name == want { return output.name.clone() }
+        }
+    }
+    if graph.outputs.len() > 0u64 { graph.outputs[0].name.clone() } else { "" }
+}
+
+/// Choose the primary scoring output name for a cross-encoder / sequence-classification graph.
+/// Checks `logits`, `score`, `scores`, and `output`, falling back to the first graph output.
+pub fn pick_score_output_name(graph: bonnx_model.Graph) -> str {
+    let preferred: [str] = ["logits", "score", "scores", "output"]
+    for want in preferred {
+        for output in graph.outputs {
+            if output.name == want { return output.name.clone() }
+        }
+    }
+    if graph.outputs.len() > 0u64 { graph.outputs[0].name.clone() } else { "" }
+}
+
+/// Read the static embedding dimension for `output_name` from `[B, S, D]` or `[B, D]`,
+/// returning `0` when dynamic or absent.
+pub fn infer_embed_dim(graph: bonnx_model.Graph, output_name: str) -> u64 {
+    for output in graph.outputs {
+        if output.name == output_name {
+            let n = output.shape.dims.len()
+            if n == 3u64 {
+                if output.shape.dims[2].value is .Some(v) && v > 0i64 { return v.to_u64() }
+            } else if n == 2u64 {
+                if output.shape.dims[1].value is .Some(v) && v > 0i64 { return v.to_u64() }
+            }
+        }
+    }
+    0u64
+}
+
+/// Convert a tokenizer output into the ONNX inputs declared by `graph`,
+/// including `attention_mask` and `token_type_ids` only when present in `graph.inputs`.
+pub fn input_tensors_for_graph(
+    move enc: bonnx_wordpiece.Encoding,
+    graph: bonnx_model.Graph,
+) -> Map<str, bonnx_core.Tensor> fails { bonnx_core.Error } {
+    let want_mask = false
+    let want_types = false
+    for inp in graph.inputs {
+        if inp.name == "attention_mask" { want_mask = true }
+        if inp.name == "token_type_ids" { want_types = true }
+    }
+    let n = enc.ids.len()
+    let ids = bonnx_core.Tensor.i64(bonnx_core.Shape.of_2(1u64, n), enc.ids)?
+    let inputs: Map<str, bonnx_core.Tensor> = Map.new<str, bonnx_core.Tensor>()
+    inputs.insert("input_ids", move ids)
+    if want_mask {
+        let mask = bonnx_core.Tensor.i64(bonnx_core.Shape.of_2(1u64, n), enc.attention_mask)?
+        inputs.insert("attention_mask", move mask)
+    }
+    if want_types {
+        let types = bonnx_core.Tensor.i64(bonnx_core.Shape.of_2(1u64, n), enc.type_ids)?
+        inputs.insert("token_type_ids", move types)
+    }
+    inputs
+}
+
+/// Convert a tokenizer output into the ONNX inputs expected by `model`.
+pub fn input_tensors_for_model(
+    move enc: bonnx_wordpiece.Encoding,
+    model: bonnx_model.Model,
+) -> Map<str, bonnx_core.Tensor> fails { bonnx_core.Error } {
+    input_tensors_for_graph(move enc, model.graph)?
+}
+
+/// Minimal runtime wrapper for a transformer embedding ONNX graph.
+pub struct MiniLm {
+    pub tokenizer: bonnx_tokenizers.Tokenizer
+    priv session: bonnx_runtime.Session
+    pub max_length: u64 = 512u64
+    pub normalize: bool = true
+}
+
+pub fn MiniLm.new(
+    move tokenizer: bonnx_wordpiece.WordPiece,
+    move session: bonnx_runtime.Session,
+    max_length: u64,
+) -> MiniLm {
+    MiniLm { tokenizer: bonnx_tokenizers.Tokenizer.WordPiece(move tokenizer), session, max_length, normalize: true }
+}
+
+pub fn MiniLm.from_tokenizer(
+    move tokenizer: bonnx_tokenizers.Tokenizer,
+    move session: bonnx_runtime.Session,
+    max_length: u64,
+) -> MiniLm {
+    MiniLm { tokenizer, session, max_length, normalize: true }
+}
+
+pub fn MiniLm.hidden_size(m: MiniLm) -> u64 fails { bonnx_engine.Error } {
+    let name = pick_embed_output_name(m.session.model.graph)
+    if name.len() == 0u64 { fail bonnx_engine.Error.MissingOutput { name: "embedding" } }
+    let d = infer_embed_dim(m.session.model.graph, name)
+    if d == 0u64 { fail bonnx_engine.Error.InvalidNode { what: "static hidden size required" } }
+    d
+}
+
+pub fn MiniLm.embed(
+    m: MiniLm,
+    text: str,
+) -> bonnx_core.Tensor needs { bonnx_engine.Compute } fails { bonnx_engine.Error, bonnx_core.Error } {
+    let enc = m.tokenizer.encode(text, m.max_length)
+    let n = enc.ids.len()
+    let mask = bonnx_core.Tensor.i64(bonnx_core.Shape.of_2(1u64, n), enc.attention_mask.clone())?
+    let inputs = input_tensors_for_model(move enc, m.session.model)?
+    let outputs = m.session.run(inputs)?
+    let out_name = pick_embed_output_name(m.session.model.graph)
+    let raw = outputs.lookup_str(out_name) ?? fail bonnx_engine.Error.MissingOutput { name: out_name }
+    pool_or_normalize(raw, mask, m.normalize)?
+}
+
+
+/// Cross-encoder reranker wrapper for transformer sequence-classification graphs
+/// (for example `ms-marco-MiniLM-L-6-v2`) with a `logits` output.
+pub struct Reranker {
+    pub tokenizer: bonnx_tokenizers.Tokenizer
+    priv session: bonnx_runtime.Session
+    pub max_length: u64 = 512u64
+}
+
+pub fn Reranker.new(
+    move tokenizer: bonnx_wordpiece.WordPiece,
+    move session: bonnx_runtime.Session,
+    max_length: u64,
+) -> Reranker {
+    Reranker { tokenizer: bonnx_tokenizers.Tokenizer.WordPiece(move tokenizer), session, max_length }
+}
+
+pub fn Reranker.from_tokenizer(
+    move tokenizer: bonnx_tokenizers.Tokenizer,
+    move session: bonnx_runtime.Session,
+    max_length: u64,
+) -> Reranker {
+    Reranker { tokenizer, session, max_length }
+}
+
+pub fn Reranker.logit(
+    m: Reranker,
+    query: str,
+    document: str,
+) -> f32 needs { bonnx_engine.Compute } fails { bonnx_engine.Error, bonnx_core.Error } {
+    let enc = m.tokenizer.encode_pair(query, document, m.max_length)
+    let inputs = input_tensors_for_model(move enc, m.session.model)?
+    let outputs = m.session.run(inputs)?
+    let out_name = pick_score_output_name(m.session.model.graph)
+    let logits = outputs.lookup_str(out_name) ?? fail bonnx_engine.Error.MissingOutput { name: out_name }
+    let v = logits.f32_view() ?? fail bonnx_engine.Error.UnsupportedDType { dtype: logits.dtype().to_onnx() }
+    if v.len() == 0u64 { fail bonnx_engine.Error.InvalidNode { what: "empty logits tensor" } }
+    v[0]
+}
+
+pub fn Reranker.score(
+    m: Reranker,
+    query: str,
+    document: str,
+) -> f32 needs { bonnx_engine.Compute } fails { bonnx_engine.Error, bonnx_core.Error } {
+    let l = m.logit(query, document)?
+    1.0f32 / (1.0f32 + std.f32.exp(-l))
+}
+
+pub fn Reranker.scores(
+    m: Reranker,
+    query: str,
+    documents: [str],
+) -> Vec<f32> needs { bonnx_engine.Compute } fails { bonnx_engine.Error, bonnx_core.Error } {
+    let out: Vec<f32> = Vec.with_capacity(documents.len())
+    for i in 0..documents.len() {
+        out.push(m.score(query, documents[i])?)
+    }
+    out
+}

@@ -1,0 +1,15 @@
+namespace bonnx_core
+
+/// Shape and tensor operation failures.
+@derive(Eq, Show)
+pub enum Error {
+    ShapeOverflow { dim0: u64, dim1: u64 }
+    LengthMismatch { expected: u64, actual: u64 }
+    RankMismatch { expected: u64, actual: u64 }
+    DTypeMismatch { expected: DType, actual: DType }
+    AxisOutOfBounds { axis: i64, rank: u64 }
+    IndexOutOfBounds { axis: u64, index: i64, dim: u64 }
+    BroadcastMismatch { left: u64, right: u64 }
+    InvalidArgument { what: str }
+    Unsupported { what: str }
+}

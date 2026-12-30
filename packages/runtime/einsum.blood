@@ -1,0 +1,356 @@
+namespace bonnx_runtime
+
+priv struct EinsumPlan {
+    operand_labels: Vec<Vec<u64>>,
+    operand_strides: Vec<Vec<u64>>,
+    out_labels: Vec<u64>,
+    out_strides: Vec<u64>,
+    out_shape: bonnx_core.Shape,
+    dims: Vec<u64>,
+    present_labels: Vec<u64>,
+    label_strides: Vec<u64>,
+    total_iters: u64,
+}
+
+@inline
+priv fn einsum_letter(b: u8) -> Option<u64> {
+    if b >= 97u8 && b <= 122u8 { return Option.Some((b - 97u8).to_u64()) }
+    if b >= 65u8 && b <= 90u8 { return Option.Some((b - 65u8 + 26u8).to_u64()) }
+    Option.None
+}
+
+priv fn einsum_compact(eq: str) -> str {
+    let out: str = ""
+    for i in 0..eq.len {
+        let b = eq.byte(i)
+        if b != 32u8 && b != 10u8 && b != 13u8 && b != 9u8 { out.push_char(std.text.Char(b.to_u32())) }
+    }
+    out
+}
+
+priv fn einsum_split_terms(lhs: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let start = 0u64
+    for i in 0..lhs.len {
+        if lhs.byte(i) == 44u8 {
+            out.push(lhs[start..i].clone())
+            start = i + 1u64
+        }
+    }
+    out.push(lhs[start..lhs.len].clone())
+    out
+}
+
+priv fn einsum_analyze_term(term: str, rank: u64) -> (Vec<u64>, u64) fails { bonnx_engine.Error } {
+    let letters: Vec<u64> = Vec.new<u64>()
+    let has_ellipsis = false
+    let i = 0u64
+    while i < term.len {
+        let b = term.byte(i)
+        if b == 46u8 && i + 2u64 < term.len && term.byte(i + 1u64) == 46u8 && term.byte(i + 2u64) == 46u8 {
+            if has_ellipsis { fail bonnx_engine.Error.InvalidNode { what: "Einsum term has more than one ellipsis" } }
+            has_ellipsis = true
+            i += 3u64
+        } else if einsum_letter(b) is .Some(v) {
+            letters.push(v)
+            i += 1u64
+        } else {
+            fail bonnx_engine.Error.InvalidNode { what: "Einsum contains an invalid subscript" }
+        }
+    }
+    if !has_ellipsis {
+        if letters.len() != rank { fail bonnx_engine.Error.InvalidNode { what: "Einsum operand rank does not match equation" } }
+        return (letters, 0u64)
+    }
+    if rank < letters.len() { fail bonnx_engine.Error.InvalidNode { what: "Einsum ellipsis operand rank too small" } }
+    (letters, rank - letters.len())
+}
+
+priv fn einsum_build_plan(equation: str, inputs: [view bonnx_core.Tensor]) -> EinsumPlan fails { bonnx_engine.Error } {
+    let eq = einsum_compact(equation)
+    let arrow: Option<u64> = Option.None
+    for i in 0..eq.len {
+        if eq.byte(i) == 45u8 && i + 1u64 < eq.len && eq.byte(i + 1u64) == 62u8 {
+            arrow = Option.Some(i)
+            break
+        }
+    }
+    let lhs_end: u64 = if arrow is .Some(v) { v } else { eq.len }
+    let lhs = eq[0..lhs_end].clone()
+    let rhs: str = if arrow is .Some(v) { eq[v + 2u64..eq.len].clone() } else { "" }
+    let explicit_output = arrow is .Some(_)
+    let terms = einsum_split_terms(lhs)
+    if terms.len() != inputs.len() {
+        fail bonnx_engine.Error.InvalidNode { what: "Einsum operand count does not match equation" }
+    }
+    let term_letters: Vec<Vec<u64>> = Vec.with_capacity(terms.len())
+    let term_ell: Vec<u64> = Vec.with_capacity(terms.len())
+    let max_ell = 0u64
+    for i in 0..terms.len() {
+        let (letters, ell) = einsum_analyze_term(terms[i], inputs[i].rank())?
+        term_letters.push(letters)
+        term_ell.push(ell)
+        if ell > max_ell { max_ell = ell }
+    }
+    let label_count = 52u64 + max_ell
+    let dims: Vec<u64> = Vec.filled(label_count, 0u64)
+    let seen: Vec<bool> = Vec.filled(label_count, false)
+    let operand_labels: Vec<Vec<u64>> = Vec.with_capacity(inputs.len())
+    for i in 0..terms.len() {
+        let shape = inputs[i].shape.dims()
+        let ell = term_ell[i]
+        let labels: Vec<u64> = Vec.with_capacity(shape.len())
+        let ell_start: u64 = if max_ell > ell { 52u64 + (max_ell - ell) } else { 52u64 }
+        let ti = 0u64
+        while ti < terms[i].len {
+            let b = terms[i].byte(ti)
+            if b == 46u8 && ti + 2u64 < terms[i].len && terms[i].byte(ti + 1u64) == 46u8 && terms[i].byte(ti + 2u64) == 46u8 {
+                for k in 0..ell { labels.push(ell_start + k) }
+                ti += 3u64
+            } else {
+                let l = einsum_letter(b) ?? fail bonnx_engine.Error.InvalidNode { what: "Einsum invalid subscript" }
+                labels.push(l)
+                ti += 1u64
+            }
+        }
+        if labels.len() != shape.len() { fail bonnx_engine.Error.InvalidNode { what: "Einsum operand rank mismatch" } }
+        for axis in 0..labels.len() {
+            let lbl = labels[axis]
+            let d = shape[axis]
+            if !seen[lbl] {
+                dims[lbl] = d
+                seen[lbl] = true
+            } else if lbl >= 52u64 {
+                if dims[lbl] == d || d == 1u64 { let _ = lbl }
+                else if dims[lbl] == 1u64 { dims[lbl] = d }
+                else { fail bonnx_engine.Error.InvalidNode { what: "Einsum ellipsis dimensions do not broadcast" } }
+            } else if dims[lbl] != d {
+                fail bonnx_engine.Error.InvalidNode { what: "Einsum label dimensions mismatch" }
+            }
+        }
+        operand_labels.push(labels)
+    }
+    let out_labels: Vec<u64> = Vec.new<u64>()
+    if explicit_output {
+        let rhs_local = rhs
+        let ti = 0u64
+        while ti < rhs_local.len {
+            let b = rhs_local.byte(ti)
+            if b == 46u8 && ti + 2u64 < rhs_local.len && rhs_local.byte(ti + 1u64) == 46u8 && rhs_local.byte(ti + 2u64) == 46u8 {
+                for k in 0..max_ell { out_labels.push(52u64 + k) }
+                ti += 3u64
+            } else {
+                let l = einsum_letter(b) ?? fail bonnx_engine.Error.InvalidNode { what: "Einsum invalid output subscript" }
+                if !seen[l] { fail bonnx_engine.Error.InvalidNode { what: "Einsum output label not in inputs" } }
+                out_labels.push(l)
+                ti += 1u64
+            }
+        }
+    } else {
+        if max_ell > 0u64 {
+            let ell_used = false
+            for i in 0..operand_labels.len() {
+                if term_ell[i] > 0u64 { ell_used = true }
+            }
+            if ell_used {
+                for k in 0..max_ell { out_labels.push(52u64 + k) }
+            }
+        }
+        for lbl in 0..52u64 {
+            let count = 0u64
+            for i in 0..operand_labels.len() {
+                for l in operand_labels[i] { if l == lbl { count += 1u64 } }
+            }
+            if count == 1u64 { out_labels.push(lbl) }
+        }
+    }
+    let out_dims: Vec<u64> = Vec.with_capacity(out_labels.len())
+    for lbl in out_labels { out_dims.push(dims[lbl]) }
+    let out_shape = bonnx_core.Shape.new(out_dims)
+    let out_strides = out_shape.strides()
+    let present_labels: Vec<u64> = Vec.new<u64>()
+    for lbl in 0..label_count {
+        if seen[lbl] { present_labels.push(lbl) }
+    }
+    let label_strides: Vec<u64> = Vec.filled(present_labels.len(), 1u64)
+    let p = 1u64
+    if present_labels.len() > 0u64 {
+        let idx = present_labels.len()
+        while idx > 0u64 {
+            idx -= 1u64
+            let dim = dims[present_labels[idx]]
+            label_strides[idx] = p
+            p *= dim
+        }
+    }
+    let total_iters = p
+    let operand_strides: Vec<Vec<u64>> = Vec.with_capacity(inputs.len())
+    for i in 0..inputs.len() {
+        let shape = inputs[i].shape.dims()
+        let strides: Vec<u64> = Vec.filled(shape.len(), 1u64)
+        let s = 1u64
+        if shape.len() > 0u64 {
+            let k = shape.len()
+            while k > 0u64 {
+                k -= 1u64
+                strides[k] = s
+                s *= shape[k]
+            }
+        }
+        for ax in 0..shape.len() {
+            let lbl = operand_labels[i][ax]
+            if lbl >= 52u64 && dims[lbl] != shape[ax] { strides[ax] = 0u64 }
+        }
+        operand_strides.push(strides)
+    }
+    EinsumPlan {
+        operand_labels,
+        operand_strides,
+        out_labels,
+        out_strides,
+        out_shape,
+        dims,
+        present_labels,
+        label_strides,
+        total_iters,
+    }
+}
+
+@inline
+priv fn einsum_operand_index(
+    plan: EinsumPlan,
+    operand: u64,
+    coords: [u64],
+) -> u64 {
+    let labels = plan.operand_labels[operand]
+    let strides = plan.operand_strides[operand]
+    let idx = 0u64
+    for ax in 0..labels.len() {
+        idx += coords[labels[ax]] * strides[ax]
+    }
+    idx
+}
+
+@inline
+priv fn einsum_output_index(plan: EinsumPlan, coords: [u64]) -> u64 {
+    let idx = 0u64
+    for ax in 0..plan.out_labels.len() {
+        idx += coords[plan.out_labels[ax]] * plan.out_strides[ax]
+    }
+    idx
+}
+
+priv fn einsum_fill_coords(plan: EinsumPlan, iter: u64, mut coords: [u64]) {
+    for i in 0..plan.present_labels.len() {
+        let lbl = plan.present_labels[i]
+        coords[lbl] = (iter / plan.label_strides[i]) % plan.dims[lbl]
+    }
+}
+
+pub fn einsum_unary_tensor(x: bonnx_core.Tensor, equation: str) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    let plan = einsum_build_plan(equation, [x])?
+    let out_n = plan.out_shape.numel() ?? 0u64
+    let coords: Vec<u64> = Vec.filled(plan.dims.len(), 0u64)
+    if x.dtype() == bonnx_core.DType.F32 {
+        let xv = x.f32_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f32 view" }
+        let out: Vec<f32> = Vec.filled(out_n, 0.0f32)
+        for it in 0..plan.total_iters {
+            einsum_fill_coords(plan, it, mut coords)
+            let oi = einsum_operand_index(plan, 0u64, coords.view_of())
+            let out_i = einsum_output_index(plan, coords.view_of())
+            out[out_i] += xv[oi]
+        }
+        return bonnx_core.Tensor.f32(plan.out_shape, out)?
+    }
+    if x.dtype() == bonnx_core.DType.F64 {
+        let xv = x.f64_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f64 view" }
+        let out: Vec<f64> = Vec.filled(out_n, 0.0f64)
+        for it in 0..plan.total_iters {
+            einsum_fill_coords(plan, it, mut coords)
+            let oi = einsum_operand_index(plan, 0u64, coords.view_of())
+            let out_i = einsum_output_index(plan, coords.view_of())
+            out[out_i] += xv[oi]
+        }
+        return bonnx_core.Tensor.f64(plan.out_shape, out)?
+    }
+    fail bonnx_engine.Error.UnsupportedDType { dtype: x.dtype().to_onnx() }
+}
+
+pub fn einsum_binary_tensor(a: bonnx_core.Tensor, b: bonnx_core.Tensor, equation: str) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    if a.dtype() != b.dtype() { fail bonnx_engine.Error.UnsupportedCast { from: b.dtype(), to: a.dtype() } }
+    let plan = einsum_build_plan(equation, [a, b])?
+    let out_n = plan.out_shape.numel() ?? 0u64
+    let coords: Vec<u64> = Vec.filled(plan.dims.len(), 0u64)
+    if a.dtype() == bonnx_core.DType.F32 {
+        let av = a.f32_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f32 view" }
+        let bv = b.f32_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f32 view" }
+        let out: Vec<f32> = Vec.filled(out_n, 0.0f32)
+        for it in 0..plan.total_iters {
+            einsum_fill_coords(plan, it, mut coords)
+            let ai = einsum_operand_index(plan, 0u64, coords.view_of())
+            let bi = einsum_operand_index(plan, 1u64, coords.view_of())
+            let out_i = einsum_output_index(plan, coords.view_of())
+            out[out_i] += av[ai] * bv[bi]
+        }
+        return bonnx_core.Tensor.f32(plan.out_shape, out)?
+    }
+    if a.dtype() == bonnx_core.DType.F64 {
+        let av = a.f64_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f64 view" }
+        let bv = b.f64_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f64 view" }
+        let out: Vec<f64> = Vec.filled(out_n, 0.0f64)
+        for it in 0..plan.total_iters {
+            einsum_fill_coords(plan, it, mut coords)
+            let ai = einsum_operand_index(plan, 0u64, coords.view_of())
+            let bi = einsum_operand_index(plan, 1u64, coords.view_of())
+            let out_i = einsum_output_index(plan, coords.view_of())
+            out[out_i] += av[ai] * bv[bi]
+        }
+        return bonnx_core.Tensor.f64(plan.out_shape, out)?
+    }
+    fail bonnx_engine.Error.UnsupportedDType { dtype: a.dtype().to_onnx() }
+}
+
+/// General N-ary Einsum. The plan already carries per-operand labels and
+/// strides; this multiplies all operands elementwise at each label
+/// coordinate and accumulates into the output, supporting any operand count.
+pub fn einsum_tensors(inputs: [view bonnx_core.Tensor], equation: str) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    if inputs.len() == 0u64 { fail bonnx_engine.Error.InvalidNode { what: "Einsum needs at least 1 input" } }
+    let dtype = inputs[0].dtype()
+    if dtype != bonnx_core.DType.F32 && dtype != bonnx_core.DType.F64 {
+        fail bonnx_engine.Error.UnsupportedDType { dtype: dtype.to_onnx() }
+    }
+    for i in 0..inputs.len() {
+        if inputs[i].dtype() != dtype { fail bonnx_engine.Error.UnsupportedCast { from: inputs[i].dtype(), to: dtype } }
+    }
+    let plan = einsum_build_plan(equation, inputs)?
+    let out_n = plan.out_shape.numel() ?? 0u64
+    let coords: Vec<u64> = Vec.filled(plan.dims.len(), 0u64)
+    if dtype == bonnx_core.DType.F32 {
+        let out: Vec<f32> = Vec.filled(out_n, 0.0f32)
+        for it in 0..plan.total_iters {
+            einsum_fill_coords(plan, it, mut coords)
+            let prod = 1.0f32
+            for op in 0..inputs.len() {
+                let idx = einsum_operand_index(plan, op, coords.view_of())
+                let src = inputs[op].f32_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f32 view" }
+                prod *= src[idx]
+            }
+            let out_i = einsum_output_index(plan, coords.view_of())
+            out[out_i] += prod
+        }
+        return bonnx_core.Tensor.f32(plan.out_shape, out)?
+    }
+    let out: Vec<f64> = Vec.filled(out_n, 0.0f64)
+    for it in 0..plan.total_iters {
+        einsum_fill_coords(plan, it, mut coords)
+        let prod = 1.0f64
+        for op in 0..inputs.len() {
+            let idx = einsum_operand_index(plan, op, coords.view_of())
+            let src = inputs[op].f64_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f64 view" }
+            prod *= src[idx]
+        }
+        let out_i = einsum_output_index(plan, coords.view_of())
+        out[out_i] += prod
+    }
+    bonnx_core.Tensor.f64(plan.out_shape, out)?
+}

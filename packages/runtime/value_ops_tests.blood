@@ -1,0 +1,1007 @@
+namespace bonnx_runtime
+
+priv fn v_node(op: str, domain: str, inputs: Vec<str>, outputs: Vec<str>, attrs: Vec<bonnx_model.Attribute>) -> bonnx_model.Node {
+    bonnx_model.Node { op_type: op.clone(), domain: domain.clone(), inputs: inputs.clone(), outputs: outputs.clone(), attributes: attrs.clone() }
+}
+
+priv fn v_model(move nodes: Vec<bonnx_model.Node>, move inputs: Vec<str>, move outputs: Vec<str>, move initializers: Vec<bonnx_model.Tensor>) -> bonnx_model.Model {
+    let graph_inputs: Vec<bonnx_model.ValueInfo> = Vec.with_capacity(inputs.len())
+    for name in move inputs { graph_inputs.push(bonnx_model.ValueInfo { name }) }
+    let graph_outputs: Vec<bonnx_model.ValueInfo> = Vec.with_capacity(outputs.len())
+    for name in move outputs { graph_outputs.push(bonnx_model.ValueInfo { name }) }
+    bonnx_model.Model {
+        ir_version: 8i64,
+        graph: bonnx_model.Graph {
+            name: "value_test",
+            nodes,
+            initializers,
+            inputs: graph_inputs,
+            outputs: graph_outputs,
+        },
+    }
+}
+
+priv fn v_attrs1(name: str, s: str) -> Vec<bonnx_model.Attribute> {
+    [bonnx_model.Attribute { name: name.clone(), attr_type: 3, s: Option.Some(std.bytes.of_str(s)) }]
+}
+
+priv fn v_attrs_int(name: str, value: i64) -> Vec<bonnx_model.Attribute> {
+    [bonnx_model.Attribute { name: name.clone(), attr_type: 2, i: Option.Some(value) }]
+}
+
+priv fn strt(move shape: bonnx_core.Shape, values: Vec<str>) -> bonnx_engine.Value fails { bonnx_engine.Error } {
+    let data: Vec<Vec<u8>> = Vec.with_capacity(values.len())
+    for s in values { data.push(std.bytes.of_str(s)) }
+    bonnx_engine.Value.Strings(bonnx_engine.StringTensor.new(move shape, data)?)
+}
+
+
+test "StringConcat broadcasts and concatenates UTF-8 bytes" {
+    let model = v_model(
+        [v_node("StringConcat", "", ["x", "y"], ["z"], Vec.new<bonnx_model.Attribute>())],
+        ["x", "y"], ["z"], Vec.new<bonnx_model.Tensor>(),
+    )
+    let session = Session.load(move model)?
+    let inputs: Map<str, bonnx_engine.Value> = Map.new<str, bonnx_engine.Value>()
+    inputs.insert("x", strt(bonnx_core.Shape.of_1(3u64), ["cat", "dog", "snake"])?)
+    inputs.insert("y", strt(bonnx_core.Shape.scalar(), ["s"])?)
+    let outputs = provide { bonnx_engine.Compute.Cpu } { session.run_values(inputs)? }
+    let z = outputs.get_str("z")?
+    let zs = bonnx_engine.Value.as_strings(z)?
+    assert zs.shape == bonnx_core.Shape.of_1(3u64)
+    assert zs.at(0u64) == "cats"
+    assert zs.at(1u64) == "dogs"
+    assert zs.at(2u64) == "snakes"
+
+    let model2 = v_model(
+        [v_node("StringConcat", "", ["x", "y"], ["z"], Vec.new<bonnx_model.Attribute>())],
+        ["x", "y"], ["z"], Vec.new<bonnx_model.Tensor>(),
+    )
+    let session2 = Session.load(move model2)?
+    let inputs2: Map<str, bonnx_engine.Value> = Map.new<str, bonnx_engine.Value>()
+    inputs2.insert("x", strt(bonnx_core.Shape.of_1(2u64), ["的", "中"])?)
+    inputs2.insert("y", strt(bonnx_core.Shape.of_1(2u64), ["的", "中"])?)
+    let outputs2 = provide { bonnx_engine.Compute.Cpu } { session2.run_values(inputs2)? }
+    let zs2 = bonnx_engine.Value.as_strings(outputs2.get_str("z")?)? 
+    assert zs2.at(0u64) == "的的"
+    assert zs2.at(1u64) == "中中"
+}
+
+test "StringSplit matches reference delimiter, whitespace, maxsplit and padding" {
+    // delimiter "." on two strings
+    let model = v_model(
+        [v_node("StringSplit", "", ["x"], ["y", "z"], v_attrs1("delimiter", "."))],
+        ["x"], ["y", "z"], Vec.new<bonnx_model.Tensor>(),
+    )
+    let session = Session.load(move model)?
+    let inputs: Map<str, bonnx_engine.Value> = Map.new<str, bonnx_engine.Value>()
+    inputs.insert("x", strt(bonnx_core.Shape.of_1(2u64), ["abc.com", "def.net"])?)
+    let outputs = provide { bonnx_engine.Compute.Cpu } { session.run_values(inputs)? }
+    let y = bonnx_engine.Value.as_strings(outputs.get_str("y")?)? 
+    assert y.shape == bonnx_core.Shape.of_2(2u64, 2u64)
+    assert y.at(0u64) == "abc" && y.at(1u64) == "com" && y.at(2u64) == "def" && y.at(3u64) == "net"
+    let z = bonnx_engine.Value.as_tensor(outputs.get_str("z")?)? 
+    assert z.i64_view() == Option.Some([2i64, 2])
+
+    // consecutive delimiters
+    let model2 = v_model(
+        [v_node("StringSplit", "", ["x"], ["y", "z"], v_attrs1("delimiter", "-"))],
+        ["x"], ["y", "z"], Vec.new<bonnx_model.Tensor>(),
+    )
+    let session2 = Session.load(move model2)?
+    let inputs2: Map<str, bonnx_engine.Value> = Map.new<str, bonnx_engine.Value>()
+    inputs2.insert("x", strt(bonnx_core.Shape.of_1(2u64), ["o-n-n--x-", "o-n----nx"])?)
+    let outputs2 = provide { bonnx_engine.Compute.Cpu } { session2.run_values(inputs2)? }
+    let y2 = bonnx_engine.Value.as_strings(outputs2.get_str("y")?)? 
+    assert y2.shape == bonnx_core.Shape.of_2(2u64, 6u64)
+    assert y2.at(0u64) == "o" && y2.at(1u64) == "n" && y2.at(2u64) == "n" && y2.at(3u64) == "" && y2.at(4u64) == "x" && y2.at(5u64) == ""
+    assert y2.at(6u64) == "o" && y2.at(11u64) == "nx"
+
+    // default whitespace delimiter trims and collapses whitespace
+    let model3 = v_model(
+        [v_node("StringSplit", "", ["x"], ["y", "z"], Vec.new<bonnx_model.Attribute>())],
+        ["x"], ["y", "z"], Vec.new<bonnx_model.Tensor>(),
+    )
+    let session3 = Session.load(move model3)?
+    let inputs3: Map<str, bonnx_engine.Value> = Map.new<str, bonnx_engine.Value>()
+    inputs3.insert("x", strt(bonnx_core.Shape.of_1(3u64), ["hello world !", "  hello   world !", " hello world   ! "])?)
+    let outputs3 = provide { bonnx_engine.Compute.Cpu } { session3.run_values(inputs3)? }
+    let y3 = bonnx_engine.Value.as_strings(outputs3.get_str("y")?)? 
+    assert y3.shape == bonnx_core.Shape.of_2(3u64, 3u64)
+    for r in 0..3u64 {
+        assert y3.at(r * 3u64) == "hello" && y3.at(r * 3u64 + 1u64) == "world" && y3.at(r * 3u64 + 2u64) == "!"
+    }
+
+    // maxsplit=2 with a 2x2 input
+    let model4 = v_model(
+        [v_node("StringSplit", "", ["x"], ["y", "z"], v_attrs_int("maxsplit", 2i64))],
+        ["x"], ["y", "z"], Vec.new<bonnx_model.Tensor>(),
+    )
+    let session4 = Session.load(move model4)?
+    let inputs4: Map<str, bonnx_engine.Value> = Map.new<str, bonnx_engine.Value>()
+    let flat: Vec<str> = ["hello world", "def.net", "o n n x", "the quick brown fox"]
+    inputs4.insert("x", strt(bonnx_core.Shape.of_2(2u64, 2u64), flat)?)
+    let outputs4 = provide { bonnx_engine.Compute.Cpu } { session4.run_values(inputs4)? }
+    let y4 = bonnx_engine.Value.as_strings(outputs4.get_str("y")?)? 
+    assert y4.shape == bonnx_core.Shape.new([2u64, 2u64, 3u64])
+    assert y4.at(0u64) == "hello" && y4.at(1u64) == "world" && y4.at(2u64) == ""
+    assert y4.at(3u64) == "def.net" && y4.at(4u64) == "" && y4.at(5u64) == ""
+    assert y4.at(6u64) == "o" && y4.at(7u64) == "n" && y4.at(8u64) == "n x"
+    let z4 = bonnx_engine.Value.as_tensor(outputs4.get_str("z")?)? 
+    assert z4.i64_view() == Option.Some([2i64, 1, 3, 3])
+
+    // empty input tensor
+    let model5 = v_model(
+        [v_node("StringSplit", "", ["x"], ["y", "z"], Vec.new<bonnx_model.Attribute>())],
+        ["x"], ["y", "z"], Vec.new<bonnx_model.Tensor>(),
+    )
+    let session5 = Session.load(move model5)?
+    let inputs5: Map<str, bonnx_engine.Value> = Map.new<str, bonnx_engine.Value>()
+    inputs5.insert("x", strt(bonnx_core.Shape.of_1(0u64), Vec.new<str>())?)
+    let outputs5 = provide { bonnx_engine.Compute.Cpu } { session5.run_values(inputs5)? }
+    let y5 = bonnx_engine.Value.as_strings(outputs5.get_str("y")?)? 
+    assert y5.shape == bonnx_core.Shape.of_2(0u64, 0u64)
+    let z5 = bonnx_engine.Value.as_tensor(outputs5.get_str("z")?)?
+    assert z5.shape == bonnx_core.Shape.of_1(0u64)
+}
+
+test "StringNormalizer stopwords, case actions, shapes and empty output" {
+    let attrs_stop: Vec<bonnx_model.Attribute> = [
+        bonnx_model.Attribute { name: "stopwords", attr_type: 8, strings: [std.bytes.of_str("monday")] },
+        bonnx_model.Attribute { name: "is_case_sensitive", attr_type: 2, i: Option.Some(1i64) },
+    ]
+    let model = v_model(
+        [v_node("StringNormalizer", "", ["x"], ["y"], attrs_stop)],
+        ["x"], ["y"], Vec.new<bonnx_model.Tensor>(),
+    )
+    let session = Session.load(move model)?
+    let inputs: Map<str, bonnx_engine.Value> = Map.new<str, bonnx_engine.Value>()
+    inputs.insert("x", strt(bonnx_core.Shape.of_1(4u64), ["monday", "tuesday", "wednesday", "thursday"])?)
+    let outputs = provide { bonnx_engine.Compute.Cpu } { session.run_values(inputs)? }
+    let y = bonnx_engine.Value.as_strings(outputs.get_str("y")?)? 
+    assert y.shape == bonnx_core.Shape.of_1(3u64)
+    assert y.at(0u64) == "tuesday" && y.at(1u64) == "wednesday" && y.at(2u64) == "thursday"
+
+    let attrs_upper: Vec<bonnx_model.Attribute> = [
+        bonnx_model.Attribute { name: "stopwords", attr_type: 8, strings: [std.bytes.of_str("monday")] },
+        bonnx_model.Attribute { name: "case_change_action", attr_type: 3, s: Option.Some(std.bytes.of_str("UPPER")) },
+    ]
+    let model2 = v_model(
+        [v_node("StringNormalizer", "", ["x"], ["y"], attrs_upper)],
+        ["x"], ["y"], Vec.new<bonnx_model.Tensor>(),
+    )
+    let session2 = Session.load(move model2)?
+    let inputs2: Map<str, bonnx_engine.Value> = Map.new<str, bonnx_engine.Value>()
+    let flat: Vec<str> = ["Monday", "tuesday", "wednesday", "Monday", "tuesday", "wednesday"]
+    inputs2.insert("x", strt(bonnx_core.Shape.of_2(1u64, 6u64), flat)?)
+    let outputs2 = provide { bonnx_engine.Compute.Cpu } { session2.run_values(inputs2)? }
+    let y2 = bonnx_engine.Value.as_strings(outputs2.get_str("y")?)? 
+    assert y2.shape == bonnx_core.Shape.of_2(1u64, 4u64)
+    assert y2.at(0u64) == "TUESDAY" && y2.at(1u64) == "WEDNESDAY" && y2.at(2u64) == "TUESDAY" && y2.at(3u64) == "WEDNESDAY"
+
+    let model3 = v_model(
+        [v_node("StringNormalizer", "", ["x"], ["y"], attrs_upper)],
+        ["x"], ["y"], Vec.new<bonnx_model.Tensor>(),
+    )
+    let session3 = Session.load(move model3)?
+    let inputs3: Map<str, bonnx_engine.Value> = Map.new<str, bonnx_engine.Value>()
+    inputs3.insert("x", strt(bonnx_core.Shape.of_1(2u64), ["monday", "monday"])?)
+    let outputs3 = provide { bonnx_engine.Compute.Cpu } { session3.run_values(inputs3)? }
+    let y3 = bonnx_engine.Value.as_strings(outputs3.get_str("y")?)? 
+    assert y3.shape == bonnx_core.Shape.of_1(1u64)
+    assert y3.at(0u64) == ""
+}
+
+test "RegexFullMatch full-matches bool tensors" {
+    let pat = r"www\.[\w.-]+\.\bcom\b"
+    let model = v_model(
+        [v_node("RegexFullMatch", "", ["x"], ["y"], v_attrs1("pattern", pat))],
+        ["x"], ["y"], Vec.new<bonnx_model.Tensor>(),
+    )
+    let session = Session.load(move model)?
+    let inputs: Map<str, bonnx_engine.Value> = Map.new<str, bonnx_engine.Value>()
+    inputs.insert("x", strt(bonnx_core.Shape.of_1(3u64), ["www.google.com", "www.facebook.com", "www.bbc.co.uk"])?)
+    let outputs = provide { bonnx_engine.Compute.Cpu } { session.run_values(inputs)? }
+    let y = bonnx_engine.Value.as_tensor(outputs.get_str("y")?)? 
+    assert y.bool_view() == Option.Some([true, true, false])
+
+    let pat2 = r"(\W|^)[\w.\-]{0,25}@(yahoo|gmail)\.com(\W|$)"
+    let model2 = v_model(
+        [v_node("RegexFullMatch", "", ["x"], ["y"], v_attrs1("pattern", pat2))],
+        ["x"], ["y"], Vec.new<bonnx_model.Tensor>(),
+    )
+    let session2 = Session.load(move model2)?
+    let inputs2: Map<str, bonnx_engine.Value> = Map.new<str, bonnx_engine.Value>()
+    let flat: Vec<str> = ["account@gmail.com", "account@hotmail.com", "not email", "account2@yahoo.com"]
+    inputs2.insert("x", strt(bonnx_core.Shape.of_2(2u64, 2u64), flat)?)
+    let outputs2 = provide { bonnx_engine.Compute.Cpu } { session2.run_values(inputs2)? }
+    let y2 = bonnx_engine.Value.as_tensor(outputs2.get_str("y")?)? 
+    assert y2.bool_view() == Option.Some([true, false, false, true])
+
+    let model3 = v_model(
+        [v_node("RegexFullMatch", "", ["x"], ["y"], v_attrs1("pattern", pat2))],
+        ["x"], ["y"], Vec.new<bonnx_model.Tensor>(),
+    )
+    let session3 = Session.load(move model3)?
+    let inputs3: Map<str, bonnx_engine.Value> = Map.new<str, bonnx_engine.Value>()
+    let flat_empty: Vec<str> = []
+    inputs3.insert("x", strt(bonnx_core.Shape.new([2u64, 0u64]), flat_empty)?)
+    let outputs3 = provide { bonnx_engine.Compute.Cpu } { session3.run_values(inputs3)? }
+    let y3 = bonnx_engine.Value.as_tensor(outputs3.get_str("y")?)? 
+    assert y3.shape == bonnx_core.Shape.new([2u64, 0u64])
+}
+
+priv fn tfidf_attrs(
+    mode: str,
+    min_gram: i64,
+    max_gram: i64,
+    max_skip: i64,
+    counts: Vec<i64>,
+    indexes: Vec<i64>,
+    pool: Vec<i64>,
+) -> Vec<bonnx_model.Attribute> {
+    [
+        bonnx_model.Attribute { name: "mode", attr_type: 3, s: Option.Some(std.bytes.of_str(mode)) },
+        bonnx_model.Attribute { name: "min_gram_length", attr_type: 2, i: Option.Some(min_gram) },
+        bonnx_model.Attribute { name: "max_gram_length", attr_type: 2, i: Option.Some(max_gram) },
+        bonnx_model.Attribute { name: "max_skip_count", attr_type: 2, i: Option.Some(max_skip) },
+        bonnx_model.Attribute { name: "ngram_counts", attr_type: 7, ints: counts.clone() },
+        bonnx_model.Attribute { name: "ngram_indexes", attr_type: 7, ints: indexes.clone() },
+        bonnx_model.Attribute { name: "pool_int64s", attr_type: 7, ints: pool.clone() },
+    ]
+}
+
+test "TfIdfVectorizer matches reference ngram counts and weighting" {
+    let pool: Vec<i64> = [2i64, 3, 5, 4, 5, 6, 7, 8, 6, 7]
+    let counts: Vec<i64> = [0i64, 4]
+    let indexes: Vec<i64> = [0i64, 1, 2, 3, 4, 5, 6]
+
+    let model = v_model(
+        [v_node("TfIdfVectorizer", "", ["x"], ["y"], tfidf_attrs("TF", 2, 2, 0, counts, indexes, pool))],
+        ["x"], ["y"], Vec.new<bonnx_model.Tensor>(),
+    )
+    let session = Session.load(move model)?
+    let inputs: Map<str, bonnx_engine.Value> = Map.new<str, bonnx_engine.Value>()
+    inputs.insert("x", bonnx_engine.Value.Tensor(bonnx_core.Tensor.i32(bonnx_core.Shape.of_1(12u64), [1i32, 1, 3, 3, 3, 7, 8, 6, 7, 5, 6, 8])?))
+    let outputs = provide { bonnx_engine.Compute.Cpu } { session.run_values(inputs)? }
+    let y = bonnx_engine.Value.as_tensor(outputs.get_str("y")?)? 
+    assert y.shape == bonnx_core.Shape.of_1(7u64)
+    assert y.f32_view() == Option.Some([0.0f32, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0])
+
+    let model2 = v_model(
+        [v_node("TfIdfVectorizer", "", ["x"], ["y"], tfidf_attrs("TF", 2, 2, 5, counts, indexes, pool))],
+        ["x"], ["y"], Vec.new<bonnx_model.Tensor>(),
+    )
+    let session2 = Session.load(move model2)?
+    let inputs2: Map<str, bonnx_engine.Value> = Map.new<str, bonnx_engine.Value>()
+    inputs2.insert("x", bonnx_engine.Value.Tensor(bonnx_core.Tensor.i32(bonnx_core.Shape.of_1(12u64), [1i32, 1, 3, 3, 3, 7, 8, 6, 7, 5, 6, 8])?))
+    let outputs2 = provide { bonnx_engine.Compute.Cpu } { session2.run_values(inputs2)? }
+    let y2 = bonnx_engine.Value.as_tensor(outputs2.get_str("y")?)? 
+    assert y2.f32_view() == Option.Some([0.0f32, 0.0, 0.0, 0.0, 1.0, 3.0, 1.0])
+
+    let model3 = v_model(
+        [v_node("TfIdfVectorizer", "", ["x"], ["y"], tfidf_attrs("TF", 1, 2, 5, counts, indexes, pool))],
+        ["x"], ["y"], Vec.new<bonnx_model.Tensor>(),
+    )
+    let session3 = Session.load(move model3)?
+    let inputs3: Map<str, bonnx_engine.Value> = Map.new<str, bonnx_engine.Value>()
+    inputs3.insert("x", bonnx_engine.Value.Tensor(bonnx_core.Tensor.i32(bonnx_core.Shape.of_1(12u64), [1i32, 1, 3, 3, 3, 7, 8, 6, 7, 5, 6, 8])?))
+    let outputs3 = provide { bonnx_engine.Compute.Cpu } { session3.run_values(inputs3)? }
+    let y3 = bonnx_engine.Value.as_tensor(outputs3.get_str("y")?)? 
+    assert y3.f32_view() == Option.Some([0.0f32, 3.0, 1.0, 0.0, 1.0, 3.0, 1.0])
+
+    let model4 = v_model(
+        [v_node("TfIdfVectorizer", "", ["x"], ["y"], tfidf_attrs("TF", 1, 2, 5, counts, indexes, pool))],
+        ["x"], ["y"], Vec.new<bonnx_model.Tensor>(),
+    )
+    let session4 = Session.load(move model4)?
+    let inputs4: Map<str, bonnx_engine.Value> = Map.new<str, bonnx_engine.Value>()
+    inputs4.insert("x", bonnx_engine.Value.Tensor(bonnx_core.Tensor.i32(
+        bonnx_core.Shape.of_2(2u64, 6u64),
+        [1i32, 1, 3, 3, 3, 7, 8, 6, 7, 5, 6, 8],
+    )?))
+    let outputs4 = provide { bonnx_engine.Compute.Cpu } { session4.run_values(inputs4)? }
+    let y4 = bonnx_engine.Value.as_tensor(outputs4.get_str("y")?)? 
+    assert y4.shape == bonnx_core.Shape.of_2(2u64, 7u64)
+    assert y4.f32_view() == Option.Some([0.0f32, 3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 1.0])
+
+    // string pool
+    let attrs_s: Vec<bonnx_model.Attribute> = [
+        bonnx_model.Attribute { name: "mode", attr_type: 3, s: Option.Some(std.bytes.of_str("TF")) },
+        bonnx_model.Attribute { name: "min_gram_length", attr_type: 2, i: Option.Some(1i64) },
+        bonnx_model.Attribute { name: "max_gram_length", attr_type: 2, i: Option.Some(1i64) },
+        bonnx_model.Attribute { name: "max_skip_count", attr_type: 2, i: Option.Some(0i64) },
+        bonnx_model.Attribute { name: "ngram_counts", attr_type: 7, ints: [0i64] },
+        bonnx_model.Attribute { name: "ngram_indexes", attr_type: 7, ints: [0i64, 1, 2] },
+        bonnx_model.Attribute {
+            name: "pool_strings", attr_type: 8,
+            strings: [std.bytes.of_str("a"), std.bytes.of_str("b"), std.bytes.of_str("c")],
+        },
+    ]
+    let model5 = v_model(
+        [v_node("TfIdfVectorizer", "", ["x"], ["y"], attrs_s)],
+        ["x"], ["y"], Vec.new<bonnx_model.Tensor>(),
+    )
+    let session5 = Session.load(move model5)?
+    let inputs5: Map<str, bonnx_engine.Value> = Map.new<str, bonnx_engine.Value>()
+    inputs5.insert("x", strt(bonnx_core.Shape.of_1(3u64), ["a", "b", "a"])?)
+    let outputs5 = provide { bonnx_engine.Compute.Cpu } { session5.run_values(inputs5)? }
+    let y5 = bonnx_engine.Value.as_tensor(outputs5.get_str("y")?)? 
+    assert y5.f32_view() == Option.Some([2.0f32, 1.0, 0.0])
+}
+
+test "Optional construction, element presence and unwrapping" {
+    let model = v_model(
+        [
+            v_node("Optional", "", ["x"], ["opt"], Vec.new<bonnx_model.Attribute>()),
+            v_node("OptionalHasElement", "", ["opt"], ["has"], Vec.new<bonnx_model.Attribute>()),
+            v_node("OptionalGetElement", "", ["opt"], ["out"], Vec.new<bonnx_model.Attribute>()),
+        ],
+        ["x"], ["has", "out"], Vec.new<bonnx_model.Tensor>(),
+    )
+    let session = Session.load(move model)?
+    let inputs: Map<str, bonnx_engine.Value> = Map.new<str, bonnx_engine.Value>()
+    let x = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(2u64), [1.5f32, -2.0f32])?
+    inputs.insert("x", bonnx_engine.Value.Tensor(x))
+    let outputs = provide { bonnx_engine.Compute.Cpu } { session.run_values(inputs)? }
+    let has = bonnx_engine.Value.as_tensor(outputs.get_str("has")?)? 
+    assert has.bool_view() == Option.Some([true])
+    let out = bonnx_engine.Value.as_tensor(outputs.get_str("out")?)? 
+    assert out.f32_view() == Option.Some([1.5f32, -2.0])
+
+    let model2 = v_model(
+        [
+            v_node("Optional", "", Vec.new<str>(), ["opt"], Vec.new<bonnx_model.Attribute>()),
+            v_node("OptionalHasElement", "", ["opt"], ["has"], Vec.new<bonnx_model.Attribute>()),
+        ],
+        Vec.new<str>(), ["has"], Vec.new<bonnx_model.Tensor>(),
+    )
+    let session2 = Session.load(move model2)?
+    let empty_inputs: Map<str, bonnx_engine.Value> = Map.new<str, bonnx_engine.Value>()
+    let outputs2 = provide { bonnx_engine.Compute.Cpu } { session2.run_values(empty_inputs)? }
+    let has2 = bonnx_engine.Value.as_tensor(outputs2.get_str("has")?)? 
+    assert has2.bool_view() == Option.Some([false])
+
+    // OptionalHasElement on a direct tensor and OptionalGetElement passthrough
+    let model3 = v_model(
+        [
+            v_node("OptionalHasElement", "", ["x"], ["has"], Vec.new<bonnx_model.Attribute>()),
+            v_node("OptionalGetElement", "", ["x"], ["out"], Vec.new<bonnx_model.Attribute>()),
+        ],
+        ["x"], ["has", "out"], Vec.new<bonnx_model.Tensor>(),
+    )
+    let session3 = Session.load(move model3)?
+    let inputs3: Map<str, bonnx_engine.Value> = Map.new<str, bonnx_engine.Value>()
+    inputs3.insert("x", bonnx_engine.Value.Tensor(bonnx_core.Tensor.i64(bonnx_core.Shape.scalar(), [7i64])?))
+    let outputs3 = provide { bonnx_engine.Compute.Cpu } { session3.run_values(inputs3)? }
+    assert bonnx_engine.Value.as_tensor(outputs3.get_str("has")?)?.bool_view() == Option.Some([true])
+    assert bonnx_engine.Value.as_tensor(outputs3.get_str("out")?)?.i64_view() == Option.Some([7i64])
+}
+
+test "Sequence construct, length, at, insert, erase and empty" {
+    let model = v_model(
+        [
+            v_node("SequenceConstruct", "", ["x", "y"], ["seq"], Vec.new<bonnx_model.Attribute>()),
+            v_node("SequenceLength", "", ["seq"], ["len"], Vec.new<bonnx_model.Attribute>()),
+            v_node("SequenceAt", "", ["seq", "idx"], ["first"], Vec.new<bonnx_model.Attribute>()),
+            v_node("SequenceInsert", "", ["seq", "z"], ["seq2"], Vec.new<bonnx_model.Attribute>()),
+            v_node("SequenceErase", "", ["seq2", "pos"], ["seq3"], Vec.new<bonnx_model.Attribute>()),
+            v_node("SequenceAt", "", ["seq3", "idx"], ["erased"], Vec.new<bonnx_model.Attribute>()),
+        ],
+        ["x", "y", "z", "idx", "pos"], ["len", "first", "erased"], Vec.new<bonnx_model.Tensor>(),
+    )
+    let session = Session.load(move model)?
+    let inputs: Map<str, bonnx_engine.Value> = Map.new<str, bonnx_engine.Value>()
+    inputs.insert("x", bonnx_engine.Value.Tensor(bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(2u64), [1i64, 2])?))
+    inputs.insert("y", bonnx_engine.Value.Tensor(bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(2u64), [3i64, 4])?))
+    inputs.insert("z", bonnx_engine.Value.Tensor(bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(1u64), [10i64])?))
+    inputs.insert("idx", bonnx_engine.Value.Tensor(bonnx_core.Tensor.i64(bonnx_core.Shape.scalar(), [-1i64])?))
+    inputs.insert("pos", bonnx_engine.Value.Tensor(bonnx_core.Tensor.i64(bonnx_core.Shape.scalar(), [0i64])?))
+    let outputs = provide { bonnx_engine.Compute.Cpu } { session.run_values(inputs)? }
+    assert bonnx_engine.Value.as_tensor(outputs.get_str("len")?)?.i64_view() == Option.Some([2i64])
+    assert bonnx_engine.Value.as_tensor(outputs.get_str("first")?)?.i64_view() == Option.Some([3i64, 4])
+    // seq2 = [[1,2], [3,4], [10]]; erase position 0 leaves [[3,4],[10]]; at -1 = [10]
+    assert bonnx_engine.Value.as_tensor(outputs.get_str("erased")?)?.i64_view() == Option.Some([10i64])
+
+    let model2 = v_model(
+        [v_node("SequenceEmpty", "", Vec.new<str>(), ["seq"], Vec.new<bonnx_model.Attribute>())],
+        Vec.new<str>(), ["seq"], Vec.new<bonnx_model.Tensor>(),
+    )
+    let session2 = Session.load(move model2)?
+    let empty_inputs: Map<str, bonnx_engine.Value> = Map.new<str, bonnx_engine.Value>()
+    let outputs2 = provide { bonnx_engine.Compute.Cpu } { session2.run_values(empty_inputs)? }
+    let seq2 = bonnx_engine.Value.as_sequence(outputs2.get_str("seq")?)? 
+    assert seq2.len() == 0u64
+}
+
+test "SplitToSequence and ConcatFromSequence preserve tensor slices" {
+    let attrs_split: Vec<bonnx_model.Attribute> = [
+        bonnx_model.Attribute { name: "axis", attr_type: 2, i: Option.Some(1i64) },
+        bonnx_model.Attribute { name: "keepdims", attr_type: 2, i: Option.Some(0i64) },
+    ]
+    let model = v_model(
+        [v_node("SplitToSequence", "", ["data"], ["seq"], attrs_split)],
+        ["data"], ["seq"], Vec.new<bonnx_model.Tensor>(),
+    )
+    let session = Session.load(move model)?
+    let data = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.of_2(3u64, 6u64),
+        [
+            0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0,
+            6.0f32, 7.0, 8.0, 9.0, 10.0, 11.0,
+            12.0f32, 13.0, 14.0, 15.0, 16.0, 17.0,
+        ],
+    )?
+    let inputs: Map<str, bonnx_engine.Value> = Map.new<str, bonnx_engine.Value>()
+    inputs.insert("data", bonnx_engine.Value.Tensor(data))
+    let outputs = provide { bonnx_engine.Compute.Cpu } { session.run_values(inputs)? }
+    let seq = bonnx_engine.Value.as_sequence(outputs.get_str("seq")?)? 
+    assert seq.len() == 6u64
+    let first = bonnx_engine.Value.as_tensor(seq.get(0u64)?)? 
+    assert first.shape == bonnx_core.Shape.of_1(3u64)
+    assert first.f32_view() == Option.Some([0.0f32, 6.0, 12.0])
+
+    // Scalar split=2 and vector split
+    let attrs_split2: Vec<bonnx_model.Attribute> = [
+        bonnx_model.Attribute { name: "axis", attr_type: 2, i: Option.Some(1i64) },
+    ]
+    let model2 = v_model(
+        [v_node("SplitToSequence", "", ["data", "split"], ["seq"], attrs_split2)],
+        ["data", "split"], ["seq"], Vec.new<bonnx_model.Tensor>(),
+    )
+    let session2 = Session.load(move model2)?
+    let inputs2: Map<str, bonnx_engine.Value> = Map.new<str, bonnx_engine.Value>()
+    inputs2.insert("data", bonnx_engine.Value.Tensor(bonnx_core.Tensor.f32(
+        bonnx_core.Shape.of_2(3u64, 6u64),
+        [0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0],
+    )?))
+    inputs2.insert("split", bonnx_engine.Value.Tensor(bonnx_core.Tensor.i64(bonnx_core.Shape.scalar(), [2i64])?))
+    let outputs2 = provide { bonnx_engine.Compute.Cpu } { session2.run_values(inputs2)? }
+    let seq2 = bonnx_engine.Value.as_sequence(outputs2.get_str("seq")?)? 
+    assert seq2.len() == 3u64
+    assert bonnx_engine.Value.as_tensor(seq2.get(0u64)?)?.shape == bonnx_core.Shape.of_2(3u64, 2u64)
+    assert bonnx_engine.Value.as_tensor(seq2.get(2u64)?)?.f32_view() == Option.Some([4.0f32, 5.0, 10.0, 11.0, 16.0, 17.0])
+
+    // ConcatFromSequence with new_axis=0 re-assembles split rows
+    let attrs_concat: Vec<bonnx_model.Attribute> = [
+        bonnx_model.Attribute { name: "axis", attr_type: 2, i: Option.Some(0i64) },
+        bonnx_model.Attribute { name: "new_axis", attr_type: 2, i: Option.Some(0i64) },
+    ]
+    let model3 = v_model(
+        [
+            v_node("SplitToSequence", "", ["data"], ["seq"], [
+                bonnx_model.Attribute { name: "axis", attr_type: 2, i: Option.Some(0i64) },
+            ]),
+            v_node("ConcatFromSequence", "", ["seq"], ["out"], attrs_concat),
+        ],
+        ["data"], ["out"], Vec.new<bonnx_model.Tensor>(),
+    )
+    let session3 = Session.load(move model3)?
+    let inputs3: Map<str, bonnx_engine.Value> = Map.new<str, bonnx_engine.Value>()
+    inputs3.insert("data", bonnx_engine.Value.Tensor(bonnx_core.Tensor.f32(
+        bonnx_core.Shape.of_2(2u64, 3u64),
+        [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0],
+    )?))
+    let outputs3 = provide { bonnx_engine.Compute.Cpu } { session3.run_values(inputs3)? }
+    let out3 = bonnx_engine.Value.as_tensor(outputs3.get_str("out")?)? 
+    assert out3.shape == bonnx_core.Shape.of_2(2u64, 3u64)
+    assert out3.f32_view() == Option.Some([1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0])
+}
+
+test "SequenceMap maps tensors and scalar additional inputs over a sequence" {
+    let body = bonnx_model.Graph {
+        name: "double_body",
+        nodes: [v_node("Add", "", ["in0", "in0"], ["out0"], Vec.new<bonnx_model.Attribute>())],
+        inputs: [bonnx_model.ValueInfo { name: "in0" }],
+        outputs: [bonnx_model.ValueInfo { name: "out0" }],
+    }
+    let attrs_map: Vec<bonnx_model.Attribute> = [
+        bonnx_model.Attribute { name: "body", attr_type: 5, graph: Option.Some(Box.new(body)) },
+    ]
+    let model = v_model(
+        [v_node("SequenceMap", "", ["x"], ["y"], attrs_map)],
+        ["x"], ["y"], Vec.new<bonnx_model.Tensor>(),
+    )
+    let session = Session.load(move model)?
+    let seq: Vec<bonnx_engine.Value> = [
+        bonnx_engine.Value.Tensor(bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(2u64), [1.0f32, 2.0])?),
+        bonnx_engine.Value.Tensor(bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(3u64), [3.0f32, 4.0, 5.0])?),
+    ]
+    let inputs: Map<str, bonnx_engine.Value> = Map.new<str, bonnx_engine.Value>()
+    inputs.insert("x", bonnx_engine.Value.Sequence(seq))
+    let outputs = provide { bonnx_engine.Compute.Cpu } { session.run_values(inputs)? }
+    let ys = bonnx_engine.Value.as_sequence(outputs.get_str("y")?)? 
+    assert ys.len() == 2u64
+    assert bonnx_engine.Value.as_tensor(ys.get(0u64)?)?.f32_view() == Option.Some([2.0f32, 4.0])
+    assert bonnx_engine.Value.as_tensor(ys.get(1u64)?)?.f32_view() == Option.Some([6.0f32, 8.0, 10.0])
+
+    let body2 = bonnx_model.Graph {
+        name: "add_scalar_body",
+        nodes: [v_node("Add", "", ["in0", "in1"], ["out0"], Vec.new<bonnx_model.Attribute>())],
+        inputs: [bonnx_model.ValueInfo { name: "in0" }, bonnx_model.ValueInfo { name: "in1" }],
+        outputs: [bonnx_model.ValueInfo { name: "out0" }],
+    }
+    let attrs_map2: Vec<bonnx_model.Attribute> = [
+        bonnx_model.Attribute { name: "body", attr_type: 5, graph: Option.Some(Box.new(body2)) },
+    ]
+    let model2 = v_model(
+        [v_node("SequenceMap", "", ["x", "scale"], ["y"], attrs_map2)],
+        ["x", "scale"], ["y"], Vec.new<bonnx_model.Tensor>(),
+    )
+    let session2 = Session.load(move model2)?
+    let seq2: Vec<bonnx_engine.Value> = [
+        bonnx_engine.Value.Tensor(bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(2u64), [1.0f32, 2.0])?),
+        bonnx_engine.Value.Tensor(bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(2u64), [5.0f32, 6.0])?),
+    ]
+    let inputs2: Map<str, bonnx_engine.Value> = Map.new<str, bonnx_engine.Value>()
+    inputs2.insert("x", bonnx_engine.Value.Sequence(seq2))
+    inputs2.insert("scale", bonnx_engine.Value.Tensor(bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(2u64), [10.0f32, 20.0])?))
+    let outputs2 = provide { bonnx_engine.Compute.Cpu } { session2.run_values(inputs2)? }
+    let ys2 = bonnx_engine.Value.as_sequence(outputs2.get_str("y")?)? 
+    assert bonnx_engine.Value.as_tensor(ys2.get(0u64)?)?.f32_view() == Option.Some([11.0f32, 22.0])
+    assert bonnx_engine.Value.as_tensor(ys2.get(1u64)?)?.f32_view() == Option.Some([15.0f32, 26.0])
+
+    // Two sequences: element-wise Add
+    let model3 = v_model(
+        [v_node("SequenceMap", "", ["x0", "x1"], ["y"], attrs_map2)],
+        ["x0", "x1"], ["y"], Vec.new<bonnx_model.Tensor>(),
+    )
+    let session3 = Session.load(move model3)?
+    let seq_a: Vec<bonnx_engine.Value> = [
+        bonnx_engine.Value.Tensor(bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(2u64), [1.0f32, 2.0])?),
+        bonnx_engine.Value.Tensor(bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(2u64), [3.0f32, 4.0])?),
+    ]
+    let seq_b: Vec<bonnx_engine.Value> = [
+        bonnx_engine.Value.Tensor(bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(2u64), [10.0f32, 20.0])?),
+        bonnx_engine.Value.Tensor(bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(2u64), [30.0f32, 40.0])?),
+    ]
+    let inputs3: Map<str, bonnx_engine.Value> = Map.new<str, bonnx_engine.Value>()
+    inputs3.insert("x0", bonnx_engine.Value.Sequence(seq_a))
+    inputs3.insert("x1", bonnx_engine.Value.Sequence(seq_b))
+    let outputs3 = provide { bonnx_engine.Compute.Cpu } { session3.run_values(inputs3)? }
+    let ys3 = bonnx_engine.Value.as_sequence(outputs3.get_str("y")?)? 
+    assert bonnx_engine.Value.as_tensor(ys3.get(0u64)?)?.f32_view() == Option.Some([11.0f32, 22.0])
+    assert bonnx_engine.Value.as_tensor(ys3.get(1u64)?)?.f32_view() == Option.Some([33.0f32, 44.0])
+}
+
+priv fn vi64(v: i64) -> bonnx_engine.Value fails { bonnx_engine.Error, bonnx_core.Error } { bonnx_engine.Value.Tensor(bonnx_core.Tensor.i64(bonnx_core.Shape.scalar(), [v])?) }
+priv fn vf32(v: f32) -> bonnx_engine.Value fails { bonnx_engine.Error, bonnx_core.Error } { bonnx_engine.Value.Tensor(bonnx_core.Tensor.f32(bonnx_core.Shape.scalar(), [v])?) }
+priv fn vstr(v: str) -> bonnx_engine.Value {
+    let bytes = std.bytes.of_str(v)
+    bonnx_engine.Value.Strings(bonnx_engine.StringTensor.scalar(bytes.view_of()))
+}
+
+test "CategoryMapper maps strings to ints and ints to strings" {
+    let attrs: Vec<bonnx_model.Attribute> = [
+        bonnx_model.Attribute { name: "cats_int64s", attr_type: 7, ints: [10i64, 20] },
+        bonnx_model.Attribute {
+            name: "cats_strings", attr_type: 8,
+            strings: [std.bytes.of_str("cat"), std.bytes.of_str("dog")],
+        },
+        bonnx_model.Attribute { name: "default_int64", attr_type: 2, i: Option.Some(-1i64) },
+    ]
+    let model = v_model(
+        [v_node("CategoryMapper", "ai.onnx.ml", ["x"], ["y"], attrs)],
+        ["x"], ["y"], Vec.new<bonnx_model.Tensor>(),
+    )
+    let session = Session.load(move model)?
+    let inputs: Map<str, bonnx_engine.Value> = Map.new<str, bonnx_engine.Value>()
+    inputs.insert("x", strt(bonnx_core.Shape.of_1(3u64), ["dog", "cat", "bird"])?)
+    let outputs = provide { bonnx_engine.Compute.Cpu } { session.run_values(inputs)? }
+    let y = bonnx_engine.Value.as_tensor(outputs.get_str("y")?)? 
+    assert y.i64_view() == Option.Some([20i64, 10, -1])
+
+    let attrs2: Vec<bonnx_model.Attribute> = [
+        bonnx_model.Attribute { name: "cats_int64s", attr_type: 7, ints: [10i64, 20] },
+        bonnx_model.Attribute {
+            name: "cats_strings", attr_type: 8,
+            strings: [std.bytes.of_str("cat"), std.bytes.of_str("dog")],
+        },
+        bonnx_model.Attribute { name: "default_string", attr_type: 3, s: Option.Some(std.bytes.of_str("unknown")) },
+    ]
+    let model2 = v_model(
+        [v_node("CategoryMapper", "ai.onnx.ml", ["x"], ["y"], attrs2)],
+        ["x"], ["y"], Vec.new<bonnx_model.Tensor>(),
+    )
+    let session2 = Session.load(move model2)?
+    let inputs2: Map<str, bonnx_engine.Value> = Map.new<str, bonnx_engine.Value>()
+    inputs2.insert("x", bonnx_engine.Value.Tensor(bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(2u64), [20i64, 99])?))
+    let outputs2 = provide { bonnx_engine.Compute.Cpu } { session2.run_values(inputs2)? }
+    let y2 = bonnx_engine.Value.as_strings(outputs2.get_str("y")?)? 
+    assert y2.shape == bonnx_core.Shape.of_1(2u64)
+    assert y2.at(0u64) == "dog" && y2.at(1u64) == "unknown"
+}
+
+test "CastMap dense/sparse ordering and numeric/string casts" {
+    let attrs: Vec<bonnx_model.Attribute> = [
+        bonnx_model.Attribute { name: "map_form", attr_type: 3, s: Option.Some(std.bytes.of_str("DENSE")) },
+        bonnx_model.Attribute { name: "cast_to", attr_type: 3, s: Option.Some(std.bytes.of_str("TO_FLOAT")) },
+    ]
+    let model = v_model(
+        [v_node("CastMap", "ai.onnx.ml", ["x"], ["y"], attrs)],
+        ["x"], ["y"], Vec.new<bonnx_model.Tensor>(),
+    )
+    let session = Session.load(move model)?
+    let keys: Vec<bonnx_engine.Value> = [vi64(3)?, vi64(1)?, vi64(2)?]
+    let vals: Vec<bonnx_engine.Value> = [vf32(30.0)?, vf32(10.0)?, vf32(20.0)?]
+    let inputs: Map<str, bonnx_engine.Value> = Map.new<str, bonnx_engine.Value>()
+    inputs.insert("x", bonnx_engine.Value.Map { keys, values: vals })
+    let outputs = provide { bonnx_engine.Compute.Cpu } { session.run_values(inputs)? }
+    let y = bonnx_engine.Value.as_tensor(outputs.get_str("y")?)? 
+    assert y.f32_view() == Option.Some([10.0f32, 20.0, 30.0])
+
+    let attrs2: Vec<bonnx_model.Attribute> = [
+        bonnx_model.Attribute { name: "map_form", attr_type: 3, s: Option.Some(std.bytes.of_str("SPARSE")) },
+        bonnx_model.Attribute { name: "cast_to", attr_type: 3, s: Option.Some(std.bytes.of_str("TO_STRING")) },
+        bonnx_model.Attribute { name: "max_map", attr_type: 2, i: Option.Some(5i64) },
+    ]
+    let model2 = v_model(
+        [v_node("CastMap", "ai.onnx.ml", ["x"], ["y"], attrs2)],
+        ["x"], ["y"], Vec.new<bonnx_model.Tensor>(),
+    )
+    let session2 = Session.load(move model2)?
+    let keys2: Vec<bonnx_engine.Value> = [vi64(3)?, vi64(1)?]
+    let vals2: Vec<bonnx_engine.Value> = [vstr("three"), vstr("one")]
+    let inputs2: Map<str, bonnx_engine.Value> = Map.new<str, bonnx_engine.Value>()
+    inputs2.insert("x", bonnx_engine.Value.Map { keys: keys2, values: vals2 })
+    let outputs2 = provide { bonnx_engine.Compute.Cpu } { session2.run_values(inputs2)? }
+    let y2 = bonnx_engine.Value.as_strings(outputs2.get_str("y")?)? 
+    assert y2.shape == bonnx_core.Shape.of_1(5u64)
+    assert y2.at(0u64) == "" && y2.at(1u64) == "one" && y2.at(2u64) == "" && y2.at(3u64) == "three" && y2.at(4u64) == ""
+
+    let attrs3: Vec<bonnx_model.Attribute> = [
+        bonnx_model.Attribute { name: "map_form", attr_type: 3, s: Option.Some(std.bytes.of_str("DENSE")) },
+        bonnx_model.Attribute { name: "cast_to", attr_type: 3, s: Option.Some(std.bytes.of_str("TO_INT64")) },
+    ]
+    let model3 = v_model(
+        [v_node("CastMap", "ai.onnx.ml", ["x"], ["y"], attrs3)],
+        ["x"], ["y"], Vec.new<bonnx_model.Tensor>(),
+    )
+    let session3 = Session.load(move model3)?
+    let keys3: Vec<bonnx_engine.Value> = [vi64(0)?, vi64(1)?]
+    let vals3: Vec<bonnx_engine.Value> = [vstr("4"), vstr("5")]
+    let inputs3: Map<str, bonnx_engine.Value> = Map.new<str, bonnx_engine.Value>()
+    inputs3.insert("x", bonnx_engine.Value.Map { keys: keys3, values: vals3 })
+    let outputs3 = provide { bonnx_engine.Compute.Cpu } { session3.run_values(inputs3)? }
+    let y3 = bonnx_engine.Value.as_tensor(outputs3.get_str("y")?)? 
+    assert y3.i64_view() == Option.Some([4i64, 5])
+}
+
+test "DictVectorizer converts single and sequence maps" {
+    let attrs: Vec<bonnx_model.Attribute> = [
+        bonnx_model.Attribute {
+            name: "string_vocabulary", attr_type: 8,
+            strings: [std.bytes.of_str("a"), std.bytes.of_str("c"), std.bytes.of_str("b"), std.bytes.of_str("z")],
+        },
+    ]
+    let model = v_model(
+        [v_node("DictVectorizer", "ai.onnx.ml", ["x"], ["y"], attrs)],
+        ["x"], ["y"], Vec.new<bonnx_model.Tensor>(),
+    )
+    let session = Session.load(move model)?
+    let keys: Vec<bonnx_engine.Value> = [vstr("a"), vstr("c")]
+    let vals: Vec<bonnx_engine.Value> = [vf32(4.0)?, vf32(8.0)?]
+    let inputs: Map<str, bonnx_engine.Value> = Map.new<str, bonnx_engine.Value>()
+    inputs.insert("x", bonnx_engine.Value.Map { keys, values: vals })
+    let outputs = provide { bonnx_engine.Compute.Cpu } { session.run_values(inputs)? }
+    let y = bonnx_engine.Value.as_tensor(outputs.get_str("y")?)? 
+    assert y.shape == bonnx_core.Shape.of_1(4u64)
+    assert y.f32_view() == Option.Some([4.0f32, 8.0, 0.0, 0.0])
+
+    let attrs2: Vec<bonnx_model.Attribute> = [
+        bonnx_model.Attribute { name: "int64_vocabulary", attr_type: 7, ints: [10i64, 20, 30] },
+    ]
+    let model2 = v_model(
+        [v_node("DictVectorizer", "ai.onnx.ml", ["x"], ["y"], attrs2)],
+        ["x"], ["y"], Vec.new<bonnx_model.Tensor>(),
+    )
+    let session2 = Session.load(move model2)?
+    let m0 = bonnx_engine.Value.Map { keys: [vi64(10)?, vi64(30)?], values: [vf32(1.0)?, vf32(3.0)?] }
+    let m1 = bonnx_engine.Value.Map { keys: [vi64(20)?], values: [vf32(2.0)?] }
+    let maps: Vec<bonnx_engine.Value> = [m0, m1]
+    let inputs2: Map<str, bonnx_engine.Value> = Map.new<str, bonnx_engine.Value>()
+    inputs2.insert("x", bonnx_engine.Value.Sequence(maps))
+    let outputs2 = provide { bonnx_engine.Compute.Cpu } { session2.run_values(inputs2)? }
+    let y2 = bonnx_engine.Value.as_tensor(outputs2.get_str("y")?)? 
+    assert y2.shape == bonnx_core.Shape.of_2(2u64, 3u64)
+    assert y2.f32_view() == Option.Some([1.0f32, 0.0, 3.0, 0.0, 2.0, 0.0])
+
+    // String-valued maps produce a string tensor.
+    let attrs3: Vec<bonnx_model.Attribute> = [
+        bonnx_model.Attribute {
+            name: "string_vocabulary", attr_type: 8,
+            strings: [std.bytes.of_str("a"), std.bytes.of_str("b")],
+        },
+    ]
+    let model3 = v_model(
+        [v_node("DictVectorizer", "ai.onnx.ml", ["x"], ["y"], attrs3)],
+        ["x"], ["y"], Vec.new<bonnx_model.Tensor>(),
+    )
+    let session3 = Session.load(move model3)?
+    let inputs3: Map<str, bonnx_engine.Value> = Map.new<str, bonnx_engine.Value>()
+    inputs3.insert("x", bonnx_engine.Value.Map { keys: [vstr("a")], values: [vstr("hello")] })
+    let outputs3 = provide { bonnx_engine.Compute.Cpu } { session3.run_values(inputs3)? }
+    let y3 = bonnx_engine.Value.as_strings(outputs3.get_str("y")?)? 
+    assert y3.shape == bonnx_core.Shape.of_1(2u64)
+    assert y3.at(0u64) == "hello" && y3.at(1u64) == ""
+}
+
+test "ZipMap creates one map per row with typed keys and scalar values" {
+    let attrs: Vec<bonnx_model.Attribute> = [
+        bonnx_model.Attribute {
+            name: "classlabels_strings", attr_type: 8,
+            strings: [std.bytes.of_str("a"), std.bytes.of_str("b"), std.bytes.of_str("c")],
+        },
+    ]
+    let model = v_model(
+        [v_node("ZipMap", "ai.onnx.ml", ["x"], ["z"], attrs)],
+        ["x"], ["z"], Vec.new<bonnx_model.Tensor>(),
+    )
+    let session = Session.load(move model)?
+    let inputs: Map<str, bonnx_engine.Value> = Map.new<str, bonnx_engine.Value>()
+    inputs.insert("x", bonnx_engine.Value.Tensor(bonnx_core.Tensor.f32(
+        bonnx_core.Shape.of_2(2u64, 3u64),
+        [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0],
+    )?))
+    let outputs = provide { bonnx_engine.Compute.Cpu } { session.run_values(inputs)? }
+    let seq = bonnx_engine.Value.as_sequence(outputs.get_str("z")?)? 
+    assert seq.len() == 2u64
+    let m1 = seq.get(1u64)? 
+    match m1 {
+        .Map { keys, values } => {
+            assert keys.len() == 3u64 && values.len() == 3u64
+            let k0 = if keys.get_view(0u64) is .Some(v) { bonnx_engine.Value.as_strings(v.to_owned())? } else { fail bonnx_engine.Error.InvalidNode { what: "missing key" } }
+            assert k0.at(0u64) == "a"
+            let v0 = if values.get_view(0u64) is .Some(v) { bonnx_engine.Value.as_tensor(v.to_owned())? } else { fail bonnx_engine.Error.InvalidNode { what: "missing value" } }
+            assert v0.f32_view() == Option.Some([4.0f32])
+            let v2 = if values.get_view(2u64) is .Some(v) { bonnx_engine.Value.as_tensor(v.to_owned())? } else { fail bonnx_engine.Error.InvalidNode { what: "missing value" } }
+            assert v2.f32_view() == Option.Some([6.0f32])
+        },
+        _ => fail bonnx_engine.Error.InvalidNode { what: "ZipMap output is not a sequence of maps" },
+    }
+}
+
+priv fn deform_attrs(extra: Vec<bonnx_model.Attribute>) -> Vec<bonnx_model.Attribute> {
+    extra.clone()
+}
+
+test "DeformConv matches ONNX reference cases" {
+    // with padding
+    let model = v_model(
+        [v_node("DeformConv", "", ["x", "w", "offset"], ["y"], [
+            bonnx_model.Attribute { name: "kernel_shape", attr_type: 7, ints: [2i64, 2] },
+            bonnx_model.Attribute { name: "pads", attr_type: 7, ints: [1i64, 1, 1, 1] },
+        ])],
+        ["x", "w", "offset"], ["y"], Vec.new<bonnx_model.Tensor>(),
+    )
+    let session = Session.load(move model)?
+    let inputs: Map<str, bonnx_engine.Value> = Map.new<str, bonnx_engine.Value>()
+    inputs.insert("x", bonnx_engine.Value.Tensor(bonnx_core.Tensor.f32(
+        bonnx_core.Shape.new([1u64, 1u64, 3u64, 3u64]),
+        [0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
+    )?))
+    inputs.insert("w", bonnx_engine.Value.Tensor(bonnx_core.Tensor.f32(
+        bonnx_core.Shape.new([1u64, 1u64, 2u64, 2u64]), [1.0f32, 1.0, 1.0, 1.0],
+    )?))
+    let off: Vec<f32> = Vec.filled(1u64 * 8u64 * 4u64 * 4u64, 0.0f32)
+    off[0] = 0.5f32
+    off[((0u64 * 8u64 + 5u64) * 4u64 + 1u64) * 4u64 + 2u64] = -0.1f32
+    inputs.insert("offset", bonnx_engine.Value.Tensor(bonnx_core.Tensor.f32(
+        bonnx_core.Shape.new([1u64, 8u64, 4u64, 4u64]), off,
+    )?))
+    let outputs = provide { bonnx_engine.Compute.Cpu } { session.run_values(inputs)? }
+    let y = bonnx_engine.Value.as_tensor(outputs.get_str("y")?)? 
+    assert y.shape == bonnx_core.Shape.new([1u64, 1u64, 4u64, 4u64])
+    let expected: [f32; 16] = [0.0f32, 1.0, 3.0, 2.0, 3.0, 8.0, 11.9, 7.0, 9.0, 20.0, 24.0, 13.0, 6.0, 13.0, 15.0, 8.0]
+    let yv = y.f32_view() ?? []
+    for i in 0..16u64 { assert std.f32.abs(yv[i] - expected[i]) < 0.0001f32 }
+
+    // without padding
+    let model2 = v_model(
+        [v_node("DeformConv", "", ["x", "w", "offset"], ["y"], [
+            bonnx_model.Attribute { name: "kernel_shape", attr_type: 7, ints: [2i64, 2] },
+            bonnx_model.Attribute { name: "pads", attr_type: 7, ints: [0i64, 0, 0, 0] },
+        ])],
+        ["x", "w", "offset"], ["y"], Vec.new<bonnx_model.Tensor>(),
+    )
+    let session2 = Session.load(move model2)?
+    let inputs2: Map<str, bonnx_engine.Value> = Map.new<str, bonnx_engine.Value>()
+    inputs2.insert("x", bonnx_engine.Value.Tensor(bonnx_core.Tensor.f32(
+        bonnx_core.Shape.new([1u64, 1u64, 3u64, 3u64]),
+        [0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
+    )?))
+    inputs2.insert("w", bonnx_engine.Value.Tensor(bonnx_core.Tensor.f32(
+        bonnx_core.Shape.new([1u64, 1u64, 2u64, 2u64]), [1.0f32, 1.0, 1.0, 1.0],
+    )?))
+    let off2: Vec<f32> = Vec.filled(1u64 * 8u64 * 2u64 * 2u64, 0.0f32)
+    off2[0] = 0.5f32
+    off2[((0u64 * 8u64 + 5u64) * 2u64 + 0u64) * 2u64 + 1u64] = -0.1f32
+    inputs2.insert("offset", bonnx_engine.Value.Tensor(bonnx_core.Tensor.f32(
+        bonnx_core.Shape.new([1u64, 8u64, 2u64, 2u64]), off2,
+    )?))
+    let outputs2 = provide { bonnx_engine.Compute.Cpu } { session2.run_values(inputs2)? }
+    let y2 = bonnx_engine.Value.as_tensor(outputs2.get_str("y")?)? 
+    let expected2: [f32; 4] = [9.5f32, 11.9, 20.0, 24.0]
+    let yv2 = y2.f32_view() ?? []
+    for i in 0..4u64 { assert std.f32.abs(yv2[i] - expected2[i]) < 0.0001f32 }
+
+    // mask and bias
+    let model3 = v_model(
+        [v_node("DeformConv", "", ["x", "w", "offset", "b", "mask"], ["y"], [
+            bonnx_model.Attribute { name: "kernel_shape", attr_type: 7, ints: [2i64, 2] },
+            bonnx_model.Attribute { name: "pads", attr_type: 7, ints: [0i64, 0, 0, 0] },
+        ])],
+        ["x", "w", "offset", "b", "mask"], ["y"], Vec.new<bonnx_model.Tensor>(),
+    )
+    let session3 = Session.load(move model3)?
+    let inputs3: Map<str, bonnx_engine.Value> = Map.new<str, bonnx_engine.Value>()
+    inputs3.insert("x", bonnx_engine.Value.Tensor(bonnx_core.Tensor.f32(
+        bonnx_core.Shape.new([1u64, 1u64, 3u64, 3u64]),
+        [0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
+    )?))
+    inputs3.insert("w", bonnx_engine.Value.Tensor(bonnx_core.Tensor.f32(
+        bonnx_core.Shape.new([1u64, 1u64, 2u64, 2u64]), [1.0f32, 1.0, 1.0, 1.0],
+    )?))
+    let off3: Vec<f32> = Vec.filled(1u64 * 8u64 * 2u64 * 2u64, 0.0f32)
+    off3[0] = 0.5f32
+    off3[((0u64 * 8u64 + 5u64) * 2u64 + 0u64) * 2u64 + 1u64] = -0.1f32
+    inputs3.insert("offset", bonnx_engine.Value.Tensor(bonnx_core.Tensor.f32(
+        bonnx_core.Shape.new([1u64, 8u64, 2u64, 2u64]), off3,
+    )?))
+    inputs3.insert("b", bonnx_engine.Value.Tensor(bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(1u64), [1.0f32])?))
+    let mask3: Vec<f32> = Vec.filled(1u64 * 4u64 * 2u64 * 2u64, 1.0f32)
+    mask3[((0u64 * 4u64 + 2u64) * 2u64 + 1u64) * 2u64 + 1u64] = 0.2f32
+    inputs3.insert("mask", bonnx_engine.Value.Tensor(bonnx_core.Tensor.f32(
+        bonnx_core.Shape.new([1u64, 4u64, 2u64, 2u64]), mask3,
+    )?))
+    let outputs3 = provide { bonnx_engine.Compute.Cpu } { session3.run_values(inputs3)? }
+    let y3 = bonnx_engine.Value.as_tensor(outputs3.get_str("y")?)? 
+    let expected3: [f32; 4] = [10.5f32, 12.9, 21.0, 19.4]
+    let yv3 = y3.f32_view() ?? []
+    for i in 0..4u64 { assert std.f32.abs(yv3[i] - expected3[i]) < 0.0001f32 }
+
+    // multiple offset groups
+    let model4 = v_model(
+        [v_node("DeformConv", "", ["x", "w", "offset"], ["y"], [
+            bonnx_model.Attribute { name: "kernel_shape", attr_type: 7, ints: [2i64, 2] },
+            bonnx_model.Attribute { name: "pads", attr_type: 7, ints: [0i64, 0, 0, 0] },
+            bonnx_model.Attribute { name: "offset_group", attr_type: 2, i: Option.Some(2i64) },
+        ])],
+        ["x", "w", "offset"], ["y"], Vec.new<bonnx_model.Tensor>(),
+    )
+    let session4 = Session.load(move model4)?
+    let inputs4: Map<str, bonnx_engine.Value> = Map.new<str, bonnx_engine.Value>()
+    let x4: Vec<f32> = [
+        0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0,
+        8.0f32, 7.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.0, 0.0,
+    ]
+    inputs4.insert("x", bonnx_engine.Value.Tensor(bonnx_core.Tensor.f32(
+        bonnx_core.Shape.new([1u64, 2u64, 3u64, 3u64]), x4,
+    )?))
+    inputs4.insert("w", bonnx_engine.Value.Tensor(bonnx_core.Tensor.f32(
+        bonnx_core.Shape.new([1u64, 2u64, 2u64, 2u64]),
+        [1.0f32, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+    )?))
+    let off4: Vec<f32> = Vec.filled(1u64 * 16u64 * 2u64 * 2u64, 0.0f32)
+    off4[0] = 0.5f32
+    off4[((0u64 * 16u64 + 13u64) * 2u64 + 0u64) * 2u64 + 1u64] = -0.1f32
+    inputs4.insert("offset", bonnx_engine.Value.Tensor(bonnx_core.Tensor.f32(
+        bonnx_core.Shape.new([1u64, 16u64, 2u64, 2u64]), off4,
+    )?))
+    let outputs4 = provide { bonnx_engine.Compute.Cpu } { session4.run_values(inputs4)? }
+    let y4 = bonnx_engine.Value.as_tensor(outputs4.get_str("y")?)? 
+    let expected4: [f32; 4] = [33.5f32, 32.1, 32.0, 32.0]
+    let yv4 = y4.f32_view() ?? []
+    for i in 0..4u64 { assert std.f32.abs(yv4[i] - expected4[i]) < 0.0001f32 }
+}
+
+test "ImageDecoder decodes PPM/PNG and respects pixel formats" {
+    let ppm: Vec<u8> = [
+        80u8, 54, 10, 50, 32, 50, 10, 50, 53, 53, 10,
+        255u8, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255,
+    ]
+    let model = v_model(
+        [v_node("ImageDecoder", "", ["data"], ["image"], Vec.new<bonnx_model.Attribute>())],
+        ["data"], ["image"], Vec.new<bonnx_model.Tensor>(),
+    )
+    let session = Session.load(move model)?
+    let inputs: Map<str, bonnx_engine.Value> = Map.new<str, bonnx_engine.Value>()
+    inputs.insert("data", bonnx_engine.Value.Tensor(bonnx_core.Tensor.u8(bonnx_core.Shape.of_1(23u64), ppm.clone())?))
+    let outputs = provide { bonnx_engine.Compute.Cpu } { session.run_values(inputs)? }
+    let img = bonnx_engine.Value.as_tensor(outputs.get_str("image")?)? 
+    assert img.shape == bonnx_core.Shape.new([2u64, 2u64, 3u64])
+    assert img.u8_view() == Option.Some([255u8, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255])
+
+    let model2 = v_model(
+        [v_node("ImageDecoder", "", ["data"], ["image"], [
+            bonnx_model.Attribute { name: "pixel_format", attr_type: 3, s: Option.Some(std.bytes.of_str("BGR")) },
+        ])],
+        ["data"], ["image"], Vec.new<bonnx_model.Tensor>(),
+    )
+    let session2 = Session.load(move model2)?
+    let inputs2: Map<str, bonnx_engine.Value> = Map.new<str, bonnx_engine.Value>()
+    inputs2.insert("data", bonnx_engine.Value.Tensor(bonnx_core.Tensor.u8(bonnx_core.Shape.of_1(23u64), ppm)?))
+    let outputs2 = provide { bonnx_engine.Compute.Cpu } { session2.run_values(inputs2)? }
+    let img2 = bonnx_engine.Value.as_tensor(outputs2.get_str("image")?)? 
+    assert img2.u8_view() == Option.Some([0u8, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255])
+
+    let png: Vec<u8> = [
+        137u8, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 2,
+        8, 2, 0, 0, 0, 253, 212, 154, 115, 0, 0, 0, 18, 73, 68, 65, 84, 120, 156, 99, 248, 207,
+        192, 192, 0, 194, 12, 255, 129, 0, 0, 31, 238, 5, 251, 11, 217, 104, 139, 0, 0, 0, 0,
+        73, 69, 78, 68, 174, 66, 96, 130,
+    ]
+    let model3 = v_model(
+        [v_node("ImageDecoder", "", ["data"], ["image"], Vec.new<bonnx_model.Attribute>())],
+        ["data"], ["image"], Vec.new<bonnx_model.Tensor>(),
+    )
+    let session3 = Session.load(move model3)?
+    let inputs3: Map<str, bonnx_engine.Value> = Map.new<str, bonnx_engine.Value>()
+    inputs3.insert("data", bonnx_engine.Value.Tensor(bonnx_core.Tensor.u8(bonnx_core.Shape.of_1(75u64), png)?))
+    let outputs3 = provide { bonnx_engine.Compute.Cpu } { session3.run_values(inputs3)? }
+    let img3 = bonnx_engine.Value.as_tensor(outputs3.get_str("image")?)? 
+    assert img3.shape == bonnx_core.Shape.new([2u64, 2u64, 3u64])
+    assert img3.u8_view() == Option.Some([255u8, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255])
+
+    let model4 = v_model(
+        [v_node("ImageDecoder", "", ["data"], ["image"], [
+            bonnx_model.Attribute { name: "pixel_format", attr_type: 3, s: Option.Some(std.bytes.of_str("Grayscale")) },
+        ])],
+        ["data"], ["image"], Vec.new<bonnx_model.Tensor>(),
+    )
+    let session4 = Session.load(move model4)?
+    let inputs4: Map<str, bonnx_engine.Value> = Map.new<str, bonnx_engine.Value>()
+    inputs4.insert("data", bonnx_engine.Value.Tensor(bonnx_core.Tensor.u8(bonnx_core.Shape.of_1(23u64), [
+        80u8, 54, 10, 50, 32, 50, 10, 50, 53, 53, 10, 255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255,
+    ])?))
+    let outputs4 = provide { bonnx_engine.Compute.Cpu } { session4.run_values(inputs4)? }
+    let img4 = bonnx_engine.Value.as_tensor(outputs4.get_str("image")?)? 
+    assert img4.shape == bonnx_core.Shape.new([2u64, 2u64, 1u64])
+    assert img4.u8_view() == Option.Some([76u8, 150, 29, 255])
+
+    let model5 = v_model(
+        [v_node("ImageDecoder", "", ["data"], ["image"], Vec.new<bonnx_model.Attribute>())],
+        ["data"], ["image"], Vec.new<bonnx_model.Tensor>(),
+    )
+    let session5 = Session.load(move model5)?
+    let inputs5: Map<str, bonnx_engine.Value> = Map.new<str, bonnx_engine.Value>()
+    inputs5.insert("data", bonnx_engine.Value.Tensor(bonnx_core.Tensor.u8(bonnx_core.Shape.of_1(3u64), [1u8, 2, 3])?))
+    let outputs5 = provide { bonnx_engine.Compute.Cpu } { session5.run_values(inputs5)? }
+    let img5 = bonnx_engine.Value.as_tensor(outputs5.get_str("image")?)? 
+    assert img5.shape == bonnx_core.Shape.new([0u64, 0u64, 3u64])
+    assert img5.u8_view() == Option.Some(Vec.new<u8>())
+}
+
+test "LabelEncoder maps string keys to integer or string values" {
+    let attrs: Vec<bonnx_model.Attribute> = [
+        bonnx_model.Attribute { name: "keys_strings", attr_type: 8, strings: [std.bytes.of_str("a"), std.bytes.of_str("b"), std.bytes.of_str("c")] },
+        bonnx_model.Attribute { name: "values_int64s", attr_type: 7, ints: [0i64, 1, 2] },
+        bonnx_model.Attribute { name: "default_int64", attr_type: 2, i: Option.Some(42i64) },
+    ]
+    let model = v_model(
+        [v_node("LabelEncoder", "ai.onnx.ml", ["x"], ["y"], attrs)],
+        ["x"], ["y"], Vec.new<bonnx_model.Tensor>(),
+    )
+    let session = Session.load(move model)?
+    let inputs: Map<str, bonnx_engine.Value> = Map.new<str, bonnx_engine.Value>()
+    inputs.insert("x", strt(bonnx_core.Shape.of_1(5u64), ["a", "b", "d", "c", "g"])?)
+    let outputs = provide { bonnx_engine.Compute.Cpu } { session.run_values(inputs)? }
+    let y = bonnx_engine.Value.as_tensor(outputs.get_str("y")?)?
+    assert y.i64_view() == Option.Some([0i64, 1, 42, 2, 42])
+
+    let attrs2: Vec<bonnx_model.Attribute> = [
+        bonnx_model.Attribute { name: "keys_strings", attr_type: 8, strings: [std.bytes.of_str("a"), std.bytes.of_str("b")] },
+        bonnx_model.Attribute { name: "values_strings", attr_type: 8, strings: [std.bytes.of_str("alpha"), std.bytes.of_str("beta")] },
+        bonnx_model.Attribute { name: "default_string", attr_type: 3, s: Option.Some(std.bytes.of_str("none")) },
+    ]
+    let model2 = v_model(
+        [v_node("LabelEncoder", "ai.onnx.ml", ["x"], ["y"], attrs2)],
+        ["x"], ["y"], Vec.new<bonnx_model.Tensor>(),
+    )
+    let session2 = Session.load(move model2)?
+    let inputs2: Map<str, bonnx_engine.Value> = Map.new<str, bonnx_engine.Value>()
+    inputs2.insert("x", strt(bonnx_core.Shape.of_1(3u64), ["b", "z", "a"])?)
+    let outputs2 = provide { bonnx_engine.Compute.Cpu } { session2.run_values(inputs2)? }
+    let y2 = bonnx_engine.Value.as_strings(outputs2.get_str("y")?)?
+    assert y2.at(0u64) == "beta" && y2.at(1u64) == "none" && y2.at(2u64) == "alpha"
+}

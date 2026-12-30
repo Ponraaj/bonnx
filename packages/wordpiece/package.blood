@@ -1,0 +1,5 @@
+/// Zero-dependency BERT-style WordPiece tokenizer and Unicode tables for bonnx.
+Package {
+    name: "bonnx_wordpiece"
+    caps: []
+}

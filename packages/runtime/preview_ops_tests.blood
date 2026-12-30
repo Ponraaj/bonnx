@@ -1,0 +1,184 @@
+namespace bonnx_runtime
+
+priv fn p_node(op: str, domain: str, inputs: Vec<str>, outputs: Vec<str>, attrs: Vec<bonnx_model.Attribute>) -> bonnx_model.Node {
+    bonnx_model.Node { op_type: op.clone(), domain: domain.clone(), inputs: inputs.clone(), outputs: outputs.clone(), attributes: attrs.clone() }
+}
+
+priv fn p_model(move nodes: Vec<bonnx_model.Node>, move inputs: Vec<str>, move outputs: Vec<str>) -> bonnx_model.Model {
+    let gi: Vec<bonnx_model.ValueInfo> = Vec.with_capacity(inputs.len())
+    for name in move inputs { gi.push(bonnx_model.ValueInfo { name }) }
+    let go: Vec<bonnx_model.ValueInfo> = Vec.with_capacity(outputs.len())
+    for name in move outputs { go.push(bonnx_model.ValueInfo { name }) }
+    bonnx_model.Model {
+        ir_version: 8i64,
+        graph: bonnx_model.Graph { name: "preview", nodes, inputs: gi, outputs: go },
+    }
+}
+
+priv fn near(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.0002f32 }
+
+test "Adagrad, Adam and Momentum kernels match ONNX reference formulas" {
+    let r = bonnx_core.Tensor.f32(bonnx_core.Shape.scalar(), [0.1f32])?
+    let t = bonnx_core.Tensor.i64(bonnx_core.Shape.scalar(), [0i64])?
+    let x = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(1u64), [1.0f32])?
+    let g = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(1u64), [-1.0f32])?
+    let h = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(1u64), [2.0f32])?
+    let outs = adagrad_tensors(r, t, [x], [g], [h], 0.001f64, 1e-5f64, 0.1f64)?
+    assert outs.len() == 2u64
+    assert near((outs[0].f32_view() ?? [])[0], 1.0576962f32)
+    assert near((outs[1].f32_view() ?? [])[0], 2.998001f32)
+
+    let xm = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(2u64), [1.2f32, 2.8f32])?
+    let gm = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(2u64), [-0.94f32, -2.5f32])?
+    let vm = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(2u64), [1.7f32, 3.6f32])?
+    let mstd = momentum_tensors(r, t, [xm.clone()], [gm.clone()], [vm.clone()], 0.001f64, 0.95f64, 0.1f64, false)?
+    assert near((mstd[0].f32_view() ?? [])[0], 1.13238f32)
+    assert near((mstd[0].f32_view() ?? [])[1], 2.70772f32)
+    assert near((mstd[1].f32_view() ?? [])[0], 0.67620003f32)
+    let mnest = momentum_tensors(r, t, [xm], [gm], [vm], 0.01f64, 0.95f64, 1.0f64, true)?
+    assert near((mnest[0].f32_view() ?? [])[0], 1.227535f32)
+    assert near((mnest[0].f32_view() ?? [])[1], 2.95714f32)
+    assert near((mnest[1].f32_view() ?? [])[0], 0.68700004f32)
+
+    let xa = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(2u64), [1.2f32, 2.8f32])?
+    let ga = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(2u64), [-0.94f32, -2.5f32])?
+    let va = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(2u64), [1.7f32, 3.6f32])?
+    let ha = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(2u64), [0.1f32, 0.1f32])?
+    let adam_outs = adam_tensors(r, t, [xa], [ga], [va], [ha], 0.001f64, 0.0f64, 0.95f64, 0.1f64, 1e-7f64)?
+    assert adam_outs.len() == 3u64
+    assert near((adam_outs[0].f32_view() ?? [])[0], 1.0250363f32)
+    assert near((adam_outs[0].f32_view() ?? [])[1], 2.6610327f32)
+    assert near((adam_outs[1].f32_view() ?? [])[0], 1.56806f32)
+    assert near((adam_outs[2].f32_view() ?? [])[0], 0.80321085f32)
+}
+
+test "session dispatches preview training Adagrad with multiple tensors" {
+    let node = p_node("Adagrad", "ai.onnx.preview.training",
+        ["R", "T", "X1", "X2", "G1", "G2", "H1", "H2"],
+        ["X1_new", "X2_new", "H1_new", "H2_new"],
+        [
+            bonnx_model.Attribute { name: "norm_coefficient", attr_type: 1, f: Option.Some(0.001f32) },
+            bonnx_model.Attribute { name: "epsilon", attr_type: 1, f: Option.Some(1e-5f32) },
+            bonnx_model.Attribute { name: "decay_factor", attr_type: 1, f: Option.Some(0.1f32) },
+        ])
+    let model = p_model([node], ["R", "T", "X1", "X2", "G1", "G2", "H1", "H2"], ["X1_new", "X2_new", "H1_new", "H2_new"])
+    let session = Session.load(move model)?
+    let inputs: Map<str, bonnx_engine.Value> = Map.new<str, bonnx_engine.Value>()
+    inputs.insert("R", bonnx_engine.Value.Tensor(bonnx_core.Tensor.f32(bonnx_core.Shape.scalar(), [0.1f32])?))
+    inputs.insert("T", bonnx_engine.Value.Tensor(bonnx_core.Tensor.i64(bonnx_core.Shape.scalar(), [0i64])?))
+    inputs.insert("X1", bonnx_engine.Value.Tensor(bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(1u64), [1.0f32])?))
+    inputs.insert("X2", bonnx_engine.Value.Tensor(bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(2u64), [1.0f32, 2.0f32])?))
+    inputs.insert("G1", bonnx_engine.Value.Tensor(bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(1u64), [-1.0f32])?))
+    inputs.insert("G2", bonnx_engine.Value.Tensor(bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(2u64), [-1.0f32, -3.0f32])?))
+    inputs.insert("H1", bonnx_engine.Value.Tensor(bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(1u64), [2.0f32])?))
+    inputs.insert("H2", bonnx_engine.Value.Tensor(bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(2u64), [4.0f32, 1.0f32])?))
+    let outputs = provide { bonnx_engine.Compute.Cpu } { session.run_values(inputs)? }
+    let x1n = bonnx_engine.Value.as_tensor(outputs.get_str("X1_new")?)?
+    let x2n = bonnx_engine.Value.as_tensor(outputs.get_str("X2_new")?)?
+    assert near((x1n.f32_view() ?? [])[0], 1.0576962f32)
+    assert x2n.shape == bonnx_core.Shape.of_1(2u64)
+    assert near((bonnx_engine.Value.as_tensor(outputs.get_str("H1_new")?)?.f32_view() ?? [])[0], 2.998001f32)
+}
+
+test "FlexAttention computes GQA softmax attention and runs modifier graphs" {
+    let model = p_model(
+        [p_node("FlexAttention", "ai.onnx.preview", ["q", "k", "v"], ["y"], Vec.new<bonnx_model.Attribute>())],
+        ["q", "k", "v"], ["y"],
+    )
+    let session = Session.load(move model)?
+    let inputs: Map<str, bonnx_engine.Value> = Map.new<str, bonnx_engine.Value>()
+    inputs.insert("q", bonnx_engine.Value.Tensor(bonnx_core.Tensor.f32(
+        bonnx_core.Shape.new([1u64, 1u64, 2u64, 4u64]),
+        [1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+    )?))
+    inputs.insert("k", bonnx_engine.Value.Tensor(bonnx_core.Tensor.f32(
+        bonnx_core.Shape.new([1u64, 1u64, 2u64, 4u64]),
+        [1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+    )?))
+    inputs.insert("v", bonnx_engine.Value.Tensor(bonnx_core.Tensor.f32(
+        bonnx_core.Shape.new([1u64, 1u64, 2u64, 4u64]),
+        [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
+    )?))
+    let outputs = provide { bonnx_engine.Compute.Cpu } { session.run_values(inputs)? }
+    let y = bonnx_engine.Value.as_tensor(outputs.get_str("y")?)?
+    assert y.shape == bonnx_core.Shape.new([1u64, 1u64, 2u64, 4u64])
+    let yv = y.f32_view() ?? []
+    // Row0 query aligns with key0 (score 1.0 vs 0), so probability mass favors v0.
+    assert yv[0] > 1.0f32 && yv[0] < 5.0f32
+    assert yv[4] > 1.0f32 && yv[4] < 5.0f32
+
+    // prob_mod graph with a local scalar initializer halves probabilities.
+    let mod_graph = bonnx_model.Graph {
+        name: "prob_scale",
+        nodes: [p_node("Mul", "", ["probs", "scale"], ["probs_out"], Vec.new<bonnx_model.Attribute>())],
+        initializers: [bonnx_model.Tensor { name: "scale", dims: [], data_type: 1i32, float_data: [0.5f32] }],
+        inputs: [bonnx_model.ValueInfo { name: "probs" }],
+        outputs: [bonnx_model.ValueInfo { name: "probs_out" }],
+    }
+    let attrs: Vec<bonnx_model.Attribute> = [
+        bonnx_model.Attribute { name: "prob_mod", attr_type: 5, graph: Option.Some(Box.new(mod_graph)) },
+    ]
+    let model2 = p_model(
+        [p_node("FlexAttention", "ai.onnx.preview", ["q", "k", "v"], ["y"], attrs)],
+        ["q", "k", "v"], ["y"],
+    )
+    let session2 = Session.load(move model2)?
+    let inputs2: Map<str, bonnx_engine.Value> = Map.new<str, bonnx_engine.Value>()
+    inputs2.insert("q", bonnx_engine.Value.Tensor(bonnx_core.Tensor.f32(
+        bonnx_core.Shape.new([1u64, 1u64, 2u64, 4u64]),
+        Vec.filled(8u64, 1.0f32),
+    )?))
+    inputs2.insert("k", bonnx_engine.Value.Tensor(bonnx_core.Tensor.f32(
+        bonnx_core.Shape.new([1u64, 1u64, 2u64, 4u64]),
+        Vec.filled(8u64, 1.0f32),
+    )?))
+    inputs2.insert("v", bonnx_engine.Value.Tensor(bonnx_core.Tensor.f32(
+        bonnx_core.Shape.new([1u64, 1u64, 2u64, 4u64]),
+        [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
+    )?))
+    let outputs2 = provide { bonnx_engine.Compute.Cpu } { session2.run_values(inputs2)? }
+    let y2 = bonnx_engine.Value.as_tensor(outputs2.get_str("y")?)?
+    let yv2 = y2.f32_view() ?? []
+    let expected: [f32; 4] = [1.5f32, 2.0, 2.5, 3.0]
+    for i in 0..4u64 { assert near(yv2[i], expected[i]) }
+    for i in 0..4u64 { assert near(yv2[4u64 + i], expected[i]) }
+}
+
+test "Gradient differentiates simple forward graphs" {
+    let model = p_model(
+        [
+            p_node("Add", "", ["a", "b"], ["c"], Vec.new<bonnx_model.Attribute>()),
+            p_node("Gradient", "ai.onnx.preview.training", ["a", "b"], ["dc_da", "dc_db"], [
+                bonnx_model.Attribute { name: "xs", attr_type: 8, strings: [std.bytes.of_str("a"), std.bytes.of_str("b")] },
+                bonnx_model.Attribute { name: "y", attr_type: 3, s: Option.Some(std.bytes.of_str("c")) },
+            ]),
+        ],
+        ["a", "b"], ["dc_da", "dc_db"],
+    )
+    let session = Session.load(move model)?
+    let inputs: Map<str, bonnx_engine.Value> = Map.new<str, bonnx_engine.Value>()
+    inputs.insert("a", bonnx_engine.Value.Tensor(bonnx_core.Tensor.f32(bonnx_core.Shape.scalar(), [1.0f32])?))
+    inputs.insert("b", bonnx_engine.Value.Tensor(bonnx_core.Tensor.f32(bonnx_core.Shape.scalar(), [2.0f32])?))
+    let outputs = provide { bonnx_engine.Compute.Cpu } { session.run_values(inputs)? }
+    assert bonnx_engine.Value.as_tensor(outputs.get_str("dc_da")?)?.f32_view() == Option.Some([1.0f32])
+    assert bonnx_engine.Value.as_tensor(outputs.get_str("dc_db")?)?.f32_view() == Option.Some([1.0f32])
+
+    let model2 = p_model(
+        [
+            p_node("Add", "", ["a", "b"], ["c"], Vec.new<bonnx_model.Attribute>()),
+            p_node("Mul", "", ["c", "a"], ["d"], Vec.new<bonnx_model.Attribute>()),
+            p_node("Gradient", "ai.onnx.preview.training", ["a", "b"], ["dd_da", "dd_db"], [
+                bonnx_model.Attribute { name: "xs", attr_type: 8, strings: [std.bytes.of_str("a"), std.bytes.of_str("b")] },
+                bonnx_model.Attribute { name: "y", attr_type: 3, s: Option.Some(std.bytes.of_str("d")) },
+            ]),
+        ],
+        ["a", "b"], ["dd_da", "dd_db"],
+    )
+    let session2 = Session.load(move model2)?
+    let inputs2: Map<str, bonnx_engine.Value> = Map.new<str, bonnx_engine.Value>()
+    inputs2.insert("a", bonnx_engine.Value.Tensor(bonnx_core.Tensor.f32(bonnx_core.Shape.scalar(), [1.0f32])?))
+    inputs2.insert("b", bonnx_engine.Value.Tensor(bonnx_core.Tensor.f32(bonnx_core.Shape.scalar(), [2.0f32])?))
+    let outputs2 = provide { bonnx_engine.Compute.Cpu } { session2.run_values(inputs2)? }
+    assert near((bonnx_engine.Value.as_tensor(outputs2.get_str("dd_da")?)?.f32_view() ?? [])[0], 4.0f32)
+    assert near((bonnx_engine.Value.as_tensor(outputs2.get_str("dd_db")?)?.f32_view() ?? [])[0], 1.0f32)
+}

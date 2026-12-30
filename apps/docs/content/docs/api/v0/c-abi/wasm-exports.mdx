@@ -1,0 +1,56 @@
+---
+title: WebAssembly Exports
+description: Export matrix for bonnx.wasm and bonnx_embed.wasm (0 imports).
+---
+
+| Module | Raw size | Gzip size | Imports | Exports |
+| --- | --- | --- | --- | --- |
+| `bonnx.wasm` | 5514.2 KiB | 1713.2 KiB | 0 | 42 |
+| `bonnx_embed.wasm` | 1197.3 KiB | 387.3 KiB | 0 | 17 |
+
+## Export matrix
+
+| Export name | Kind | `bonnx.wasm` | `bonnx_embed.wasm` |
+| --- | --- | --- | --- |
+| `__blood_last_trap_ptr` | `function` | Yes | Yes |
+| `__wasm_call_ctors` | `function` | Yes | Yes |
+| `blood_alloc` | `function` | Yes | Yes |
+| `blood_free` | `function` | Yes | Yes |
+| `bonnx_bundle_meta_json` | `function` | Yes | Yes |
+| `bonnx_check_json` | `function` | Yes | — |
+| `bonnx_cosine_topk_f32` | `function` | Yes | Yes |
+| `bonnx_decode_ids` | `function` | Yes | — |
+| `bonnx_embed_f32` | `function` | Yes | — |
+| `bonnx_embedder_dim` | `function` | Yes | Yes |
+| `bonnx_embedder_embed_and_search_f32` | `function` | Yes | Yes |
+| `bonnx_embedder_embed_batch_f32` | `function` | Yes | Yes |
+| `bonnx_embedder_embed_f32` | `function` | Yes | Yes |
+| `bonnx_embedder_free` | `function` | Yes | Yes |
+| `bonnx_embedder_open` | `function` | Yes | Yes |
+| `bonnx_embedder_open_bundle` | `function` | Yes | Yes |
+| `bonnx_embedder_open_external` | `function` | Yes | — |
+| `bonnx_inspect_json` | `function` | Yes | — |
+| `bonnx_op_count` | `function` | Yes | Yes |
+| `bonnx_rerank_f32` | `function` | Yes | — |
+| `bonnx_reranker_free` | `function` | Yes | — |
+| `bonnx_reranker_open` | `function` | Yes | — |
+| `bonnx_reranker_open_bundle` | `function` | Yes | — |
+| `bonnx_reranker_open_external` | `function` | Yes | — |
+| `bonnx_reranker_score_batch_f32` | `function` | Yes | — |
+| `bonnx_reranker_score_f32` | `function` | Yes | — |
+| `bonnx_session_free` | `function` | Yes | — |
+| `bonnx_session_inputs_json` | `function` | Yes | — |
+| `bonnx_session_metadata_json` | `function` | Yes | — |
+| `bonnx_session_open` | `function` | Yes | — |
+| `bonnx_session_open_bundle` | `function` | Yes | — |
+| `bonnx_session_open_external` | `function` | Yes | — |
+| `bonnx_session_open_external_pack` | `function` | Yes | — |
+| `bonnx_session_outputs_json` | `function` | Yes | — |
+| `bonnx_session_read_output` | `function` | Yes | — |
+| `bonnx_session_run` | `function` | Yes | — |
+| `bonnx_session_run_outputs` | `function` | Yes | — |
+| `bonnx_session_run_values` | `function` | Yes | — |
+| `bonnx_session_set_options` | `function` | Yes | — |
+| `bonnx_tokenize_ids` | `function` | Yes | Yes |
+| `bonnx_version` | `function` | Yes | Yes |
+| `memory` | `memory` | Yes | Yes |

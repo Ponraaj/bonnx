@@ -1,0 +1,296 @@
+namespace bonnx_runtime
+
+test "LabelEncoder, TreeEnsembleRegressor and TreeEnsembleClassifier kernels" {
+    let x_enc = bonnx_core.Tensor.i64(
+        bonnx_core.Shape.of_1(3u64),
+        [2i64, 3, 1],
+    )?
+    let enc = label_encoder_tensor(x_enc, Option.Some([1i64, 2]), Option.None, Option.Some([10i64, 20]), Option.None, -1i64, 0.0f32)?
+    assert enc.i64_view() == Option.Some([20i64, -1, 10])
+
+    let features = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.of_2(2u64, 1u64),
+        [0.0f32, 2.0],
+    )?
+    let modes: Vec<str> = ["BRANCH_LEQ", "LEAF", "LEAF"]
+    let benc = bonnx_model.Tensor { name: "", dims: [], data_type: 1i32, float_data: [1.0f32] }
+    let _ = benc
+    let node_set = TreeNodeSet {
+        tree_ids: [0i64, 0, 0],
+        node_ids: [0i64, 1, 2],
+        feature_ids: [0i64, 0, 0],
+        modes,
+        values: [1.0f32, 0.0f32, 0.0f32],
+        true_ids: [1i64, 0, 0],
+        false_ids: [2i64, 0, 0],
+        missing_true: [0i64, 0, 0],
+    }
+    let reg_params = TreeEnsembleRegressorParams {
+        aggregate_function: "SUM",
+        post_transform: "NONE",
+        n_targets: 1u64,
+        nodes: node_set,
+        base_values: Vec.new<f32>(),
+        target_treeids: [0i64, 0],
+        target_nodeids: [1i64, 2],
+        target_ids: [0i64, 0],
+        target_weights: [10.0f32, 20.0f32],
+    }
+    let reg = tree_ensemble_regressor_tensor(features, reg_params)?
+    assert reg.f32_view() == Option.Some([10.0f32, 20.0f32])
+
+    let modes_cls: Vec<str> = ["BRANCH_LEQ", "LEAF", "LEAF"]
+    let node_cls = TreeNodeSet {
+        tree_ids: [0i64, 0, 0],
+        node_ids: [0i64, 1, 2],
+        feature_ids: [0i64, 0, 0],
+        modes: modes_cls,
+        values: [1.0f32, 0.0f32, 0.0f32],
+        true_ids: [1i64, 0, 0],
+        false_ids: [2i64, 0, 0],
+        missing_true: [0i64, 0, 0],
+    }
+    let cls_params = TreeEnsembleClassifierParams {
+        post_transform: "NONE",
+        nodes: node_cls,
+        base_values: Vec.new<f32>(),
+        class_treeids: [0i64, 0],
+        class_nodeids: [1i64, 2],
+        class_ids: [0i64, 1],
+        class_weights: [1.0f32, 1.0f32],
+        classlabels: [5i64, 7],
+    }
+    let (labels, scores) = tree_ensemble_classifier_tensor(features, cls_params)?
+    assert labels.i64_view() == Option.Some([5i64, 7])
+    assert scores.f32_view() == Option.Some([1.0f32, 0.0, 0.0, 1.0])
+}
+
+test "SVMRegressor linear and RBF kernels" {
+    let x = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.of_2(1u64, 2u64),
+        [1.0f32, 2.0],
+    )?
+    let out = svm_regressor_tensor(
+        x, [3.0f32, 4.0], Vec.new<f32>(), "LINEAR", 0u64, false,
+        [1.0f32], Vec.new<f32>(), "NONE",
+    )?
+    assert out.shape == bonnx_core.Shape.of_2(1u64, 1u64)
+    assert out.f32_view() == Option.Some([12.0f32])
+    let out_rbf = svm_regressor_tensor(
+        x, [1.0f32], [0.5f32], "RBF", 1u64, false,
+        [0.0f32], [1.0f32, 2.0], "NONE",
+    )?
+    assert out_rbf.f32_view() == Option.Some([1.0f32])
+}
+
+test "session dispatches LabelEncoder and TreeEnsembleRegressor" {
+    let tree_attrs: Vec<bonnx_model.Attribute> = [
+        bonnx_model.Attribute { name: "nodes_treeids", attr_type: 7, ints: [0i64, 0, 0] },
+        bonnx_model.Attribute { name: "nodes_nodeids", attr_type: 7, ints: [0i64, 1, 2] },
+        bonnx_model.Attribute { name: "nodes_featureids", attr_type: 7, ints: [0i64, 0, 0] },
+        bonnx_model.Attribute {
+            name: "nodes_modes",
+            attr_type: 8,
+            strings: [
+                std.bytes.of_str("BRANCH_LEQ"),
+                std.bytes.of_str("LEAF"),
+                std.bytes.of_str("LEAF"),
+            ],
+        },
+        bonnx_model.Attribute { name: "nodes_values", attr_type: 6, floats: [1.0f32, 0.0f32, 0.0f32] },
+        bonnx_model.Attribute { name: "nodes_truenodeids", attr_type: 7, ints: [1i64, 0, 0] },
+        bonnx_model.Attribute { name: "nodes_falsenodeids", attr_type: 7, ints: [2i64, 0, 0] },
+        bonnx_model.Attribute { name: "target_treeids", attr_type: 7, ints: [0i64, 0] },
+        bonnx_model.Attribute { name: "target_nodeids", attr_type: 7, ints: [1i64, 2] },
+        bonnx_model.Attribute { name: "target_ids", attr_type: 7, ints: [0i64, 0] },
+        bonnx_model.Attribute { name: "target_weights", attr_type: 6, floats: [10.0f32, 20.0f32] },
+        bonnx_model.Attribute { name: "n_targets", attr_type: 2, i: Option.Some(1i64) },
+    ]
+    let model = bonnx_model.Model {
+        ir_version: 8i64,
+        graph: bonnx_model.Graph {
+            name: "ml_extra",
+            nodes: [
+                bonnx_model.Node {
+                    op_type: "LabelEncoder",
+                    domain: "ai.onnx.ml",
+                    inputs: ["ids"],
+                    outputs: ["encoded"],
+                    attributes: [
+                        bonnx_model.Attribute { name: "keys_int64s", attr_type: 7, ints: [1i64, 2] },
+                        bonnx_model.Attribute { name: "values_int64s", attr_type: 7, ints: [10i64, 20] },
+                        bonnx_model.Attribute { name: "default_int64", attr_type: 2, i: Option.Some(-1i64) },
+                    ],
+                },
+                bonnx_model.Node {
+                    op_type: "TreeEnsembleRegressor",
+                    domain: "ai.onnx.ml",
+                    inputs: ["features"],
+                    outputs: ["pred"],
+                    attributes: tree_attrs,
+                },
+            ],
+            inputs: [bonnx_model.ValueInfo { name: "ids" }, bonnx_model.ValueInfo { name: "features" }],
+            outputs: [bonnx_model.ValueInfo { name: "encoded" }, bonnx_model.ValueInfo { name: "pred" }],
+        },
+        opsets: [
+            bonnx_model.OpsetImport { domain: "", version: 13i64 },
+            bonnx_model.OpsetImport { domain: "ai.onnx.ml", version: 3i64 },
+        ],
+    }
+    let session = Session.load(model)?
+    let inputs: Map<str, bonnx_core.Tensor> = Map.new<str, bonnx_core.Tensor>()
+    inputs.insert("ids", bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(3u64), [2i64, 3, 1])?)
+    inputs.insert("features", bonnx_core.Tensor.f32(bonnx_core.Shape.of_2(2u64, 1u64), [0.0f32, 2.0])?)
+    let outputs = provide { bonnx_engine.Compute.Cpu } { session.run(inputs)? }
+    assert outputs.get_str("encoded")?.i64_view() == Option.Some([20i64, -1, 10])
+    assert outputs.get_str("pred")?.f32_view() == Option.Some([10.0f32, 20.0f32])
+}
+
+test "TreeEnsemble v5 and SVMClassifier kernels" {
+    let candidates: Vec<f64> = [1.2f64, 3.4, -0.12, 1.66, 4.14, 1.77]
+    let x = bonnx_core.Tensor.f64(bonnx_core.Shape.of_2(3u64, 2u64), candidates)?
+    let y = tree_ensemble_v5_tensor(
+        x,
+        [0i64],
+        [0u8, 0, 0],
+        [0i64, 0, 0],
+        [3.14f64, 1.2, 4.2],
+        [0i64, 1, 1],
+        [1i64, 0, 1],
+        [0i64, 1, 1],
+        [2i64, 2, 3],
+        [0i64, 0, 0],
+        Vec.new<f64>(),
+        [5.23f64, 12.12, -12.23, 7.21],
+        [0i64, 1, 0, 1],
+        2u64,
+        1u64,
+        0u64,
+    )?
+    assert y.shape == bonnx_core.Shape.of_2(3u64, 2u64)
+    assert y.f64_view() == Option.Some([5.23f64, 0.0, 5.23, 0.0, 0.0, 12.12])
+
+    let sx = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.of_2(3u64, 2u64),
+        [1.0f32, 2.0, 3.0, 4.0, -1.0, -2.0],
+    )?
+    let (labels, scores) = svm_classifier_tensor(
+        sx,
+        [1.0f32, 0.0, -1.0, 0.0],
+        Vec.new<f32>(),
+        "LINEAR",
+        [0.0f32, 0.0],
+        Vec.new<f32>(),
+        Vec.new<i64>(),
+        "NONE",
+        [10i64, 20],
+    )?
+    assert labels.i64_view() == Option.Some([10i64, 10, 20])
+    assert scores.f32_view() == Option.Some([1.0f32, -1.0, 3.0, -3.0, -1.0, 1.0])
+}
+
+test "TreeEnsemble v5 membership node modes match ONNX reference" {
+    let x = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.new([6u64, 1u64]),
+        [1.2f32, 3.4, -0.12, std.f32.NAN, 12.0, 7.0],
+    )?
+    let mvals: Vec<f64> = [
+        1.2f32.to_f64(), 3.7f32.to_f64(), 8.0f64, 9.0f64, std.f64.NAN,
+        12.0f64, 7.0f64, std.f64.NAN,
+    ]
+    let spl: Vec<f64> = [11.0f32.to_f64(), 232344.0f32.to_f64(), std.f64.NAN]
+    let y = tree_ensemble_v5_tensor(
+        x,
+        [0i64],
+        [0u8, 6, 6],
+        [0i64, 0, 0],
+        spl,
+        [0i64, 1, 1],
+        [1i64, 0, 1],
+        [1i64, 0, 1],
+        [2i64, 2, 3],
+        [0i64, 0, 0],
+        mvals,
+        [1.0f64, 10.0, 1000.0, 100.0],
+        [0i64, 1, 2, 3],
+        4u64,
+        1u64,
+        0u64,
+    )?
+    assert y.shape == bonnx_core.Shape.of_2(6u64, 4u64)
+    assert y.f32_view() == Option.Some([
+        1.0f32, 0.0, 0.0, 0.0,
+        0.0f32, 0.0, 0.0, 100.0,
+        0.0f32, 0.0, 0.0, 100.0,
+        0.0f32, 0.0, 1000.0, 0.0,
+        0.0f32, 0.0, 1000.0, 0.0,
+        0.0f32, 10.0, 0.0, 0.0,
+    ])
+}
+
+test "LinearClassifier supports classlabels_strings through Session.run_values" {
+    let model = bonnx_model.Model {
+        ir_version: 9i64,
+        opsets: [bonnx_model.OpsetImport { domain: "ai.onnx.ml", version: 3i64 }],
+        graph: bonnx_model.Graph {
+            name: "lc_str",
+            nodes: [
+                bonnx_model.Node {
+                    domain: "ai.onnx.ml",
+                    op_type: "LinearClassifier",
+                    inputs: ["x"],
+                    outputs: ["labels", "scores"],
+                    attributes: [
+                        bonnx_model.Attribute { name: "coefficients", floats: [-1.0f32, 1.0f32] },
+                        bonnx_model.Attribute { name: "intercepts", floats: [0.0f32, 0.0f32] },
+                        bonnx_model.Attribute { name: "classlabels_strings", strings: [std.bytes.of_str("neg"), std.bytes.of_str("pos")] },
+                    ],
+                },
+            ],
+            inputs: [bonnx_model.ValueInfo { name: "x" }],
+            outputs: [bonnx_model.ValueInfo { name: "labels" }, bonnx_model.ValueInfo { name: "scores" }],
+        },
+    }
+    let session = Session.load(move model)?
+    assert !session.uses_slot_plan()
+    let inputs: Map<str, bonnx_engine.Value> = Map.new<str, bonnx_engine.Value>()
+    inputs.insert("x", bonnx_engine.Value.Tensor(bonnx_core.Tensor.f32(bonnx_core.Shape.of_2(2u64, 1u64), [2.0f32, -3.0f32])?))
+    let out = provide { bonnx_engine.Compute.Cpu } { session.run_values(move inputs)? }
+    let labels = out.remove("labels") ?? fail bonnx_engine.Error.MissingOutput { name: "labels" }
+    let st = labels.as_strings()?
+    assert st.at(0u64) == "pos"
+    assert st.at(1u64) == "neg"
+}
+
+test "OneHotEncoder supports cats_strings through Session.run_values" {
+    let model = bonnx_model.Model {
+        ir_version: 9i64,
+        opsets: [bonnx_model.OpsetImport { domain: "ai.onnx.ml", version: 3i64 }],
+        graph: bonnx_model.Graph {
+            name: "ohe_str",
+            nodes: [
+                bonnx_model.Node {
+                    domain: "ai.onnx.ml",
+                    op_type: "OneHotEncoder",
+                    inputs: ["x"],
+                    outputs: ["y"],
+                    attributes: [
+                        bonnx_model.Attribute { name: "cats_strings", strings: [std.bytes.of_str("cat"), std.bytes.of_str("dog"), std.bytes.of_str("fox")] },
+                    ],
+                },
+            ],
+            inputs: [bonnx_model.ValueInfo { name: "x" }],
+            outputs: [bonnx_model.ValueInfo { name: "y" }],
+        },
+    }
+    let session = Session.load(move model)?
+    assert !session.uses_slot_plan()
+    let sx = bonnx_engine.StringTensor.new(bonnx_core.Shape.of_1(3u64), [std.bytes.of_str("dog"), std.bytes.of_str("bird"), std.bytes.of_str("fox")])?
+    let inputs: Map<str, bonnx_engine.Value> = Map.new<str, bonnx_engine.Value>()
+    inputs.insert("x", bonnx_engine.Value.Strings(sx))
+    let out = provide { bonnx_engine.Compute.Cpu } { session.run_values(move inputs)? }
+    let y = (out.remove("y") ?? fail bonnx_engine.Error.MissingOutput { name: "y" }).as_tensor()?
+    assert y.shape.dims() == [3u64, 3u64]
+    assert y.f32_view() == Option.Some([0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32])
+}

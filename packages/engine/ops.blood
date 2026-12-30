@@ -1,0 +1,1952 @@
+namespace bonnx_engine
+
+/// Elementwise scalar operation for same-rank/broadcast tensor kernels.
+@derive(Copy, Eq, Show)
+pub enum ElementwiseOp { Add, Sub, Mul, Div, Pow, Max, Min }
+
+/// Unary float elementwise operations.
+@derive(Copy, Eq, Show)
+pub enum UnaryOp {
+    Neg, Abs, Sqrt, Exp, Log, Erf, Tanh, Sigmoid, Sin, Cos, Floor, Ceil, Round,
+    Reciprocal, Tan, Asin, Acos, Atan, Sinh, Cosh, Asinh, Acosh, Atanh, Sign,
+    Log2, Log10, Exp2, Expm1, Log1p, Cbrt, Softplus, Softsign,
+}
+
+/// Parameterized float activations.
+@derive(Copy, Eq, Show)
+pub enum ActivationKind {
+    HardSigmoid, LeakyRelu, Elu, Selu, Celu, ThresholdedRelu, Gelu, GeluTanh, Mish, HardSwish,
+}
+
+pub fn apply_scalar(op: ElementwiseOp, x: f32, y: f32) -> f32 {
+    match op {
+        .Add => x + y,
+        .Sub => x - y,
+        .Mul => x * y,
+        .Div => x / y,
+        .Pow => std.f32.pow(x, y),
+        .Max => std.f32.max(x, y),
+        .Min => std.f32.min(x, y),
+    }
+}
+
+priv fn apply_simd8(op: ElementwiseOp, x: simd<f32, 8>, y: simd<f32, 8>) -> simd<f32, 8> {
+    match op {
+        .Add => std.simd.f32x8.add(x, y),
+        .Sub => std.simd.f32x8.sub(x, y),
+        .Mul => std.simd.f32x8.mul(x, y),
+        .Div => std.simd.f32x8.div(x, y),
+        .Pow => x,
+        .Max => std.simd.f32x8.max(x, y),
+        .Min => std.simd.f32x8.min(x, y),
+    }
+}
+
+pub fn broadcast_dims(a_shape: bonnx_core.Shape, b_shape: bonnx_core.Shape) -> Vec<u64> fails { Error } {
+    let ad = a_shape.dims()
+    let bd = b_shape.dims()
+    let ar = ad.len()
+    let br = bd.len()
+    let rank = std.num.max(ar, br)
+    let out: Vec<u64> = Vec.with_capacity(rank)
+    for i in 0..rank {
+        let adim: u64 = if i + ar >= rank { ad[i + ar - rank] } else { 1u64 }
+        let bdim: u64 = if i + br >= rank { bd[i + br - rank] } else { 1u64 }
+        if adim != bdim && adim != 1u64 && bdim != 1u64 {
+            fail Error.InvalidNode { what: "elementwise broadcast mismatch" }
+        }
+        out.push(std.num.max(adim, bdim))
+    }
+    out
+}
+
+pub fn broadcast_flat(
+    out_idx: u64,
+    out_dims: [u64],
+    out_strides: [u64],
+    in_shape: bonnx_core.Shape,
+    in_strides: [u64],
+) -> u64 {
+    let in_dims = in_shape.dims()
+    let in_rank = in_dims.len()
+    let out_rank = out_dims.len()
+    let shift = out_rank - in_rank
+    let src = 0u64
+    for axis in 0..in_rank {
+        let out_axis = axis + shift
+        let coord = (out_idx / out_strides[out_axis]) % out_dims[out_axis]
+        if in_dims[axis] != 1u64 { src += coord * in_strides[axis] }
+    }
+    src
+}
+
+priv fn binary_flat_f32(
+    ad: [f32],
+    bd: [f32],
+    op: ElementwiseOp,
+    mut out: Vec<f32>,
+    n: u64,
+) {
+    if ad.len() < n || bd.len() < n || out.len() < n { return }
+    let i: u64 = 0
+    if op is .Pow {
+        for k in 0..n { out[k] = std.f32.pow(ad[k], bd[k]) }
+        return
+    }
+    let ov = out.view_of_mut()
+    while i + 8u64 <= n {
+        let x = std.simd.f32x8.load_slice(ad, i)
+        let y = std.simd.f32x8.load_slice(bd, i)
+        std.simd.f32x8.store_slice(apply_simd8(op, x, y), mut ov, i)
+        i += 8u64
+    }
+    while i + 4u64 <= n {
+        let x = std.simd.f32x4.load_slice(ad, i)
+        let y = std.simd.f32x4.load_slice(bd, i)
+        let z: simd<f32, 4> = match op {
+            .Add => std.simd.f32x4.add(x, y),
+            .Sub => std.simd.f32x4.sub(x, y),
+            .Mul => std.simd.f32x4.mul(x, y),
+            .Div => std.simd.f32x4.div(x, y),
+            .Pow => x,
+            .Max => std.simd.f32x4.max(x, y),
+            .Min => std.simd.f32x4.min(x, y),
+        }
+        std.simd.f32x4.store_slice(z, mut ov, i)
+        i += 4u64
+    }
+    while i < n {
+        ov[i] = apply_scalar(op, ad[i], bd[i])
+        i += 1u64
+    }
+}
+
+priv fn binary_scalar_left_f32(
+    scalar: f32,
+    bd: [f32],
+    op: ElementwiseOp,
+    mut out: Vec<f32>,
+    n: u64,
+) {
+    let i: u64 = 0
+    if op is .Pow {
+        for k in 0..n { out[k] = std.f32.pow(scalar, bd[k]) }
+        return
+    }
+    let sv = std.simd.f32x8.splat(scalar)
+    while i + 8u64 <= n {
+        let y = std.simd.f32x8.load_slice(bd, i)
+        std.simd.f32x8.store_slice(apply_simd8(op, sv, y), mut out, i)
+        i += 8u64
+    }
+    while i < n {
+        out[i] = apply_scalar(op, scalar, bd[i])
+        i += 1u64
+    }
+}
+
+priv fn binary_scalar_right_f32(
+    ad: [f32],
+    scalar: f32,
+    op: ElementwiseOp,
+    mut out: Vec<f32>,
+    n: u64,
+) {
+    let i: u64 = 0
+    if op is .Pow {
+        if scalar == 2.0f32 {
+            while i + 8u64 <= n {
+                let x = std.simd.f32x8.load_slice(ad, i)
+                std.simd.f32x8.store_slice(std.simd.f32x8.mul(x, x), mut out, i)
+                i += 8u64
+            }
+            while i < n { out[i] = ad[i] * ad[i]; i += 1u64 }
+            return
+        }
+        if scalar == 3.0f32 {
+            while i + 8u64 <= n {
+                let x = std.simd.f32x8.load_slice(ad, i)
+                std.simd.f32x8.store_slice(std.simd.f32x8.mul(std.simd.f32x8.mul(x, x), x), mut out, i)
+                i += 8u64
+            }
+            while i < n { out[i] = ad[i] * ad[i] * ad[i]; i += 1u64 }
+            return
+        }
+        if scalar == 0.5f32 {
+            while i + 8u64 <= n {
+                let x = std.simd.f32x8.load_slice(ad, i)
+                std.simd.f32x8.store_slice(std.simd.f32x8.sqrt(x), mut out, i)
+                i += 8u64
+            }
+            while i < n { out[i] = std.f32.sqrt(ad[i]); i += 1u64 }
+            return
+        }
+        if scalar == 1.0f32 {
+            std.slice.copy_from(mut out.view_of_mut(), ad[0..n])
+            return
+        }
+        if scalar == -1.0f32 {
+            let one = std.simd.f32x8.splat(1.0f32)
+            while i + 8u64 <= n {
+                let x = std.simd.f32x8.load_slice(ad, i)
+                std.simd.f32x8.store_slice(std.simd.f32x8.div(one, x), mut out, i)
+                i += 8u64
+            }
+            while i < n { out[i] = 1.0f32 / ad[i]; i += 1u64 }
+            return
+        }
+        for k in 0..n { out[k] = std.f32.pow(ad[k], scalar) }
+        return
+    }
+    if op is .Div && scalar != 0.0f32 {
+        let inv = std.simd.f32x8.splat(1.0f32 / scalar)
+        let inv_s = 1.0f32 / scalar
+        while i + 8u64 <= n {
+            let x = std.simd.f32x8.load_slice(ad, i)
+            std.simd.f32x8.store_slice(std.simd.f32x8.mul(x, inv), mut out, i)
+            i += 8u64
+        }
+        while i < n { out[i] = ad[i] * inv_s; i += 1u64 }
+        return
+    }
+    let sv = std.simd.f32x8.splat(scalar)
+    while i + 8u64 <= n {
+        let x = std.simd.f32x8.load_slice(ad, i)
+        std.simd.f32x8.store_slice(apply_simd8(op, x, sv), mut out, i)
+        i += 8u64
+    }
+    while i < n {
+        out[i] = apply_scalar(op, ad[i], scalar)
+        i += 1u64
+    }
+}
+
+@inline
+priv fn binary_broadcast_left_row_f32(ar: [f32], bd: [f32], op: ElementwiseOp, mut orow: [f32]) {
+    let last = ar.len()
+    if bd.len() < last || orow.len() < last { return }
+    let j: u64 = 0u64
+    while j + 8u64 <= last {
+        let x = std.simd.f32x8.load_slice(ar, j)
+        let y = std.simd.f32x8.load_slice(bd, j)
+        std.simd.f32x8.store_slice(apply_simd8(op, x, y), mut orow, j)
+        j += 8u64
+    }
+    while j < last {
+        orow[j] = apply_scalar(op, ar[j], bd[j])
+        j += 1u64
+    }
+}
+
+@inline
+priv fn binary_broadcast_right_row_f32(ad: [f32], br: [f32], op: ElementwiseOp, mut orow: [f32]) {
+    let last = br.len()
+    if ad.len() < last || orow.len() < last { return }
+    let j: u64 = 0u64
+    while j + 8u64 <= last {
+        let x = std.simd.f32x8.load_slice(ad, j)
+        let y = std.simd.f32x8.load_slice(br, j)
+        std.simd.f32x8.store_slice(apply_simd8(op, x, y), mut orow, j)
+        j += 8u64
+    }
+    while j < last {
+        orow[j] = apply_scalar(op, ad[j], br[j])
+        j += 1u64
+    }
+}
+
+priv fn apply_i64(op: ElementwiseOp, x: i64, y: i64) -> i64 fails { Error } {
+    match op {
+        .Add => x + y,
+        .Sub => x - y,
+        .Mul => x * y,
+        .Div => if y == 0i64 { fail Error.InvalidNode { what: "integer division by zero" } } else { x / y },
+        .Pow => {
+            if y < 0i64 { return 0i64 }
+            let acc: i64 = 1i64
+            let base: i64 = x
+            let exp: i64 = y
+            while exp > 0i64 {
+                if (exp & 1i64) != 0i64 { acc *= base }
+                exp >>= 1i64
+                if exp > 0i64 { base *= base }
+            }
+            acc
+        },
+        .Max => if x >= y { x } else { y },
+        .Min => if x <= y { x } else { y },
+    }
+}
+
+priv fn apply_i32(op: ElementwiseOp, x: i32, y: i32) -> i32 fails { Error } {
+    match op {
+        .Add => x + y,
+        .Sub => x - y,
+        .Mul => x * y,
+        .Div => if y == 0i32 { fail Error.InvalidNode { what: "integer division by zero" } } else { x / y },
+        .Pow => apply_i64(.Pow, x.to_i64(), y.to_i64())?.to_i32(),
+        .Max => if x >= y { x } else { y },
+        .Min => if x <= y { x } else { y },
+    }
+}
+
+priv fn binary_i32_slices(
+    op: ElementwiseOp,
+    ad: [i32],
+    bd: [i32],
+    mut ov: [i32],
+    n: u64,
+) fails { Error } {
+    if op is .Add {
+        for i in 0..n { ov[i] = ad[i] + bd[i] }
+        return
+    }
+    if op is .Sub {
+        for i in 0..n { ov[i] = ad[i] - bd[i] }
+        return
+    }
+    if op is .Mul {
+        for i in 0..n { ov[i] = ad[i] * bd[i] }
+        return
+    }
+    if op is .Max {
+        for i in 0..n { let x = ad[i]; let y = bd[i]; ov[i] = if x >= y { x } else { y } }
+        return
+    }
+    if op is .Min {
+        for i in 0..n { let x = ad[i]; let y = bd[i]; ov[i] = if x <= y { x } else { y } }
+        return
+    }
+    for i in 0..n { ov[i] = apply_i32(op, ad[i], bd[i])? }
+}
+
+priv fn binary_i32_scalar_left(
+    op: ElementwiseOp,
+    x: i32,
+    bd: [i32],
+    mut ov: [i32],
+    n: u64,
+) fails { Error } {
+    if op is .Add {
+        for i in 0..n { ov[i] = x + bd[i] }
+        return
+    }
+    if op is .Sub {
+        for i in 0..n { ov[i] = x - bd[i] }
+        return
+    }
+    if op is .Mul {
+        for i in 0..n { ov[i] = x * bd[i] }
+        return
+    }
+    if op is .Max {
+        for i in 0..n { let y = bd[i]; ov[i] = if x >= y { x } else { y } }
+        return
+    }
+    if op is .Min {
+        for i in 0..n { let y = bd[i]; ov[i] = if x <= y { x } else { y } }
+        return
+    }
+    for i in 0..n { ov[i] = apply_i32(op, x, bd[i])? }
+}
+
+priv fn binary_i32_scalar_right(
+    op: ElementwiseOp,
+    ad: [i32],
+    y: i32,
+    mut ov: [i32],
+    n: u64,
+) fails { Error } {
+    if op is .Add {
+        for i in 0..n { ov[i] = ad[i] + y }
+        return
+    }
+    if op is .Sub {
+        for i in 0..n { ov[i] = ad[i] - y }
+        return
+    }
+    if op is .Mul {
+        for i in 0..n { ov[i] = ad[i] * y }
+        return
+    }
+    if op is .Max {
+        for i in 0..n { let x = ad[i]; ov[i] = if x >= y { x } else { y } }
+        return
+    }
+    if op is .Min {
+        for i in 0..n { let x = ad[i]; ov[i] = if x <= y { x } else { y } }
+        return
+    }
+    for i in 0..n { ov[i] = apply_i32(op, ad[i], y)? }
+}
+
+priv fn apply_f64(op: ElementwiseOp, x: f64, y: f64) -> f64 {
+    match op {
+        .Add => x + y,
+        .Sub => x - y,
+        .Mul => x * y,
+        .Div => x / y,
+        .Pow => std.f64.pow(x, y),
+        .Max => std.f64.max(x, y),
+        .Min => std.f64.min(x, y),
+    }
+}
+
+/// Elementwise binary op dispatching `F32` (fast SIMD), `F64`, `I64`, and `I32`
+/// with full NumPy broadcasting.
+pub fn binary_tensor(
+    a: bonnx_core.Tensor,
+    b: bonnx_core.Tensor,
+    op: ElementwiseOp,
+) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    if a.dtype() != b.dtype() {
+        fail Error.UnsupportedCast { from: a.dtype(), to: b.dtype() }
+    }
+    match a.dtype() {
+        .F32 => binary_f32(a, b, op)?,
+        .I64 => {
+            let ad = a.i64_view() ?? fail Error.UnsupportedDType { dtype: a.dtype().to_onnx() }
+            let bd = b.i64_view() ?? fail Error.UnsupportedDType { dtype: b.dtype().to_onnx() }
+            let out_dims = broadcast_dims(a.shape, b.shape)?
+            let out_shape = bonnx_core.Shape.new(out_dims)
+            let od = out_shape.dims()
+            let n = out_shape.numel() ?? 0u64
+            let out: Vec<i64> = Vec.with_capacity(n)
+            if n == 0u64 { return bonnx_core.Tensor.i64(move out_shape, move out)? }
+            if a.shape == b.shape && n == ad.len() && n == bd.len() {
+                if op is .Add {
+                    for i in 0..n { out.push(ad[i] + bd[i]) }
+                    return bonnx_core.Tensor.i64(move out_shape, move out)?
+                }
+                for i in 0..n { out.push(apply_i64(op, ad[i], bd[i])?) }
+                return bonnx_core.Tensor.i64(move out_shape, move out)?
+            }
+            let astrides = a.shape.strides()
+            let bstrides = b.shape.strides()
+            let out_strides = out_shape.strides()
+            let out_rank = od.len()
+            let last = od[out_rank - 1u64]
+            let outer = if last == 0u64 { 0u64 } else { n / last }
+            let a_rank = a.rank()
+            let b_rank = b.rank()
+            let adims = a.shape.dims()
+            let bdims = b.shape.dims()
+            let a_inner = if a_rank > 0u64 && adims[a_rank - 1u64] == last { 1u64 }
+                else if a_rank > 0u64 && adims[a_rank - 1u64] == 1u64 { 0u64 } else { 2u64 }
+            let b_inner = if b_rank > 0u64 && bdims[b_rank - 1u64] == last { 1u64 }
+                else if b_rank > 0u64 && bdims[b_rank - 1u64] == 1u64 { 0u64 } else { 2u64 }
+            if a_inner == 2u64 || b_inner == 2u64 {
+                for i in 0..n {
+                    let ai = broadcast_flat(i, od, out_strides, a.shape, astrides)
+                    let bi = broadcast_flat(i, od, out_strides, b.shape, bstrides)
+                    out.push(apply_i64(op, ad[ai], bd[bi])?)
+                }
+            } else {
+                for o in 0..outer {
+                    let base = o * last
+                    let abase = broadcast_flat(base, od, out_strides, a.shape, astrides)
+                    let bbase = broadcast_flat(base, od, out_strides, b.shape, bstrides)
+                    if op is .Add {
+                        if a_inner == 1u64 && b_inner == 1u64 {
+                            for j in 0..last { out.push(ad[abase + j] + bd[bbase + j]) }
+                        } else if a_inner == 1u64 {
+                            let bv = bd[bbase]
+                            for j in 0..last { out.push(ad[abase + j] + bv) }
+                        } else if b_inner == 1u64 {
+                            let av = ad[abase]
+                            for j in 0..last { out.push(av + bd[bbase + j]) }
+                        } else {
+                            let z = ad[abase] + bd[bbase]
+                            for _ in 0..last { out.push(z) }
+                        }
+                    } else {
+                        for j in 0..last {
+                            let ai = if a_inner == 1u64 { abase + j } else { abase }
+                            let bi = if b_inner == 1u64 { bbase + j } else { bbase }
+                            out.push(apply_i64(op, ad[ai], bd[bi])?)
+                        }
+                    }
+                }
+            }
+            bonnx_core.Tensor.i64(move out_shape, move out)?
+        },
+        .I32 => {
+            let ad = a.i32_view() ?? fail Error.UnsupportedDType { dtype: a.dtype().to_onnx() }
+            let bd = b.i32_view() ?? fail Error.UnsupportedDType { dtype: b.dtype().to_onnx() }
+            let out_dims = broadcast_dims(a.shape, b.shape)?
+            let out_shape = bonnx_core.Shape.new(out_dims)
+            let od = out_shape.dims()
+            let n = out_shape.numel() ?? 0u64
+            let out: Vec<i32> = Vec.filled(n, 0i32)
+            if n == 0u64 { return bonnx_core.Tensor.i32(move out_shape, move out)? }
+            let ov = out.view_of_mut()
+            if a.numel() == 1u64 {
+                binary_i32_scalar_left(op, ad[0], bd, mut ov, n)?
+                return bonnx_core.Tensor.i32(move out_shape, move out)?
+            }
+            if b.numel() == 1u64 {
+                binary_i32_scalar_right(op, ad, bd[0], mut ov, n)?
+                return bonnx_core.Tensor.i32(move out_shape, move out)?
+            }
+            if a.shape == b.shape && n == ad.len() && n == bd.len() {
+                binary_i32_slices(op, ad, bd, mut ov, n)?
+                return bonnx_core.Tensor.i32(move out_shape, move out)?
+            }
+            let astrides = a.shape.strides()
+            let bstrides = b.shape.strides()
+            let out_strides = out_shape.strides()
+            let out_rank = od.len()
+            let last = od[out_rank - 1u64]
+            let outer = if last == 0u64 { 0u64 } else { n / last }
+            let a_rank = a.rank()
+            let b_rank = b.rank()
+            let adims = a.shape.dims()
+            let bdims = b.shape.dims()
+            let a_inner = if a_rank > 0u64 && adims[a_rank - 1u64] == last { 1u64 }
+                else if a_rank > 0u64 && adims[a_rank - 1u64] == 1u64 { 0u64 } else { 2u64 }
+            let b_inner = if b_rank > 0u64 && bdims[b_rank - 1u64] == last { 1u64 }
+                else if b_rank > 0u64 && bdims[b_rank - 1u64] == 1u64 { 0u64 } else { 2u64 }
+            if a_inner == 2u64 || b_inner == 2u64 {
+                for i in 0..n {
+                    let ai = broadcast_flat(i, od, out_strides, a.shape, astrides)
+                    let bi = broadcast_flat(i, od, out_strides, b.shape, bstrides)
+                    ov[i] = apply_i32(op, ad[ai], bd[bi])?
+                }
+            } else {
+                for o in 0..outer {
+                    let base = o * last
+                    let abase = broadcast_flat(base, od, out_strides, a.shape, astrides)
+                    let bbase = broadcast_flat(base, od, out_strides, b.shape, bstrides)
+                    if a_inner == 1u64 && b_inner == 1u64 {
+                        binary_i32_slices(op, ad[abase .. abase + last], bd[bbase .. bbase + last], mut ov[base .. base + last], last)?
+                    } else if a_inner == 1u64 && b_inner == 0u64 {
+                        binary_i32_scalar_right(op, ad[abase .. abase + last], bd[bbase], mut ov[base .. base + last], last)?
+                    } else if a_inner == 0u64 && b_inner == 1u64 {
+                        binary_i32_scalar_left(op, ad[abase], bd[bbase .. bbase + last], mut ov[base .. base + last], last)?
+                    } else {
+                        let z = apply_i32(op, ad[abase], bd[bbase])?
+                        for j in 0..last { ov[base + j] = z }
+                    }
+                }
+            }
+            bonnx_core.Tensor.i32(move out_shape, move out)?
+        },
+        .F64 => {
+            let ad = a.f64_view() ?? fail Error.UnsupportedDType { dtype: a.dtype().to_onnx() }
+            let bd = b.f64_view() ?? fail Error.UnsupportedDType { dtype: b.dtype().to_onnx() }
+            let out_dims = broadcast_dims(a.shape, b.shape)?
+            let out_shape = bonnx_core.Shape.new(out_dims)
+            let od = out_shape.dims()
+            let n = out_shape.numel() ?? 0u64
+            let out: Vec<f64> = Vec.with_capacity(n)
+            if n == 0u64 { return bonnx_core.Tensor.f64(move out_shape, move out)? }
+            if a.shape == b.shape && n == ad.len() && n == bd.len() {
+                for i in 0..n { out.push(apply_f64(op, ad[i], bd[i])) }
+                return bonnx_core.Tensor.f64(move out_shape, move out)?
+            }
+            let astrides = a.shape.strides()
+            let bstrides = b.shape.strides()
+            let out_strides = out_shape.strides()
+            let out_rank = od.len()
+            let last = od[out_rank - 1u64]
+            let outer = if last == 0u64 { 0u64 } else { n / last }
+            let a_rank = a.rank()
+            let b_rank = b.rank()
+            let adims = a.shape.dims()
+            let bdims = b.shape.dims()
+            let a_inner = if a_rank > 0u64 && adims[a_rank - 1u64] == last { 1u64 }
+                else if a_rank > 0u64 && adims[a_rank - 1u64] == 1u64 { 0u64 } else { 2u64 }
+            let b_inner = if b_rank > 0u64 && bdims[b_rank - 1u64] == last { 1u64 }
+                else if b_rank > 0u64 && bdims[b_rank - 1u64] == 1u64 { 0u64 } else { 2u64 }
+            if a_inner == 2u64 || b_inner == 2u64 {
+                for i in 0..n {
+                    let ai = broadcast_flat(i, od, out_strides, a.shape, astrides)
+                    let bi = broadcast_flat(i, od, out_strides, b.shape, bstrides)
+                    out.push(apply_f64(op, ad[ai], bd[bi]))
+                }
+            } else {
+                for o in 0..outer {
+                    let base = o * last
+                    let abase = broadcast_flat(base, od, out_strides, a.shape, astrides)
+                    let bbase = broadcast_flat(base, od, out_strides, b.shape, bstrides)
+                    for j in 0..last {
+                        let ai = if a_inner == 1u64 { abase + j } else { abase }
+                        let bi = if b_inner == 1u64 { bbase + j } else { bbase }
+                        out.push(apply_f64(op, ad[ai], bd[bi]))
+                    }
+                }
+            }
+            bonnx_core.Tensor.f64(move out_shape, move out)?
+        },
+        _ => fail Error.UnsupportedDType { dtype: a.dtype().to_onnx() },
+    }
+}
+
+pub fn binary_f32_into(
+    a: bonnx_core.Tensor,
+    b: bonnx_core.Tensor,
+    op: ElementwiseOp,
+    move buf: Vec<f32>,
+) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    let ad: [f32] = a.f32_view() ?? fail Error.UnsupportedDType { dtype: a.dtype().to_onnx() }
+    let bd: [f32] = b.f32_view() ?? fail Error.UnsupportedDType { dtype: b.dtype().to_onnx() }
+    let out_dims = broadcast_dims(a.shape, b.shape)?
+    let out_shape = bonnx_core.Shape.new(out_dims.clone())
+    let n = out_shape.numel() ?? 0u64
+    let out: Vec<f32> = if buf.len() == n { buf } else { Vec.filled(n, 0.0f32) }
+    if n == 0u64 { return bonnx_core.Tensor.f32(move out_shape, move out)? }
+    binary_f32_write(a, b, ad, bd, op, out_dims.view_of(), out_shape, n, mut out)
+    bonnx_core.Tensor.f32(move out_shape, move out)?
+}
+
+/// Execute `op(a, b)` in-place inside `a`'s backing `f32` buffer when shapes match.
+@overflow(wrap)
+pub fn binary_f32_inplace_left(
+    move a: bonnx_core.Tensor,
+    b: bonnx_core.Tensor,
+    op: ElementwiseOp,
+) -> Option<bonnx_core.Tensor> fails { Error } {
+    if a.dtype() != bonnx_core.DType.F32 || b.dtype() != bonnx_core.DType.F32 { return Option.None }
+    let bd: [f32] = b.f32_view() ?? return Option.None
+    let n = a.numel()
+    let a_same = a.shape == b.shape && bd.len() == n
+    let b_scalar = bd.len() == 1u64
+    let b_dims = b.shape.dims()
+    let a_dims = a.shape.dims()
+    let b_row = !a_same && !b_scalar && !(op is .Pow) && a_dims.len() > 0u64 && b_dims.len() > 0u64
+        && b_dims[b_dims.len() - 1u64] == a_dims[a_dims.len() - 1u64]
+        && bd.len() == a_dims[a_dims.len() - 1u64]
+    if !a_same && !b_scalar && !b_row { return Option.None }
+    let buf_opt: Option<Vec<f32>> = match move a.storage { .F32 { data } => Option.Some(move data), _ => Option.None }
+    if buf_opt is .Some(mut_buf) {
+        let out_vec: Vec<f32> = move mut_buf
+        let ov = out_vec.view_of_mut()
+        if n > 0u64 && ov.len() == n {
+            if a_same {
+                if op is .Pow {
+                    for k in 0..n { ov[k] = std.f32.pow(ov[k], bd[k]) }
+                } else {
+                    let i: u64 = 0u64
+                    while i + 8u64 <= n {
+                        let x = std.simd.f32x8.load_slice(ov, i)
+                        let y = std.simd.f32x8.load_slice(bd, i)
+                        std.simd.f32x8.store_slice(apply_simd8(op, x, y), mut ov, i)
+                        i += 8u64
+                    }
+                    while i < n { ov[i] = apply_scalar(op, ov[i], bd[i]); i += 1u64 }
+                }
+            } else if b_scalar {
+                let sc = bd[0]
+                if op is .Pow {
+                    if sc == 2.0f32 {
+                        let i: u64 = 0u64
+                        while i + 8u64 <= n {
+                            let x = std.simd.f32x8.load_slice(ov, i)
+                            std.simd.f32x8.store_slice(std.simd.f32x8.mul(x, x), mut ov, i)
+                            i += 8u64
+                        }
+                        while i < n { ov[i] = ov[i] * ov[i]; i += 1u64 }
+                    } else {
+                        for k in 0..n { ov[k] = std.f32.pow(ov[k], sc) }
+                    }
+                } else {
+                    let sv = std.simd.f32x8.splat(sc)
+                    let i: u64 = 0u64
+                    while i + 8u64 <= n {
+                        let x = std.simd.f32x8.load_slice(ov, i)
+                        std.simd.f32x8.store_slice(apply_simd8(op, x, sv), mut ov, i)
+                        i += 8u64
+                    }
+                    while i < n { ov[i] = apply_scalar(op, ov[i], sc); i += 1u64 }
+                }
+            } else {
+                let last = bd.len()
+                let outer = n / last
+                for o in 0..outer {
+                    let base = o * last
+                    let j: u64 = 0u64
+                    while j + 8u64 <= last {
+                        let x = std.simd.f32x8.load_slice(ov, base + j)
+                        let y = std.simd.f32x8.load_slice(bd, j)
+                        std.simd.f32x8.store_slice(apply_simd8(op, x, y), mut ov, base + j)
+                        j += 8u64
+                    }
+                    while j < last { ov[base + j] = apply_scalar(op, ov[base + j], bd[j]); j += 1u64 }
+                }
+            }
+        }
+        return Option.Some(bonnx_core.Tensor { shape: a.shape, storage: .F32 { data: out_vec } })
+    }
+    Option.None
+}
+
+/// Execute `op(a, b)` in-place inside `b`'s backing `f32` buffer when shapes match.
+@overflow(wrap)
+pub fn binary_f32_inplace_right(
+    a: bonnx_core.Tensor,
+    move b: bonnx_core.Tensor,
+    op: ElementwiseOp,
+) -> Option<bonnx_core.Tensor> fails { Error } {
+    if a.dtype() != bonnx_core.DType.F32 || b.dtype() != bonnx_core.DType.F32 { return Option.None }
+    let ad: [f32] = a.f32_view() ?? return Option.None
+    let n = b.numel()
+    let same = a.shape == b.shape && ad.len() == n
+    let a_scalar = ad.len() == 1u64
+    let a_dims = a.shape.dims()
+    let b_dims = b.shape.dims()
+    let a_row = !same && !a_scalar && !(op is .Pow) && a_dims.len() > 0u64 && b_dims.len() > 0u64
+        && a_dims[a_dims.len() - 1u64] == b_dims[b_dims.len() - 1u64]
+        && ad.len() == b_dims[b_dims.len() - 1u64]
+    if !same && !a_scalar && !a_row { return Option.None }
+    let buf_opt: Option<Vec<f32>> = match move b.storage { .F32 { data } => Option.Some(move data), _ => Option.None }
+    if buf_opt is .Some(mut_buf) {
+        let out_vec: Vec<f32> = move mut_buf
+        let ov = out_vec.view_of_mut()
+        if n > 0u64 && ov.len() == n {
+            if same {
+                if op is .Pow {
+                    for k in 0..n { ov[k] = std.f32.pow(ad[k], ov[k]) }
+                } else {
+                    let i: u64 = 0u64
+                    while i + 8u64 <= n {
+                        let x = std.simd.f32x8.load_slice(ad, i)
+                        let y = std.simd.f32x8.load_slice(ov, i)
+                        std.simd.f32x8.store_slice(apply_simd8(op, x, y), mut ov, i)
+                        i += 8u64
+                    }
+                    while i < n { ov[i] = apply_scalar(op, ad[i], ov[i]); i += 1u64 }
+                }
+            } else if a_scalar {
+                let sc = ad[0]
+                if op is .Pow {
+                    for k in 0..n { ov[k] = std.f32.pow(sc, ov[k]) }
+                } else {
+                    let sv = std.simd.f32x8.splat(sc)
+                    let i: u64 = 0u64
+                    while i + 8u64 <= n {
+                        let y = std.simd.f32x8.load_slice(ov, i)
+                        std.simd.f32x8.store_slice(apply_simd8(op, sv, y), mut ov, i)
+                        i += 8u64
+                    }
+                    while i < n { ov[i] = apply_scalar(op, sc, ov[i]); i += 1u64 }
+                }
+            } else {
+                let last = ad.len()
+                let outer = n / last
+                for o in 0..outer {
+                    let base = o * last
+                    let j: u64 = 0u64
+                    while j + 8u64 <= last {
+                        let x = std.simd.f32x8.load_slice(ad, j)
+                        let y = std.simd.f32x8.load_slice(ov, base + j)
+                        std.simd.f32x8.store_slice(apply_simd8(op, x, y), mut ov, base + j)
+                        j += 8u64
+                    }
+                    while j < last { ov[base + j] = apply_scalar(op, ad[j], ov[base + j]); j += 1u64 }
+                }
+            }
+        }
+        return Option.Some(bonnx_core.Tensor { shape: b.shape, storage: .F32 { data: out_vec } })
+    }
+    Option.None
+}
+
+priv fn binary_f32_write(
+    a: bonnx_core.Tensor,
+    b: bonnx_core.Tensor,
+    ad: [f32],
+    bd: [f32],
+    op: ElementwiseOp,
+    out_dims: [u64],
+    out_shape: bonnx_core.Shape,
+    n: u64,
+    mut out: Vec<f32>,
+) {
+    if a.numel() == 1u64 {
+        binary_scalar_left_f32(ad[0], bd, op, mut out, n)
+        return
+    }
+    if b.numel() == 1u64 {
+        binary_scalar_right_f32(ad, bd[0], op, mut out, n)
+        return
+    }
+    if a.shape == b.shape && n == ad.len() && n == bd.len() {
+        binary_flat_f32(ad, bd, op, mut out, n)
+        return
+    }
+
+    let out_rank = out_dims.len()
+    let last = out_dims[out_rank - 1u64]
+    let outer = if last == 0u64 { 0u64 } else { n / last }
+    // Fast path: trailing 1-D bias/scale broadcast (e.g. [B, S, H] + [H] or [1, H]).
+    let a_dims_b = a.shape.dims()
+    let b_dims_b = b.shape.dims()
+    if !(op is .Pow) && a.numel() == n && b.numel() == last && last > 0u64
+        && b_dims_b.len() > 0u64 && b_dims_b[b_dims_b.len() - 1u64] == last {
+        let ov = out.view_of_mut()
+        for o in 0..outer {
+            let base = o * last
+            binary_broadcast_left_row_f32(ad[base .. base + last], bd, op, mut ov[base .. base + last])
+        }
+        return
+    }
+    if !(op is .Pow) && b.numel() == n && a.numel() == last && last > 0u64
+        && a_dims_b.len() > 0u64 && a_dims_b[a_dims_b.len() - 1u64] == last {
+        let ov = out.view_of_mut()
+        for o in 0..outer {
+            let base = o * last
+            binary_broadcast_right_row_f32(ad, bd[base .. base + last], op, mut ov[base .. base + last])
+        }
+        return
+    }
+    let astrides = a.shape.strides()
+    let bstrides = b.shape.strides()
+    let out_strides = out_shape.strides()
+    let a_rank = a.rank()
+    let b_rank = b.rank()
+    let a_dims = a.shape.dims()
+    let b_dims = b.shape.dims()
+    let a_inner = if a_rank > 0u64 && a_dims[a_rank - 1u64] == last { 1u64 }
+        else if a_rank > 0u64 && a_dims[a_rank - 1u64] == 1u64 { 0u64 } else { 2u64 }
+    let b_inner = if b_rank > 0u64 && b_dims[b_rank - 1u64] == last { 1u64 }
+        else if b_rank > 0u64 && b_dims[b_rank - 1u64] == 1u64 { 0u64 } else { 2u64 }
+    if a_inner == 2u64 || b_inner == 2u64 {
+        for i in 0..n {
+            let ai = broadcast_flat(i, out_dims, out_strides, a.shape, astrides)
+            let bi = broadcast_flat(i, out_dims, out_strides, b.shape, bstrides)
+            out[i] = apply_scalar(op, ad[ai], bd[bi])
+        }
+        return
+    }
+
+    for o in 0..outer {
+        let base = o * last
+        let abase = broadcast_flat(base, out_dims, out_strides, a.shape, astrides)
+        let bbase = broadcast_flat(base, out_dims, out_strides, b.shape, bstrides)
+        let j: u64 = 0
+        if a_inner == 1u64 && b_inner == 1u64 && !(op is .Pow) {
+            while j + 8u64 <= last {
+                let x = std.simd.f32x8.load_slice(ad, abase + j)
+                let y = std.simd.f32x8.load_slice(bd, bbase + j)
+                std.simd.f32x8.store_slice(apply_simd8(op, x, y), mut out, base + j)
+                j += 8u64
+            }
+        } else if a_inner == 1u64 && b_inner == 0u64 && !(op is .Pow) {
+            let sv = std.simd.f32x8.splat(bd[bbase])
+            while j + 8u64 <= last {
+                let x = std.simd.f32x8.load_slice(ad, abase + j)
+                std.simd.f32x8.store_slice(apply_simd8(op, x, sv), mut out, base + j)
+                j += 8u64
+            }
+        } else if a_inner == 0u64 && b_inner == 1u64 && !(op is .Pow) {
+            let sv = std.simd.f32x8.splat(ad[abase])
+            while j + 8u64 <= last {
+                let y = std.simd.f32x8.load_slice(bd, bbase + j)
+                std.simd.f32x8.store_slice(apply_simd8(op, sv, y), mut out, base + j)
+                j += 8u64
+            }
+        } else if a_inner == 0u64 && b_inner == 0u64 && !(op is .Pow) {
+            let xv = std.simd.f32x8.splat(ad[abase])
+            let yv = std.simd.f32x8.splat(bd[bbase])
+            let zv = apply_simd8(op, xv, yv)
+            while j + 8u64 <= last {
+                std.simd.f32x8.store_slice(zv, mut out, base + j)
+                j += 8u64
+            }
+        }
+        while j < last {
+            let ai = if a_inner == 1u64 { abase + j } else { abase }
+            let bi = if b_inner == 1u64 { bbase + j } else { bbase }
+            out[base + j] = apply_scalar(op, ad[ai], bd[bi])
+            j += 1u64
+        }
+    }
+}
+
+pub fn binary_f32(
+    a: bonnx_core.Tensor,
+    b: bonnx_core.Tensor,
+    op: ElementwiseOp,
+) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    binary_f32_into(a, b, op, Vec.new<f32>())?
+}
+
+pub fn add_f32(a: bonnx_core.Tensor, b: bonnx_core.Tensor) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    binary_f32(a, b, .Add)?
+}
+
+pub fn sub_f32(a: bonnx_core.Tensor, b: bonnx_core.Tensor) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    binary_f32(a, b, .Sub)?
+}
+
+pub fn mul_f32(a: bonnx_core.Tensor, b: bonnx_core.Tensor) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    binary_f32(a, b, .Mul)?
+}
+
+pub fn div_f32(a: bonnx_core.Tensor, b: bonnx_core.Tensor) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    binary_f32(a, b, .Div)?
+}
+
+pub fn pow_f32(a: bonnx_core.Tensor, b: bonnx_core.Tensor) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    binary_f32(a, b, .Pow)?
+}
+
+pub fn relu_f32(a: bonnx_core.Tensor) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    let shape = a.shape.clone()
+    let data = a.f32_view() ?? fail Error.UnsupportedDType { dtype: a.dtype().to_onnx() }
+    let n = data.len()
+    let out: Vec<f32> = Vec.filled(n, 0.0f32)
+    let i: u64 = 0
+    let zero = std.simd.f32x8.splat(0.0f32)
+    while i + 8u64 <= n {
+        let v = std.simd.f32x8.load_slice(data, i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.max(v, zero), mut out, i)
+        i += 8u64
+    }
+    while i < n {
+        out[i] = if data[i] > 0.0f32 { data[i] } else { 0.0f32 }
+        i += 1u64
+    }
+    bonnx_core.Tensor.f32(move shape, move out)?
+}
+
+priv fn unary_scalar(op: UnaryOp, x: f32) -> f32 {
+    match op {
+        .Neg => -x,
+        .Abs => std.f32.abs(x),
+        .Sqrt => std.f32.sqrt(x),
+        .Exp => std.f32.exp(x),
+        .Log => std.f32.ln(x),
+        .Erf => std.f32.erf(x),
+        .Tanh => std.f32.tanh(x),
+        .Sigmoid => 1.0f32 / (1.0f32 + std.f32.exp(-x)),
+        .Sin => std.f32.sin(x),
+        .Cos => std.f32.cos(x),
+        .Floor => std.f32.floor(x),
+        .Ceil => std.f32.ceil(x),
+        .Round => std.f32.round_ties_even(x),
+        .Reciprocal => 1.0f32 / x,
+        .Tan => std.f32.tan(x),
+        .Asin => std.f32.asin(x),
+        .Acos => std.f32.acos(x),
+        .Atan => std.f32.atan(x),
+        .Sinh => std.f32.sinh(x),
+        .Cosh => std.f32.cosh(x),
+        .Asinh => std.f32.ln(x + std.f32.sqrt(x * x + 1.0f32)),
+        .Acosh => std.f32.ln(x + std.f32.sqrt(x * x - 1.0f32)),
+        .Atanh => 0.5f32 * std.f32.ln((1.0f32 + x) / (1.0f32 - x)),
+        .Sign => if x > 0.0f32 { 1.0f32 } else if x < 0.0f32 { -1.0f32 } else { 0.0f32 },
+        .Log2 => std.f32.log2(x),
+        .Log10 => std.f32.log10(x),
+        .Exp2 => std.f32.exp2(x),
+        .Expm1 => std.f32.expm1(x),
+        .Log1p => std.f32.log1p(x),
+        .Cbrt => std.f32.cbrt(x),
+        .Softplus => if x > 20.0f32 { x } else { std.f32.log1p(std.f32.exp(x)) },
+        .Softsign => x / (1.0f32 + std.f32.abs(x)),
+    }
+}
+
+priv fn activation_scalar(kind: ActivationKind, x: f32, alpha: f32, beta: f32, gamma: f32) -> f32 {
+    match kind {
+        .HardSigmoid => std.f32.clamp(alpha * x + beta, 0.0f32, 1.0f32),
+        .LeakyRelu => if x >= 0.0f32 { x } else { alpha * x },
+        .Elu => if x >= 0.0f32 { x } else { alpha * (std.f32.exp(x) - 1.0f32) },
+        .Selu => gamma * (if x > 0.0f32 { x } else { alpha * (std.f32.exp(x) - 1.0f32) }),
+        .Celu => std.f32.max(0.0f32, x) + std.f32.min(0.0f32, alpha * (std.f32.exp(x / alpha) - 1.0f32)),
+        .ThresholdedRelu => if x > alpha { x } else { 0.0f32 },
+        .Gelu => 0.5f32 * x * (1.0f32 + std.f32.erf(x / 1.41421356237f32)),
+        .GeluTanh => 0.5f32 * x * (1.0f32 + std.f32.tanh(0.7978845608f32 * (x + 0.044715f32 * x * x * x))),
+        .Mish => x * std.f32.tanh(if x > 20.0f32 { x } else { std.f32.log1p(std.f32.exp(x)) }),
+        .HardSwish => x * std.f32.clamp(x + 3.0f32, 0.0f32, 6.0f32) / 6.0f32,
+    }
+}
+
+/// Apply a parameterized activation elementwise to f32 input.
+/// Fast vectorized exact GELU: `0.5 * x * (1 + erf(x / sqrt(2)))`.
+pub fn gelu_f32_fast(a: bonnx_core.Tensor) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    gelu_f32_fast_into(a, Vec.new<f32>())?
+}
+
+pub fn gelu_f32_fast_into(
+    a: bonnx_core.Tensor,
+    move buf: Vec<f32>,
+) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    let shape = a.shape.clone()
+    let data = a.f32_view() ?? fail Error.UnsupportedDType { dtype: a.dtype().to_onnx() }
+    let n = data.len()
+    let out: Vec<f32> = if buf.len() == n { buf } else { Vec.filled(n, 0.0f32) }
+    gelu_slice_f32(data, mut out.view_of_mut())
+    bonnx_core.Tensor.f32(move shape, move out)?
+}
+
+priv fn gelu_slice_f32(data: [f32], mut ov: [f32]) {
+    let n = data.len()
+    let inv_sqrt2 = std.simd.f32x8.splat(0.7071067811865475f32)
+    let half = std.simd.f32x8.splat(0.5f32)
+    let one = std.simd.f32x8.splat(1.0f32)
+    let i: u64 = 0u64
+    if ov.len() >= n {
+        while i + 8u64 <= n {
+            let x = std.simd.f32x8.load_slice(data, i)
+            let e = erf_f32x8(std.simd.f32x8.mul(x, inv_sqrt2))
+            let y = std.simd.f32x8.mul(std.simd.f32x8.mul(x, half), std.simd.f32x8.add(e, one))
+            std.simd.f32x8.store_slice(y, mut ov, i)
+            i += 8u64
+        }
+        while i < n {
+            let x = data[i]
+            ov[i] = 0.5f32 * x * (1.0f32 + std.f32.erf(x * 0.7071067811865475f32))
+            i += 1u64
+        }
+    }
+}
+
+pub fn gelu_f32_fast_parallel_into(
+    a: bonnx_core.Tensor,
+    move buf: Vec<f32>,
+) -> bonnx_core.Tensor needs { std.tasks.Tasks } fails { Error, bonnx_core.Error } {
+    let shape = a.shape.clone()
+    let data = a.f32_view() ?? fail Error.UnsupportedDType { dtype: a.dtype().to_onnx() }
+    let n = data.len()
+    let width = std.tasks.Tasks.width()
+    if width <= 1u64 || n < 131_072u64 {
+        let out: Vec<f32> = if buf.len() == n { buf } else { Vec.filled(n, 0.0f32) }
+        gelu_slice_f32(data, mut out.view_of_mut())
+        return bonnx_core.Tensor.f32(move shape, move out)?
+    }
+    let out: Vec<f32> = if buf.len() == n { buf } else { Vec.filled(n, 0.0f32) }
+    let chunk_len = ((n + width - 1u64) / width + 7u64) & ~7u64
+    std.tasks.par_for_chunks_mut<f32>(mut out.view_of_mut(), chunk_len, { chunk_idx: u64, mut part: [f32] => {
+        let off = chunk_idx * chunk_len
+        if off < n {
+            let count = std.num.min(chunk_len, n - off)
+            gelu_slice_f32(data[off .. off + count], mut part[0 .. count])
+        }
+    } })
+    bonnx_core.Tensor.f32(move shape, move out)?
+}
+
+pub fn activation_f32(
+    a: bonnx_core.Tensor,
+    kind: ActivationKind,
+    alpha: Option<f32>,
+    beta: Option<f32>,
+    gamma: Option<f32>,
+) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    let shape = a.shape.clone()
+    let data = a.f32_view() ?? fail Error.UnsupportedDType { dtype: a.dtype().to_onnx() }
+    let al = alpha ?? (if kind is .HardSigmoid { 0.2f32 } else if kind is .LeakyRelu { 0.01f32 } else if kind is .Selu { 1.6732632423543772f32 } else { 1.0f32 })
+    let be = beta ?? (if kind is .HardSigmoid { 0.5f32 } else { 0.0f32 })
+    let ga = gamma ?? (if kind is .Selu { 1.0507009873554805f32 } else { 1.0f32 })
+    let out: Vec<f32> = Vec.with_capacity(data.len())
+    for x in data { out.push(activation_scalar(kind, x, al, be, ga)) }
+    bonnx_core.Tensor.f32(move shape, move out)?
+}
+
+@inline
+priv fn exp_f32x8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let xc = std.simd.f32x8.clamp(x, -87.3f32, 88.7f32)
+    let log2e = std.simd.f32x8.splat(1.4426950408889634f32)
+    let y = std.simd.f32x8.mul(xc, log2e)
+    // Exact IEEE-754 round-to-nearest-even via 1.5 * 2^23 magic bias (zero libm calls).
+    let magic = std.simd.f32x8.splat(12582912.0f32)
+    let kv = std.simd.f32x8.sub(std.simd.f32x8.add(y, magic), magic)
+    let f = std.simd.f32x8.sub(y, kv)
+    // Degree-6 polynomial for 2^f on [-0.5, 0.5] (full f32 precision, max rel err < 1e-7).
+    let p = std.simd.f32x8.splat(0.0001540353f32)
+    p = std.simd.f32x8.fma(p, f, std.simd.f32x8.splat(0.0013333558f32))
+    p = std.simd.f32x8.fma(p, f, std.simd.f32x8.splat(0.0096181291f32))
+    p = std.simd.f32x8.fma(p, f, std.simd.f32x8.splat(0.0555041087f32))
+    p = std.simd.f32x8.fma(p, f, std.simd.f32x8.splat(0.2402265070f32))
+    p = std.simd.f32x8.fma(p, f, std.simd.f32x8.splat(0.6931471806f32))
+    p = std.simd.f32x8.fma(p, f, std.simd.f32x8.splat(1.0f32))
+    let ka = std.simd.i32x8.to_array(std.simd.f32x8.to_i32(kv))
+    let s0 = std.f32.from_bits(((ka[0] + 127i32) << 23i32).to_u32())
+    let s1 = std.f32.from_bits(((ka[1] + 127i32) << 23i32).to_u32())
+    let s2 = std.f32.from_bits(((ka[2] + 127i32) << 23i32).to_u32())
+    let s3 = std.f32.from_bits(((ka[3] + 127i32) << 23i32).to_u32())
+    let s4 = std.f32.from_bits(((ka[4] + 127i32) << 23i32).to_u32())
+    let s5 = std.f32.from_bits(((ka[5] + 127i32) << 23i32).to_u32())
+    let s6 = std.f32.from_bits(((ka[6] + 127i32) << 23i32).to_u32())
+    let s7 = std.f32.from_bits(((ka[7] + 127i32) << 23i32).to_u32())
+    std.simd.f32x8.mul(p, std.simd.f32x8.from_array([s0, s1, s2, s3, s4, s5, s6, s7]))
+}
+
+/// Fast pure-SIMD `exp(x)` for `x <= 0` (used exclusively by `Softmax`):
+/// `x` is clamped to `[-40, 0]` (`exp(-40) = 4.25e-18`), evaluated via degree-6
+/// Taylor polynomial of `exp(x / 32)` and squared 5 times — 100% YMM with zero
+/// `to_array` / `from_array` GPR round-trips (`max_abs <= 1.32e-6`, `rel[-10,0] <= 3.8e-6`).
+@inline
+priv fn exp_neg_f32x8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let xc = std.simd.f32x8.clamp(x, -40.0f32, 0.0f32)
+    let t = std.simd.f32x8.mul(xc, std.simd.f32x8.splat(0.03125f32))
+    let p = std.simd.f32x8.splat(0.0013888889f32)
+    p = std.simd.f32x8.fma(p, t, std.simd.f32x8.splat(0.0083333338f32))
+    p = std.simd.f32x8.fma(p, t, std.simd.f32x8.splat(0.0416666679f32))
+    p = std.simd.f32x8.fma(p, t, std.simd.f32x8.splat(0.1666666716f32))
+    p = std.simd.f32x8.fma(p, t, std.simd.f32x8.splat(0.5f32))
+    p = std.simd.f32x8.fma(p, t, std.simd.f32x8.splat(1.0f32))
+    p = std.simd.f32x8.fma(p, t, std.simd.f32x8.splat(1.0f32))
+    p = std.simd.f32x8.mul(p, p)
+    p = std.simd.f32x8.mul(p, p)
+    p = std.simd.f32x8.mul(p, p)
+    p = std.simd.f32x8.mul(p, p)
+    std.simd.f32x8.mul(p, p)
+}
+
+@inline
+priv fn exp_neg_f32x4(x: simd<f32, 4>) -> simd<f32, 4> {
+    let xc = std.simd.f32x4.clamp(x, -40.0f32, 0.0f32)
+    let t = std.simd.f32x4.mul(xc, std.simd.f32x4.splat(0.03125f32))
+    let p = std.simd.f32x4.splat(0.0013888889f32)
+    p = std.simd.f32x4.fma(p, t, std.simd.f32x4.splat(0.0083333338f32))
+    p = std.simd.f32x4.fma(p, t, std.simd.f32x4.splat(0.0416666679f32))
+    p = std.simd.f32x4.fma(p, t, std.simd.f32x4.splat(0.1666666716f32))
+    p = std.simd.f32x4.fma(p, t, std.simd.f32x4.splat(0.5f32))
+    p = std.simd.f32x4.fma(p, t, std.simd.f32x4.splat(1.0f32))
+    p = std.simd.f32x4.fma(p, t, std.simd.f32x4.splat(1.0f32))
+    p = std.simd.f32x4.mul(p, p)
+    p = std.simd.f32x4.mul(p, p)
+    p = std.simd.f32x4.mul(p, p)
+    p = std.simd.f32x4.mul(p, p)
+    std.simd.f32x4.mul(p, p)
+}
+
+@inline
+priv fn exp_neg_f32(x: f32) -> f32 {
+    let xc = if x < -87.3f32 { -87.3f32 } else if x > 0.0f32 { 0.0f32 } else { x }
+    let y = xc * 1.4426950408889634f32
+    let kv = (y + 12582912.0f32) - 12582912.0f32
+    let f = y - kv
+    let p = 0.0001540353f32
+    p = std.f32.fma(p, f, 0.0013333558f32)
+    p = std.f32.fma(p, f, 0.0096181291f32)
+    p = std.f32.fma(p, f, 0.0555041087f32)
+    p = std.f32.fma(p, f, 0.2402265070f32)
+    p = std.f32.fma(p, f, 0.6931471806f32)
+    p = std.f32.fma(p, f, 1.0f32)
+    let k = kv.to_i32()
+    p * std.f32.from_bits(((k + 127i32) << 23i32).to_u32())
+}
+
+/// Pure-SIMD rational polynomial `erf(x)` (same formulation as ONNX Runtime MLAS):
+/// zero `exp`, zero `abs`, zero sign-select, zero `to_array`, max abs error < 6.5e-8.
+@inline
+priv fn erf_f32x8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let xc = std.simd.f32x8.clamp(x, -4.0f32, 4.0f32)
+    let x2 = std.simd.f32x8.mul(xc, xc)
+    let a = std.simd.f32x8.splat(-2.72614225801306e-10f32)
+    a = std.simd.f32x8.fma(a, x2, std.simd.f32x8.splat(2.77068142495902e-08f32))
+    a = std.simd.f32x8.fma(a, x2, std.simd.f32x8.splat(-2.10102402082508e-06f32))
+    a = std.simd.f32x8.fma(a, x2, std.simd.f32x8.splat(-5.69250639462346e-05f32))
+    a = std.simd.f32x8.fma(a, x2, std.simd.f32x8.splat(-7.34990630326855e-04f32))
+    a = std.simd.f32x8.fma(a, x2, std.simd.f32x8.splat(-2.95459980854025e-03f32))
+    a = std.simd.f32x8.fma(a, x2, std.simd.f32x8.splat(-1.60960333262415e-02f32))
+    let b = std.simd.f32x8.splat(-1.45660718464996e-05f32)
+    b = std.simd.f32x8.fma(b, x2, std.simd.f32x8.splat(-2.13374055278905e-04f32))
+    b = std.simd.f32x8.fma(b, x2, std.simd.f32x8.splat(-1.68282697438203e-03f32))
+    b = std.simd.f32x8.fma(b, x2, std.simd.f32x8.splat(-7.37332916720468e-03f32))
+    b = std.simd.f32x8.fma(b, x2, std.simd.f32x8.splat(-1.42647390514189e-02f32))
+    std.simd.f32x8.clamp(std.simd.f32x8.div(std.simd.f32x8.mul(xc, a), b), -1.0f32, 1.0f32)
+}
+
+/// Branchless AVX2 `sin(x)` using Cody-Waite reduction by `pi` and a
+/// degree-11 odd polynomial on `[-pi/2, pi/2]` (max error < 1e-7 for `|x| < 10000`).
+@inline
+priv fn sin_f32x8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let inv_pi = std.simd.f32x8.splat(0.3183098861837907f32)
+    let magic = std.simd.f32x8.splat(12582912.0f32)
+    let pi_hi = std.simd.f32x8.splat(3.1415927410125732f32)
+    let pi_lo = std.simd.f32x8.splat(-8.742277657347586e-8f32)
+    let nf = std.simd.f32x8.sub(std.simd.f32x8.add(std.simd.f32x8.mul(x, inv_pi), magic), magic)
+    let r = std.simd.f32x8.sub(x, std.simd.f32x8.mul(nf, pi_hi))
+    r = std.simd.f32x8.sub(r, std.simd.f32x8.mul(nf, pi_lo))
+    // sign = (-1)^n = 1 - 2 * |n - 2 * round_even(0.5 * n)|
+    let half_nf = std.simd.f32x8.mul(nf, std.simd.f32x8.splat(0.5f32))
+    let q = std.simd.f32x8.sub(std.simd.f32x8.add(half_nf, magic), magic)
+    let is_odd = std.simd.f32x8.abs(std.simd.f32x8.sub(nf, std.simd.f32x8.mul(q, std.simd.f32x8.splat(2.0f32))))
+    let sign = std.simd.f32x8.sub(std.simd.f32x8.splat(1.0f32), std.simd.f32x8.mul(is_odd, std.simd.f32x8.splat(2.0f32)))
+    let r2 = std.simd.f32x8.mul(r, r)
+    let p = std.simd.f32x8.splat(-2.5050760253406863e-8f32)
+    p = std.simd.f32x8.fma(p, r2, std.simd.f32x8.splat(2.7557314351390663e-6f32))
+    p = std.simd.f32x8.fma(p, r2, std.simd.f32x8.splat(-1.984126982985795e-4f32))
+    p = std.simd.f32x8.fma(p, r2, std.simd.f32x8.splat(8.333333333333333e-3f32))
+    p = std.simd.f32x8.fma(p, r2, std.simd.f32x8.splat(-1.6666666666666666e-1f32))
+    p = std.simd.f32x8.fma(p, r2, std.simd.f32x8.splat(1.0f32))
+    std.simd.f32x8.mul(std.simd.f32x8.mul(r, p), sign)
+}
+
+@inline
+priv fn cos_f32x8(x: simd<f32, 8>) -> simd<f32, 8> {
+    sin_f32x8(std.simd.f32x8.add(x, std.simd.f32x8.splat(1.5707963267948966f32)))
+}
+
+/// Elementwise unary op dispatching `F32` (fast SIMD), `F64`, `I64`, and `I32`.
+pub fn unary_tensor(a: bonnx_core.Tensor, op: UnaryOp) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    match a.dtype() {
+        .F32 => unary_f32(a, op)?,
+        .I64 => {
+            let data = a.i64_view() ?? fail Error.UnsupportedDType { dtype: a.dtype().to_onnx() }
+            let shape = a.shape.clone()
+            let out: Vec<i64> = Vec.with_capacity(data.len())
+            match op {
+                .Abs => for v in data { out.push(if v < 0i64 { -v } else { v }) },
+                .Neg => for v in data { out.push(-v) },
+                .Sign => for v in data { out.push(if v > 0i64 { 1i64 } else if v < 0i64 { -1i64 } else { 0i64 }) },
+                _ => fail Error.UnsupportedDType { dtype: a.dtype().to_onnx() },
+            }
+            bonnx_core.Tensor.i64(move shape, move out)?
+        },
+        .I32 => {
+            let data = a.i32_view() ?? fail Error.UnsupportedDType { dtype: a.dtype().to_onnx() }
+            let shape = a.shape.clone()
+            let out: Vec<i32> = Vec.with_capacity(data.len())
+            match op {
+                .Abs => for v in data { out.push(if v < 0i32 { -v } else { v }) },
+                .Neg => for v in data { out.push(-v) },
+                .Sign => for v in data { out.push(if v > 0i32 { 1i32 } else if v < 0i32 { -1i32 } else { 0i32 }) },
+                _ => fail Error.UnsupportedDType { dtype: a.dtype().to_onnx() },
+            }
+            bonnx_core.Tensor.i32(move shape, move out)?
+        },
+        .F64 => {
+            let data = a.f64_view() ?? fail Error.UnsupportedDType { dtype: a.dtype().to_onnx() }
+            let shape = a.shape.clone()
+            let out: Vec<f64> = Vec.with_capacity(data.len())
+            match op {
+                .Abs => for v in data { out.push(std.f64.abs(v)) },
+                .Neg => for v in data { out.push(-v) },
+                .Sqrt => for v in data { out.push(std.f64.sqrt(v)) },
+                .Exp => for v in data { out.push(std.f64.exp(v)) },
+                .Log => for v in data { out.push(std.f64.ln(v)) },
+                .Floor => for v in data { out.push(std.f64.floor(v)) },
+                .Ceil => for v in data { out.push(std.f64.ceil(v)) },
+                .Round => for v in data { out.push(std.f64.round(v)) },
+                .Sign => for v in data { out.push(if v > 0.0f64 { 1.0f64 } else if v < 0.0f64 { -1.0f64 } else { 0.0f64 }) },
+                _ => fail Error.UnsupportedDType { dtype: a.dtype().to_onnx() },
+            }
+            bonnx_core.Tensor.f64(move shape, move out)?
+        },
+        _ => fail Error.UnsupportedDType { dtype: a.dtype().to_onnx() },
+    }
+}
+
+/// Apply a unary op in-place inside `a`'s backing `f32` buffer (zero heap alloc).
+pub fn unary_f32_inplace(move a: bonnx_core.Tensor, op: UnaryOp) -> bonnx_core.Tensor fails { Error } {
+    let dt = a.dtype()
+    let buf_opt: Option<Vec<f32>> = match move a.storage { .F32 { data } => Option.Some(move data), _ => Option.None }
+    if buf_opt is .Some(out_b) {
+        let out: Vec<f32> = move out_b
+        let n = out.len()
+        let ov = out.view_of_mut()
+        let i: u64 = 0
+        if op is .Sqrt {
+            while i + 8u64 <= n {
+                let v = std.simd.f32x8.load_slice(ov, i)
+                std.simd.f32x8.store_slice(std.simd.f32x8.sqrt(v), mut ov, i)
+                i += 8u64
+            }
+        } else if op is .Abs {
+            while i + 8u64 <= n {
+                let v = std.simd.f32x8.load_slice(ov, i)
+                std.simd.f32x8.store_slice(std.simd.f32x8.abs(v), mut ov, i)
+                i += 8u64
+            }
+        } else if op is .Neg {
+            while i + 8u64 <= n {
+                let v = std.simd.f32x8.load_slice(ov, i)
+                std.simd.f32x8.store_slice(std.simd.f32x8.neg(v), mut ov, i)
+                i += 8u64
+            }
+        } else if op is .Erf {
+            while i + 8u64 <= n {
+                let v = std.simd.f32x8.load_slice(ov, i)
+                std.simd.f32x8.store_slice(erf_f32x8(v), mut ov, i)
+                i += 8u64
+            }
+        } else if op is .Exp {
+            while i + 8u64 <= n {
+                let v = std.simd.f32x8.load_slice(ov, i)
+                std.simd.f32x8.store_slice(exp_f32x8(v), mut ov, i)
+                i += 8u64
+            }
+        } else if op is .Sin {
+            while i + 8u64 <= n {
+                let v = std.simd.f32x8.load_slice(ov, i)
+                if std.simd.f32x8.reduce_max(std.simd.f32x8.abs(v)) < 10000.0f32 {
+                    std.simd.f32x8.store_slice(sin_f32x8(v), mut ov, i)
+                } else {
+                    for k in 0..8u64 { ov[i + k] = std.f32.sin(ov[i + k]) }
+                }
+                i += 8u64
+            }
+        } else if op is .Cos {
+            while i + 8u64 <= n {
+                let v = std.simd.f32x8.load_slice(ov, i)
+                if std.simd.f32x8.reduce_max(std.simd.f32x8.abs(v)) < 10000.0f32 {
+                    std.simd.f32x8.store_slice(cos_f32x8(v), mut ov, i)
+                } else {
+                    for k in 0..8u64 { ov[i + k] = std.f32.cos(ov[i + k]) }
+                }
+                i += 8u64
+            }
+        }
+        while i < n {
+            ov[i] = unary_scalar(op, ov[i])
+            i += 1u64
+        }
+        return bonnx_core.Tensor { shape: a.shape, storage: .F32 { data: out } }
+    }
+    fail Error.UnsupportedDType { dtype: dt.to_onnx() }
+}
+
+pub fn unary_f32_into(a: bonnx_core.Tensor, op: UnaryOp, move buf: Vec<f32>) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    let shape = a.shape.clone()
+    let data = a.f32_view() ?? fail Error.UnsupportedDType { dtype: a.dtype().to_onnx() }
+    let n = data.len()
+    let out: Vec<f32> = if buf.len() == n { buf } else { Vec.filled(n, 0.0f32) }
+    let i: u64 = 0
+    if op is .Sqrt {
+        while i + 8u64 <= n {
+            let v = std.simd.f32x8.load_slice(data, i)
+            std.simd.f32x8.store_slice(std.simd.f32x8.sqrt(v), mut out, i)
+            i += 8u64
+        }
+    } else if op is .Abs {
+        while i + 8u64 <= n {
+            let v = std.simd.f32x8.load_slice(data, i)
+            std.simd.f32x8.store_slice(std.simd.f32x8.abs(v), mut out, i)
+            i += 8u64
+        }
+    } else if op is .Neg {
+        while i + 8u64 <= n {
+            let v = std.simd.f32x8.load_slice(data, i)
+            std.simd.f32x8.store_slice(std.simd.f32x8.neg(v), mut out, i)
+            i += 8u64
+        }
+    } else if op is .Erf {
+        while i + 8u64 <= n {
+            let v = std.simd.f32x8.load_slice(data, i)
+            std.simd.f32x8.store_slice(erf_f32x8(v), mut out, i)
+            i += 8u64
+        }
+    } else if op is .Exp {
+        while i + 8u64 <= n {
+            let v = std.simd.f32x8.load_slice(data, i)
+            std.simd.f32x8.store_slice(exp_f32x8(v), mut out, i)
+            i += 8u64
+        }
+    } else if op is .Sin {
+        while i + 8u64 <= n {
+            let v = std.simd.f32x8.load_slice(data, i)
+            if std.simd.f32x8.reduce_max(std.simd.f32x8.abs(v)) < 10000.0f32 {
+                std.simd.f32x8.store_slice(sin_f32x8(v), mut out, i)
+            } else {
+                for k in 0..8u64 { out[i + k] = std.f32.sin(data[i + k]) }
+            }
+            i += 8u64
+        }
+    } else if op is .Cos {
+        while i + 8u64 <= n {
+            let v = std.simd.f32x8.load_slice(data, i)
+            if std.simd.f32x8.reduce_max(std.simd.f32x8.abs(v)) < 10000.0f32 {
+                std.simd.f32x8.store_slice(cos_f32x8(v), mut out, i)
+            } else {
+                for k in 0..8u64 { out[i + k] = std.f32.cos(data[i + k]) }
+            }
+            i += 8u64
+        }
+    }
+    while i < n {
+        out[i] = unary_scalar(op, data[i])
+        i += 1u64
+    }
+    bonnx_core.Tensor.f32(move shape, move out)?
+}
+
+pub fn unary_f32(a: bonnx_core.Tensor, op: UnaryOp) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    unary_f32_into(a, op, Vec.new<f32>())?
+}
+
+pub fn clip_f32(
+    a: bonnx_core.Tensor,
+    min_value: Option<f32>,
+    max_value: Option<f32>,
+) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    let shape = a.shape.clone()
+    let data = a.f32_view() ?? fail Error.UnsupportedDType { dtype: a.dtype().to_onnx() }
+    let out: Vec<f32> = Vec.with_capacity(data.len())
+    for i in 0..data.len() {
+        let x = data[i]
+        let lo = match min_value { .Some(v) => v, .None => std.f32.NEG_INFINITY }
+        let hi = match max_value { .Some(v) => v, .None => std.f32.INFINITY }
+        out.push(if x < lo { lo } else if x > hi { hi } else { x })
+    }
+    bonnx_core.Tensor.f32(move shape, move out)?
+}
+
+/// Softmax over one contiguous row with bounds proven outside all inner loops.
+priv fn softmax_one_row_f32(row: [f32], mut orow: [f32]) {
+    let last = row.len()
+    if last == 0u64 || orow.len() < last { return }
+    let max = row[0]
+    let j: u64 = 0u64
+    if last >= 8u64 {
+        let mv = std.simd.f32x8.load_slice(row, 0u64)
+        j = 8u64
+        while j + 8u64 <= last {
+            mv = std.simd.f32x8.max(mv, std.simd.f32x8.load_slice(row, j))
+            j += 8u64
+        }
+        max = std.simd.f32x8.reduce_max(mv)
+    } else {
+        j = 1u64
+    }
+    while j < last {
+        if row[j] > max { max = row[j] }
+        j += 1u64
+    }
+    let maxv = std.simd.f32x8.splat(max)
+    let sumv = std.simd.f32x8.splat(0.0f32)
+    let k: u64 = 0u64
+    while k + 8u64 <= last {
+        let e = exp_neg_f32x8(std.simd.f32x8.sub(std.simd.f32x8.load_slice(row, k), maxv))
+        std.simd.f32x8.store_slice(e, mut orow, k)
+        sumv = std.simd.f32x8.add(sumv, e)
+        k += 8u64
+    }
+    let sum = std.simd.f32x8.reduce_add(sumv)
+    if k + 4u64 <= last {
+        let e4 = exp_neg_f32x4(std.simd.f32x4.sub(std.simd.f32x4.load_slice(row, k), std.simd.f32x4.splat(max)))
+        std.simd.f32x4.store_slice(e4, mut orow, k)
+        sum += std.simd.f32x4.reduce_add(e4)
+        k += 4u64
+    }
+    while k < last {
+        let v = exp_neg_f32(row[k] - max)
+        orow[k] = v
+        sum += v
+        k += 1u64
+    }
+    let inv = if sum > 0.0f32 { 1.0f32 / sum } else { 0.0f32 }
+    let invv = std.simd.f32x8.splat(inv)
+    let m: u64 = 0u64
+    while m + 8u64 <= last {
+        let v = std.simd.f32x8.mul(std.simd.f32x8.load_slice(orow, m), invv)
+        std.simd.f32x8.store_slice(v, mut orow, m)
+        m += 8u64
+    }
+    while m < last {
+        orow[m] = orow[m] * inv
+        m += 1u64
+    }
+}
+
+/// Softmax along the last axis of a contiguous flat buffer with `rows` rows of
+/// length `last`.
+priv fn softmax_rows_f32(data: [f32], mut out: Vec<f32>, rows: u64, last: u64) {
+    let ov = out.view_of_mut()
+    for r in 0..rows {
+        let base = r * last
+        softmax_one_row_f32(data[base .. base + last], mut ov[base .. base + last])
+    }
+}
+
+priv fn softmax_rows_f32_parallel(data: [f32], mut out: Vec<f32>, rows: u64, last: u64) needs { std.tasks.Tasks } {
+    let width = std.tasks.Tasks.width()
+    if width <= 1u64 || rows < width * 2u64 || data.len() < 32_768u64 || last == 0u64 {
+        softmax_rows_f32(data, mut out, rows, last)
+        return
+    }
+    let rows_per = (rows + width - 1u64) / width
+    let chunk_len = rows_per * last
+    std.tasks.par_for_chunks_mut<f32>(mut out.view_of_mut(), chunk_len, { chunk_idx: u64, mut part: [f32] => {
+        let row0 = chunk_idx * rows_per
+        if row0 < rows {
+            let count = std.num.min(rows_per, rows - row0)
+            for rr in 0..count {
+                let src_base = (row0 + rr) * last
+                let dst_base = rr * last
+                softmax_one_row_f32(data[src_base .. src_base + last], mut part[dst_base .. dst_base + last])
+            }
+        }
+    } })
+}
+
+pub fn softmax_last_f32(a: bonnx_core.Tensor) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    let dims = a.shape.dims()
+    if dims.len() == 0u64 { fail Error.InvalidNode { what: "softmax needs rank >= 1" } }
+    let last = dims[dims.len() - 1u64]
+    if last == 0u64 { fail Error.InvalidNode { what: "softmax empty axis" } }
+    let rows = a.numel() / last
+    let data = a.f32_view() ?? fail Error.UnsupportedDType { dtype: a.dtype().to_onnx() }
+    let out: Vec<f32> = Vec.filled(data.len(), 0.0f32)
+    softmax_rows_f32(data, mut out, rows, last)
+    bonnx_core.Tensor.f32(a.shape.clone(), move out)?
+}
+
+/// In-place softmax over one contiguous row (zero allocation, half memory traffic).
+priv fn softmax_one_row_f32_inplace(mut row: [f32]) {
+    let last = row.len()
+    if last == 0u64 { return }
+    let max = row[0]
+    let j: u64 = 0u64
+    if last >= 8u64 {
+        let mv = std.simd.f32x8.load_slice(row, 0u64)
+        j = 8u64
+        while j + 8u64 <= last {
+            mv = std.simd.f32x8.max(mv, std.simd.f32x8.load_slice(row, j))
+            j += 8u64
+        }
+        max = std.simd.f32x8.reduce_max(mv)
+    } else {
+        j = 1u64
+    }
+    while j < last {
+        if row[j] > max { max = row[j] }
+        j += 1u64
+    }
+    let maxv = std.simd.f32x8.splat(max)
+    let sumv = std.simd.f32x8.splat(0.0f32)
+    let k: u64 = 0u64
+    while k + 8u64 <= last {
+        let e = exp_neg_f32x8(std.simd.f32x8.sub(std.simd.f32x8.load_slice(row, k), maxv))
+        std.simd.f32x8.store_slice(e, mut row, k)
+        sumv = std.simd.f32x8.add(sumv, e)
+        k += 8u64
+    }
+    let sum = std.simd.f32x8.reduce_add(sumv)
+    if k + 4u64 <= last {
+        let e4 = exp_neg_f32x4(std.simd.f32x4.sub(std.simd.f32x4.load_slice(row, k), std.simd.f32x4.splat(max)))
+        std.simd.f32x4.store_slice(e4, mut row, k)
+        sum += std.simd.f32x4.reduce_add(e4)
+        k += 4u64
+    }
+    while k < last {
+        let v = exp_neg_f32(row[k] - max)
+        row[k] = v
+        sum += v
+        k += 1u64
+    }
+    let inv = if sum > 0.0f32 { 1.0f32 / sum } else { 0.0f32 }
+    let invv = std.simd.f32x8.splat(inv)
+    let m: u64 = 0u64
+    while m + 8u64 <= last {
+        let v = std.simd.f32x8.mul(std.simd.f32x8.load_slice(row, m), invv)
+        std.simd.f32x8.store_slice(v, mut row, m)
+        m += 8u64
+    }
+    while m < last {
+        row[m] = row[m] * inv
+        m += 1u64
+    }
+}
+
+pub fn softmax_axis_f32_inplace(
+    move a: bonnx_core.Tensor,
+    axis: i64,
+    flatten_tail: bool,
+) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    let dims = a.shape.dims()
+    let resolved = a.shape.axis(axis) ?? fail Error.InvalidNode { what: "softmax axis out of range" }
+    let rank = dims.len()
+    if rank == 0u64 { fail Error.InvalidNode { what: "softmax needs rank >= 1" } }
+    if !(flatten_tail || resolved + 1u64 == rank) {
+        return softmax_axis_f32(a, axis, false)?
+    }
+    let outer: u64 = 1u64
+    let last: u64 = 1u64
+    if flatten_tail {
+        for i in 0..rank {
+            if i < resolved { outer *= dims[i] } else { last *= dims[i] }
+        }
+    } else {
+        last = dims[rank - 1u64]
+        if last == 0u64 { fail Error.InvalidNode { what: "softmax empty axis" } }
+        outer = a.numel() / last
+    }
+    if last == 0u64 { fail Error.InvalidNode { what: "softmax empty axis" } }
+    let dt = a.dtype()
+    let buf_opt: Option<Vec<f32>> = match move a.storage { .F32 { data } => Option.Some(move data), _ => Option.None }
+    if buf_opt is .Some(raw) {
+        let out: Vec<f32> = move raw
+        let ov = out.view_of_mut()
+        for r in 0..outer {
+            let base = r * last
+            softmax_one_row_f32_inplace(mut ov[base .. base + last])
+        }
+        return bonnx_core.Tensor { shape: a.shape, storage: .F32 { data: out } }
+    }
+    fail Error.UnsupportedDType { dtype: dt.to_onnx() }
+}
+
+pub fn softmax_axis_f32_parallel_inplace(
+    move a: bonnx_core.Tensor,
+    axis: i64,
+    flatten_tail: bool,
+) -> bonnx_core.Tensor needs { std.tasks.Tasks } fails { Error, bonnx_core.Error } {
+    let dims = a.shape.dims()
+    let resolved = a.shape.axis(axis) ?? fail Error.InvalidNode { what: "softmax axis out of range" }
+    let rank = dims.len()
+    if rank == 0u64 { fail Error.InvalidNode { what: "softmax needs rank >= 1" } }
+    if !(flatten_tail || resolved + 1u64 == rank) {
+        return softmax_axis_f32(a, axis, false)?
+    }
+    let outer: u64 = 1u64
+    let last: u64 = 1u64
+    if flatten_tail {
+        for i in 0..rank {
+            if i < resolved { outer *= dims[i] } else { last *= dims[i] }
+        }
+    } else {
+        last = dims[rank - 1u64]
+        if last == 0u64 { fail Error.InvalidNode { what: "softmax empty axis" } }
+        outer = a.numel() / last
+    }
+    if last == 0u64 { fail Error.InvalidNode { what: "softmax empty axis" } }
+    let dt = a.dtype()
+    let buf_opt: Option<Vec<f32>> = match move a.storage { .F32 { data } => Option.Some(move data), _ => Option.None }
+    if buf_opt is .Some(raw) {
+        let out: Vec<f32> = move raw
+        let width = std.tasks.Tasks.width()
+        let out_len = out.len()
+        let ov = out.view_of_mut()
+        if width <= 1u64 || outer < width * 2u64 || out_len < 32_768u64 {
+            for r in 0..outer {
+                let base = r * last
+                softmax_one_row_f32_inplace(mut ov[base .. base + last])
+            }
+        } else {
+            let rows_per = (outer + width - 1u64) / width
+            let chunk_len = rows_per * last
+            std.tasks.par_for_chunks_mut<f32>(mut ov, chunk_len, { chunk_idx: u64, mut part: [f32] => {
+                let row0 = chunk_idx * rows_per
+                if row0 < outer {
+                    let count = std.num.min(rows_per, outer - row0)
+                    for rr in 0..count {
+                        let base = rr * last
+                        softmax_one_row_f32_inplace(mut part[base .. base + last])
+                    }
+                }
+            } })
+        }
+        return bonnx_core.Tensor { shape: a.shape, storage: .F32 { data: out } }
+    }
+    fail Error.UnsupportedDType { dtype: dt.to_onnx() }
+}
+
+pub fn softmax_axis_f32_parallel(
+    a: bonnx_core.Tensor,
+    axis: i64,
+    flatten_tail: bool,
+) -> bonnx_core.Tensor needs { std.tasks.Tasks } fails { Error, bonnx_core.Error } {
+    let dims = a.shape.dims()
+    let resolved = a.shape.axis(axis) ?? fail Error.InvalidNode { what: "softmax axis out of range" }
+    let rank = dims.len()
+    if rank == 0u64 { fail Error.InvalidNode { what: "softmax needs rank >= 1" } }
+    if flatten_tail || resolved + 1u64 == rank {
+        let data = a.f32_view() ?? fail Error.UnsupportedDType { dtype: a.dtype().to_onnx() }
+        let outer: u64 = 1u64
+        let last: u64 = 1u64
+        if flatten_tail {
+            for i in 0..rank {
+                if i < resolved { outer *= dims[i] } else { last *= dims[i] }
+            }
+        } else {
+            last = dims[rank - 1u64]
+            if last == 0u64 { fail Error.InvalidNode { what: "softmax empty axis" } }
+            outer = a.numel() / last
+        }
+        if last == 0u64 { fail Error.InvalidNode { what: "softmax empty axis" } }
+        let out: Vec<f32> = Vec.filled(data.len(), 0.0f32)
+        softmax_rows_f32_parallel(data, mut out, outer, last)
+        return bonnx_core.Tensor.f32(a.shape.clone(), move out)?
+    }
+    softmax_axis_f32(a, axis, false)?
+}
+
+/// Softmax with explicit axis. `flatten_tail` implements ONNX opset < 13
+/// semantics where dimensions from `axis` onward are coalesced into one row;
+/// otherwise only the selected axis is reduced.
+pub fn softmax_axis_f32(
+    a: bonnx_core.Tensor,
+    axis: i64,
+    flatten_tail: bool,
+) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    let dims = a.shape.dims()
+    let resolved = a.shape.axis(axis) ?? fail Error.InvalidNode { what: "softmax axis out of range" }
+    let data = a.f32_view() ?? fail Error.UnsupportedDType { dtype: a.dtype().to_onnx() }
+    if dims.len() == 0u64 { fail Error.InvalidNode { what: "softmax needs rank >= 1" } }
+    let rank = dims.len()
+    if flatten_tail {
+        let outer: u64 = 1u64
+        let last: u64 = 1u64
+        for i in 0..rank {
+            if i < resolved { outer *= dims[i] } else { last *= dims[i] }
+        }
+        if last == 0u64 { fail Error.InvalidNode { what: "softmax empty axis" } }
+        let out: Vec<f32> = Vec.filled(data.len(), 0.0f32)
+        softmax_rows_f32(data, mut out, outer, last)
+        return bonnx_core.Tensor.f32(a.shape.clone(), move out)?
+    }
+    if resolved + 1u64 == rank {
+        return softmax_last_f32(a)?
+    }
+    let outer: u64 = 1u64
+    for i in 0..resolved { outer *= dims[i] }
+    let axis_dim = dims[resolved]
+    let inner: u64 = 1u64
+    for i in resolved + 1u64..rank { inner *= dims[i] }
+    if axis_dim == 0u64 { return bonnx_core.Tensor.f32(a.shape.clone(), Vec.filled(data.len(), 0.0f32))? }
+    let out: Vec<f32> = Vec.filled(data.len(), 0.0f32)
+    for o in 0..outer {
+        for j in 0..inner {
+            let base = o * axis_dim * inner + j
+            let max = data[base]
+            for k in 1..axis_dim {
+                let v = data[base + k * inner]
+                if v > max { max = v }
+            }
+            let sum = 0.0f32
+            for k in 0..axis_dim {
+                let v = std.f32.exp(data[base + k * inner] - max)
+                out[base + k * inner] = v
+                sum += v
+            }
+            let inv = if sum > 0.0f32 { 1.0f32 / sum } else { 0.0f32 }
+            for k in 0..axis_dim { out[base + k * inner] = out[base + k * inner] * inv }
+        }
+    }
+    bonnx_core.Tensor.f32(a.shape.clone(), move out)?
+}
+
+
+/// Scale a float tensor by a constant factor.
+pub fn scale_f32(a: bonnx_core.Tensor, factor: f32) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    let shape = a.shape.clone()
+    let data = a.f32_view() ?? fail Error.UnsupportedDType { dtype: a.dtype().to_onnx() }
+    let out: Vec<f32> = Vec.with_capacity(data.len())
+    for x in data { out.push(x * factor) }
+    bonnx_core.Tensor.f32(move shape, move out)?
+}
+
+priv fn fold_binary_f32(inputs: [view bonnx_core.Tensor], op: ElementwiseOp) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    if inputs.len() == 0u64 { fail Error.InvalidNode { what: "variadic op needs at least one input" } }
+    if inputs.len() == 1u64 { return inputs[0].to_owned() }
+    let acc = binary_f32(inputs[0], inputs[1], op)?
+    for i in 2..inputs.len() { acc = binary_f32(acc, inputs[i], op)? }
+    acc
+}
+
+pub fn variadic_f32(inputs: [view bonnx_core.Tensor], op: ElementwiseOp) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    fold_binary_f32(inputs, op)?
+}
+
+pub fn mean_f32(inputs: [view bonnx_core.Tensor]) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    if inputs.len() == 0u64 { fail Error.InvalidNode { what: "Mean needs at least one input" } }
+    let count = inputs.len()
+    let sum = fold_binary_f32(inputs, .Add)?
+    scale_f32(sum, 1.0f32 / count.to_f32())?
+}
+
+priv fn log_softmax_rows_f32(data: [f32], mut out: Vec<f32>, rows: u64, last: u64) {
+    for r in 0..rows {
+        let base = r * last
+        let max = data[base]
+        for j in 1..last { if data[base + j] > max { max = data[base + j] } }
+        let sum = 0.0f32
+        for j in 0..last { sum += std.f32.exp(data[base + j] - max) }
+        let logsum = std.f32.ln(sum)
+        for j in 0..last { out[base + j] = data[base + j] - max - logsum }
+    }
+}
+
+/// LogSoftmax with ONNX opset < 13 tail-flatten semantics when requested.
+pub fn log_softmax_axis_f32(
+    a: bonnx_core.Tensor,
+    axis: i64,
+    flatten_tail: bool,
+) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    let dims = a.shape.dims()
+    let rank = dims.len()
+    if rank == 0u64 { fail Error.InvalidNode { what: "log_softmax needs rank >= 1" } }
+    let resolved = a.shape.axis(axis) ?? fail Error.InvalidNode { what: "log_softmax axis out of range" }
+    let data = a.f32_view() ?? fail Error.UnsupportedDType { dtype: a.dtype().to_onnx() }
+    let out: Vec<f32> = Vec.filled(data.len(), 0.0f32)
+    if flatten_tail || resolved + 1u64 == rank {
+        let outer: u64 = if flatten_tail {
+            let p = 1u64
+            for i in 0..resolved { p *= dims[i] }
+            p
+        } else {
+            let p = 1u64
+            for i in 0..rank - 1u64 { p *= dims[i] }
+            p
+        }
+        let last: u64 = if flatten_tail {
+            let p = 1u64
+            for i in resolved..rank { p *= dims[i] }
+            p
+        } else { dims[rank - 1u64] }
+        if last == 0u64 { fail Error.InvalidNode { what: "log_softmax empty axis" } }
+        log_softmax_rows_f32(data, mut out, outer, last)
+        return bonnx_core.Tensor.f32(a.shape.clone(), move out)?
+    }
+    let outer: u64 = {
+        let p = 1u64
+        for i in 0..resolved { p *= dims[i] }
+        p
+    }
+    let axis_dim = dims[resolved]
+    let inner: u64 = {
+        let p = 1u64
+        for i in resolved + 1u64..rank { p *= dims[i] }
+        p
+    }
+    if axis_dim == 0u64 { return bonnx_core.Tensor.f32(a.shape.clone(), out)? }
+    for o in 0..outer {
+        for j in 0..inner {
+            let base = o * axis_dim * inner + j
+            let max = data[base]
+            for k in 1..axis_dim { if data[base + k * inner] > max { max = data[base + k * inner] } }
+            let sum = 0.0f32
+            for k in 0..axis_dim { sum += std.f32.exp(data[base + k * inner] - max) }
+            let logsum = std.f32.ln(sum)
+            for k in 0..axis_dim { out[base + k * inner] = data[base + k * inner] - max - logsum }
+        }
+    }
+    bonnx_core.Tensor.f32(a.shape.clone(), move out)?
+}
+
+/// Hardmax one-hot along axis (with opset < 13 tail flatten when requested).
+pub fn hardmax_axis_f32(
+    a: bonnx_core.Tensor,
+    axis: i64,
+    flatten_tail: bool,
+) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    let dims = a.shape.dims()
+    let rank = dims.len()
+    if rank == 0u64 { fail Error.InvalidNode { what: "hardmax needs rank >= 1" } }
+    let resolved = a.shape.axis(axis) ?? fail Error.InvalidNode { what: "hardmax axis out of range" }
+    let data = a.f32_view() ?? fail Error.UnsupportedDType { dtype: a.dtype().to_onnx() }
+    let out: Vec<f32> = Vec.filled(data.len(), 0.0f32)
+    if flatten_tail || resolved + 1u64 == rank {
+        let outer: u64 = if flatten_tail {
+            let p = 1u64
+            for i in 0..resolved { p *= dims[i] }
+            p
+        } else {
+            let p = 1u64
+            for i in 0..rank - 1u64 { p *= dims[i] }
+            p
+        }
+        let last: u64 = if flatten_tail {
+            let p = 1u64
+            for i in resolved..rank { p *= dims[i] }
+            p
+        } else { dims[rank - 1u64] }
+        if last > 0u64 {
+            for r in 0..outer {
+                let base = r * last
+                let best = 0u64
+                for j in 1..last { if data[base + j] > data[base + best] { best = j } }
+                out[base + best] = 1.0f32
+            }
+        }
+        return bonnx_core.Tensor.f32(a.shape.clone(), move out)?
+    }
+    let outer: u64 = {
+        let p = 1u64
+        for i in 0..resolved { p *= dims[i] }
+        p
+    }
+    let axis_dim = dims[resolved]
+    let inner: u64 = {
+        let p = 1u64
+        for i in resolved + 1u64..rank { p *= dims[i] }
+        p
+    }
+    if axis_dim > 0u64 {
+        for o in 0..outer {
+            for j in 0..inner {
+                let base = o * axis_dim * inner + j
+                let best = 0u64
+                for k in 1..axis_dim { if data[base + k * inner] > data[base + best * inner] { best = k } }
+                out[base + best * inner] = 1.0f32
+            }
+        }
+    }
+    bonnx_core.Tensor.f32(a.shape.clone(), move out)?
+}
+
+pub fn transpose_f32(a: bonnx_core.Tensor, perm: [i64]) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    let dims = a.shape.dims()
+    let rank = dims.len()
+    if perm.len() != rank { fail Error.InvalidNode { what: "transpose perm rank mismatch" } }
+    let shape_perm: Vec<u64> = Vec.with_capacity(rank)
+    let out_dims: Vec<u64> = Vec.with_capacity(rank)
+    for i in 0..rank {
+        let p = perm[i]
+        if p < 0i64 || p >= rank.to_i64() { fail Error.InvalidNode { what: "transpose perm out of range" } }
+        shape_perm.push(p.to_u64())
+        out_dims.push(dims[p.to_u64()])
+    }
+    let data = a.f32_view() ?? fail Error.UnsupportedDType { dtype: a.dtype().to_onnx() }
+    let out: Vec<f32> = Vec.filled(data.len(), 0.0f32)
+    let out_shape = bonnx_core.Shape.new(out_dims.clone())
+    // Fast path: 4-D attention transpose (0, 2, 1, 3) copies contiguous inner `d`.
+    if rank == 4u64 && shape_perm[0] == 0u64 && shape_perm[1] == 2u64 && shape_perm[2] == 1u64 && shape_perm[3] == 3u64 {
+        let b = dims[0]; let s1 = dims[1]; let s2 = dims[2]; let d = dims[3]
+        let ov = out.view_of_mut()
+        for bi in 0..b {
+            for i1 in 0..s1 {
+                for i2 in 0..s2 {
+                    let src_off = ((bi * s1 + i1) * s2 + i2) * d
+                    let dst_off = ((bi * s2 + i2) * s1 + i1) * d
+                    std.slice.copy_from(mut ov[dst_off .. dst_off + d], data[src_off .. src_off + d])
+                }
+            }
+        }
+        return bonnx_core.Tensor.f32(move out_shape, move out)?
+    }
+    // Fast path: 4-D K-transpose (0, 1, 3, 2).
+    if rank == 4u64 && shape_perm[0] == 0u64 && shape_perm[1] == 1u64 && shape_perm[2] == 3u64 && shape_perm[3] == 2u64 {
+        let b = dims[0]; let h = dims[1]; let s = dims[2]; let d = dims[3]
+        let ov = out.view_of_mut()
+        for bi in 0..b {
+            for hi in 0..h {
+                let mat_off = (bi * h + hi) * s * d
+                for si in 0..s {
+                    for di in 0..d {
+                        ov[mat_off + di * s + si] = data[mat_off + si * d + di]
+                    }
+                }
+            }
+        }
+        return bonnx_core.Tensor.f32(move out_shape, move out)?
+    }
+    // Fast path: 2-D matrix transpose (1, 0).
+    if rank == 2u64 && shape_perm[0] == 1u64 && shape_perm[1] == 0u64 {
+        let rows = dims[0]; let cols = dims[1]
+        let ov = out.view_of_mut()
+        for r in 0..rows {
+            let rbase = r * cols
+            for c in 0..cols {
+                ov[c * rows + r] = data[rbase + c]
+            }
+        }
+        return bonnx_core.Tensor.f32(move out_shape, move out)?
+    }
+    let old_strides = a.shape.strides()
+    let new_strides = out_shape.strides()
+    for out_idx in 0..data.len() {
+        let src = 0u64
+        for axis in 0..rank {
+            let coord = (out_idx / new_strides[axis]) % out_dims[axis]
+            src += coord * old_strides[shape_perm[axis]]
+        }
+        out[out_idx] = data[src]
+    }
+    bonnx_core.Tensor.f32(move out_shape, move out)?
+}

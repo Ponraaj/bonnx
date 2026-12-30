@@ -1,0 +1,144 @@
+namespace bonnx_runtime
+
+test "BitCast, LogCumSumExp, gated GLUs and Det" {
+    let f = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(2u64), [1.0f32, -2.5])?
+    let bits = bitcast_tensor(f, bonnx_core.DType.I32)?
+    assert bits.dtype() == bonnx_core.DType.I32
+    let back = bitcast_tensor(bits, bonnx_core.DType.F32)?
+    assert back.f32_view() == f.f32_view()
+    let z = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(3u64), [0.0f32, 0.0, 0.0])?
+    let lc = log_cum_sum_exp_tensor(z, 0i64)?
+    let lv = lc.f32_view() ?? []
+    assert std.f32.abs(lv[0] - 0.0f32) < 0.00001f32
+    assert std.f32.abs(lv[1] - std.f32.ln(2.0f32)) < 0.00001f32
+    assert std.f32.abs(lv[2] - std.f32.ln(3.0f32)) < 0.00001f32
+    let a = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(2u64), [1.0f32, -1.0])?
+    let b = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(2u64), [2.0f32, 3.0])?
+    let sw = swiglu_tensor(a, b, 1.0f32)?
+    let sv = sw.f32_view() ?? []
+    let sig1 = 1.0f32 / (1.0f32 + std.f32.exp(-1.0f32))
+    assert std.f32.abs(sv[0] - 2.0f32 * sig1) < 0.00001f32
+    assert std.f32.abs(sv[1] - (3.0f32 * -1.0f32 * (1.0f32 / (1.0f32 + std.f32.exp(1.0f32))))) < 0.00001f32
+    let ge = geglu_tensor(a, b, false)?
+    let gv = ge.f32_view() ?? []
+    let gate1 = 0.5f32 * 1.0f32 * (1.0f32 + std.f32.erf(1.0f32 / 1.41421356237f32))
+    assert std.f32.abs(gv[0] - 2.0f32 * gate1) < 0.00001f32
+    let m = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.of_2(2u64, 2u64),
+        [1.0f32, 2.0, 3.0, 4.0],
+    )?
+    let det = det_tensor(m)?
+    assert det.shape.numel() == Option.Some(1u64)
+    let dv = det.f32_view() ?? []
+    assert std.f32.abs(dv[0] - (-2.0f32)) < 0.00001f32
+}
+
+test "CenterCropPad, TensorScatter and Unique" {
+    let x = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(4u64), [1.0f32, 2.0, 3.0, 4.0])?
+    let cropped = center_crop_pad_tensor(x, [2i64], Option.None)?
+    assert cropped.f32_view() == Option.Some([2.0f32, 3.0])
+    let padded = center_crop_pad_tensor(x, [6i64], Option.None)?
+    assert padded.f32_view() == Option.Some([0.0f32, 1.0, 2.0, 3.0, 4.0, 0.0])
+
+    let past = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.new([1u64, 4u64, 2u64]),
+        [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
+    )?
+    let update = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.new([1u64, 2u64, 2u64]),
+        [10.0f32, 11.0, 12.0, 13.0],
+    )?
+    let widx = bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(1u64), [1i64])?
+    let scattered = tensor_scatter_tensor(past, update, Option.Some(widx.clone()), false, 1i64)?
+    assert scattered.f32_view() == Option.Some([1.0f32, 2.0, 10.0, 11.0, 12.0, 13.0, 7.0, 8.0])
+    let widx_c = bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(1u64), [3i64])?
+    let circ = tensor_scatter_tensor(past, update, Option.Some(widx_c), true, 1i64)?
+    assert circ.f32_view() == Option.Some([12.0f32, 13.0, 3.0, 4.0, 5.0, 6.0, 10.0, 11.0])
+
+    let u = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(4u64), [1.0f32, 3.0, 1.0, 2.0])?
+    let (y, idx, inv, cnt) = unique_tensor(u, Option.None, true)?
+    assert y.f32_view() == Option.Some([1.0f32, 2.0, 3.0])
+    assert idx.i64_view() == Option.Some([0i64, 3, 1])
+    assert inv.i64_view() == Option.Some([0i64, 2, 0, 1])
+    assert cnt.i64_view() == Option.Some([2i64, 1, 1])
+    let (y2, idx2, inv2, cnt2) = unique_tensor(u, Option.None, false)?
+    assert y2.f32_view() == Option.Some([1.0f32, 3.0, 2.0])
+    assert idx2.i64_view() == Option.Some([0i64, 1, 3])
+    assert inv2.i64_view() == Option.Some([0i64, 1, 0, 2])
+    assert cnt2.i64_view() == Option.Some([2i64, 1, 1])
+    let mat = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.of_2(3u64, 2u64),
+        [1.0f32, 2.0, 1.0, 2.0, 3.0, 4.0],
+    )?
+    let (ay, aidx, ainv, acnt) = unique_tensor(mat, Option.Some(0i64), true)?
+    assert ay.shape == bonnx_core.Shape.of_2(2u64, 2u64)
+    assert ay.f32_view() == Option.Some([1.0f32, 2.0, 3.0, 4.0])
+    assert aidx.i64_view() == Option.Some([0i64, 2])
+    assert ainv.i64_view() == Option.Some([0i64, 0, 1])
+    assert acnt.i64_view() == Option.Some([2i64, 1])
+}
+
+test "Random ops are seed-reproducible and in range" {
+    let shape = bonnx_core.Shape.of_1(64u64)
+    let u1 = random_uniform_tensor(shape.clone(), bonnx_core.DType.F32, -1.0f32, 2.0f32, Option.Some(7.0f32))?
+    let u2 = random_uniform_tensor(shape.clone(), bonnx_core.DType.F32, -1.0f32, 2.0f32, Option.Some(7.0f32))?
+    assert u1.f32_view() == u2.f32_view()
+    let uv = u1.f32_view() ?? []
+    for i in 0..uv.len() { assert uv[i] >= -1.0f32 && uv[i] < 2.0f32 }
+    let n1 = random_normal_tensor(shape.clone(), bonnx_core.DType.F32, 1.0f32, 0.5f32, Option.Some(9.0f32))?
+    let n2 = random_normal_tensor(shape, bonnx_core.DType.F32, 1.0f32, 0.5f32, Option.Some(9.0f32))?
+    assert n1.f32_view() == n2.f32_view()
+    let zeros_p = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(3u64), [0.0f32, 1.0, 0.0])?
+    let bern = bernoulli_tensor(zeros_p, bonnx_core.DType.Bool, Option.Some(3.0f32))?
+    assert bern.bool_view() == Option.Some([false, true, false])
+    let probs = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.of_2(2u64, 3u64),
+        [1.0f32, 0.0, 0.0, 0.0, 1.0, 0.0],
+    )?
+    let multi = multinomial_tensor(probs, 2u64, bonnx_core.DType.I64, Option.Some(1.0f32))?
+    assert multi.shape == bonnx_core.Shape.of_2(2u64, 2u64)
+    assert multi.i64_view() == Option.Some([0i64, 0, 1, 1])
+}
+
+test "losses and NonMaxSuppression" {
+    let logp = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.of_2(2u64, 3u64),
+        [-1.0f32, -2.0, -3.0, -4.0, -5.0, -6.0],
+    )?
+    let target = bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(2u64), [0i64, 2])?
+    let nll = negative_log_likelihood_loss_tensor(logp, target, Option.None, Option.None, "mean")?
+    assert nll.shape.numel() == Option.Some(1u64)
+    let nllv = nll.f32_view() ?? []
+    assert std.f32.abs(nllv[0] - 3.5f32) < 0.00001f32
+
+    let scores = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.of_2(2u64, 3u64),
+        [1.0f32, 2.0, 3.0, 0.0, 0.0, 0.0],
+    )?
+    let labels = bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(2u64), [2i64, 0])?
+    let (loss, lp) = softmax_cross_entropy_loss_tensor(scores, labels, Option.None, Option.None, "none", true)?
+    assert loss.shape == bonnx_core.Shape.of_1(2u64)
+    let lossv = loss.f32_view() ?? []
+    let row0_lse = 3.0f32 + std.f32.ln(std.f32.exp(-2.0f32) + std.f32.exp(-1.0f32) + 1.0f32)
+    assert std.f32.abs(lossv[0] - (row0_lse - 3.0f32)) < 0.00001f32
+    assert std.f32.abs(lossv[1] - std.f32.ln(3.0f32)) < 0.00001f32
+    let lp_t = lp ?? fail bonnx_engine.Error.InvalidNode { what: "missing log_prob" }
+    assert lp_t.shape == bonnx_core.Shape.of_2(2u64, 3u64)
+    assert std.f32.abs((lp_t.f32_view() ?? [])[0] - (1.0f32 - row0_lse)) < 0.00001f32
+
+    let boxes = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.new([1u64, 3u64, 4u64]),
+        [
+            0.0f32, 0.0, 1.0, 1.0,
+            0.0f32, 0.1, 1.0, 1.1,
+            0.0f32, 3.0, 1.0, 4.0,
+        ],
+    )?
+    let scores_nms = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.new([1u64, 1u64, 3u64]),
+        [0.9f32, 0.8, 0.7],
+    )?
+    let selected = non_max_suppression_tensor(boxes, scores_nms, Option.Some(2i64), Option.Some(0.5f32), Option.None, false)?
+    assert selected.shape == bonnx_core.Shape.new([2u64, 3u64])
+    assert selected.i64_view() == Option.Some([0i64, 0, 0, 0, 0, 2])
+}

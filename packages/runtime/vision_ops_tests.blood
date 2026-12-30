@@ -1,0 +1,87 @@
+namespace bonnx_runtime
+
+test "AffineGrid identity grid and Col2Im accumulation" {
+    let theta = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.new([1u64, 2u64, 3u64]),
+        [1.0f32, 0.0, 0.0, 0.0, 1.0, 0.0],
+    )?
+    let size = bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(4u64), [1i64, 1, 2, 3])?
+    let grid = affine_grid_tensor(theta, size, false)?
+    assert grid.shape == bonnx_core.Shape.new([1u64, 2u64, 3u64, 2u64])
+    let gv = grid.f32_view() ?? []
+    assert std.f32.abs(gv[0] - (-0.6666667f32)) < 0.00001f32
+    assert std.f32.abs(gv[1] - (-0.5f32)) < 0.00001f32
+    assert std.f32.abs(gv[2]) < 0.00001f32
+    assert std.f32.abs(gv[3] - (-0.5f32)) < 0.00001f32
+    assert std.f32.abs(gv[10] - 0.6666667f32) < 0.00001f32
+    assert std.f32.abs(gv[11] - 0.5f32) < 0.00001f32
+
+    let planes: Vec<f32> = Vec.with_capacity(16u64)
+    for p in 0..4u64 {
+        let val = (p + 1u64).to_f32()
+        for _ in 0..4u64 { planes.push(val) }
+    }
+    let col = bonnx_core.Tensor.f32(bonnx_core.Shape.new([4u64, 2u64, 2u64]), planes)?
+    let col2im = col2im_tensor(
+        col, [3i64, 3], [2i64, 2], Option.None, Option.None, Option.None,
+    )?
+    assert col2im.shape == bonnx_core.Shape.new([1u64, 3u64, 3u64])
+    assert col2im.f32_view() == Option.Some([1.0f32, 3.0, 2.0, 4.0, 10.0, 6.0, 3.0, 7.0, 4.0])
+}
+
+test "GridSample bilinear and nearest" {
+    let x = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.new([1u64, 1u64, 2u64, 2u64]),
+        [1.0f32, 2.0, 3.0, 4.0],
+    )?
+    let corners = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.new([1u64, 2u64, 2u64, 2u64]),
+        [-1.0f32, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0],
+    )?
+    let sampled = grid_sample_tensor(x, corners, "linear", "zeros", true)?
+    assert sampled.f32_view() == Option.Some([1.0f32, 2.0, 3.0, 4.0])
+    let center = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.new([1u64, 1u64, 1u64, 2u64]),
+        [0.0f32, 0.0],
+    )?
+    let avg = grid_sample_tensor(x, center, "linear", "zeros", true)?
+    assert std.f32.abs((avg.f32_view() ?? [])[0] - 2.5f32) < 0.00001f32
+    let near = grid_sample_tensor(x, corners, "nearest", "zeros", true)?
+    assert near.f32_view() == Option.Some([1.0f32, 2.0, 3.0, 4.0])
+}
+
+test "RoiAlign and MaxRoiPool" {
+    let x = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.new([1u64, 1u64, 2u64, 2u64]),
+        [1.0f32, 2.0, 3.0, 4.0],
+    )?
+    let rois = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.of_2(1u64, 4u64),
+        [0.0f32, 0.0, 2.0, 2.0],
+    )?
+    let batch = bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(1u64), [0i64])?
+    let aligned = roi_align_tensor(x, rois, batch, 2u64, 2u64, 1u64, 1.0f32, "avg", true)?
+    assert aligned.shape == bonnx_core.Shape.new([1u64, 1u64, 2u64, 2u64])
+    assert aligned.f32_view() == Option.Some([1.0f32, 2.0, 3.0, 4.0])
+    let rois5 = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.of_2(1u64, 5u64),
+        [0.0f32, 0.0, 0.0, 1.0, 1.0],
+    )?
+    let pooled = max_roi_pool_tensor(x, rois5, [1i64, 1], 1.0f32)?
+    assert pooled.shape == bonnx_core.Shape.new([1u64, 1u64, 1u64, 1u64])
+    assert pooled.f32_view() == Option.Some([4.0f32])
+}
+
+test "deform_conv 3-D NCDHW with zero offset matches standard 3-D conv" {
+    let x = bonnx_core.Tensor.f32(bonnx_core.Shape.new([1u64, 1u64, 2u64, 1u64, 2u64]), [1.0f32, 2.0, 3.0, 4.0])?
+    let w = bonnx_core.Tensor.f32(bonnx_core.Shape.new([1u64, 1u64, 2u64, 1u64, 1u64]), [1.0f32, 2.0])?
+    let off = bonnx_core.Tensor.f32(bonnx_core.Shape.new([1u64, 6u64, 1u64, 1u64, 2u64]), Vec.filled(12u64, 0.0f32))?
+    let b = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(1u64), [0.5f32])?
+    // [1*1 + 3*2 + 0.5, 2*1 + 4*2 + 0.5] = [7.5, 10.5]
+    let y = deform_conv_tensor(
+        x, w, off, Option.Some(b), Option.None,
+        Option.None, Option.None, Option.None, Option.None, 1u64, 1u64,
+    )?
+    assert y.shape.dims() == [1u64, 1u64, 1u64, 1u64, 2u64]
+    assert y.f32_view() == Option.Some([7.5f32, 10.5f32])
+}

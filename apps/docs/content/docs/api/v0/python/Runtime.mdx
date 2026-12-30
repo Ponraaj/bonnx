@@ -1,0 +1,472 @@
+---
+title: "Runtime"
+---
+
+Reusable runtime configuration holder so callers omit `lib_path` and `options` on each call.
+
+<Callout title="Example" type="example">
+  ```python
+  rt = bonnx.Runtime(options=bonnx.SessionOptions(execution_mode="parallel"))
+  with rt.open_session("model.onnx") as sess:
+      out = sess.run({"x": bonnx.Tensor.f32([1.0, 2.0], [1, 2])})
+  ```
+</Callout>
+
+## Attributes
+
+<PyAttributes>
+  <PyAttribute name="lib_path" type="Optional[PathLike]" value="lib_path" />
+
+  <PyAttribute name="options" type="Optional[SessionOptions]" value="options" />
+</PyAttributes>
+
+## Functions
+
+<PyFunction name="__init__" type="(lib_path=None, *, options=None) -> None" kind="constructor">
+  <PySourceCode>
+    ```python
+    def __init__(
+        self,
+        lib_path: Optional[PathLike] = None,
+        *,
+        options: Optional[SessionOptions] = None,
+    ) -> None:
+        self.lib_path = lib_path
+        self.options = options
+    ```
+  </PySourceCode>
+
+  <div>
+    <PyParameter name="lib_path" type="Optional[PathLike]" value="None" />
+
+    <PyParameter name="options" type="Optional[SessionOptions]" value="None" />
+  </div>
+
+  <PyFunctionReturn type="None" />
+</PyFunction>
+
+<PyFunction name="version" type="() -> int">
+  <PySourceCode>
+    ```python
+    def version(self) -> int:
+        return version(lib_path=self.lib_path)
+    ```
+  </PySourceCode>
+
+  <PyFunctionReturn type="int" />
+</PyFunction>
+
+<PyFunction name="op_count" type="() -> int">
+  <PySourceCode>
+    ```python
+    def op_count(self) -> int:
+        return op_count(lib_path=self.lib_path)
+    ```
+  </PySourceCode>
+
+  <PyFunctionReturn type="int" />
+</PyFunction>
+
+<PyFunction name="inspect" type="(model) -> ModelInspectInfo">
+  <PySourceCode>
+    ```python
+    def inspect(self, model: BytesOrPath) -> ModelInspectInfo:
+        return inspect(model, lib_path=self.lib_path)
+    ```
+  </PySourceCode>
+
+  <div>
+    <PyParameter name="model" type="BytesOrPath" />
+  </div>
+
+  <PyFunctionReturn type="bonnx.ModelInspectInfo" />
+</PyFunction>
+
+<PyFunction name="check" type="(model) -> ModelCheckResult">
+  <PySourceCode>
+    ```python
+    def check(self, model: BytesOrPath) -> ModelCheckResult:
+        return check(model, lib_path=self.lib_path)
+    ```
+  </PySourceCode>
+
+  <div>
+    <PyParameter name="model" type="BytesOrPath" />
+  </div>
+
+  <PyFunctionReturn type="bonnx.ModelCheckResult" />
+</PyFunction>
+
+<PyFunction name="meta" type="(bundle) -> BundleMeta">
+  <PySourceCode>
+    ```python
+    def meta(self, bundle: BytesOrPath) -> BundleMeta:
+        return meta(bundle, lib_path=self.lib_path)
+    ```
+  </PySourceCode>
+
+  <div>
+    <PyParameter name="bundle" type="BytesOrPath" />
+  </div>
+
+  <PyFunctionReturn type="bonnx.BundleMeta" />
+</PyFunction>
+
+<PyFunction name="tokenize" type="(tokenizer, text, max_length=0) -> List[int]">
+  <PySourceCode>
+    ```python
+    def tokenize(self, tokenizer: BytesOrPath, text: str, max_length: int = 0) -> List[int]:
+        return tokenize(tokenizer, text, max_length=max_length, lib_path=self.lib_path)
+    ```
+  </PySourceCode>
+
+  <div>
+    <PyParameter name="tokenizer" type="BytesOrPath" />
+
+    <PyParameter name="text" type="str" />
+
+    <PyParameter name="max_length" type="int" value="0" />
+  </div>
+
+  <PyFunctionReturn type="typing.List[int]" />
+</PyFunction>
+
+<PyFunction name="decode" type="(tokenizer, ids, *, skip_special=True) -> str">
+  <PySourceCode>
+    ```python
+    def decode(self, tokenizer: BytesOrPath, ids: Sequence[int], *, skip_special: bool = True) -> str:
+        return decode(tokenizer, ids, skip_special=skip_special, lib_path=self.lib_path)
+    ```
+  </PySourceCode>
+
+  <div>
+    <PyParameter name="tokenizer" type="BytesOrPath" />
+
+    <PyParameter name="ids" type="Sequence[int]" />
+
+    <PyParameter name="skip_special" type="bool" value="True" />
+  </div>
+
+  <PyFunctionReturn type="str" />
+</PyFunction>
+
+<PyFunction name="top_k" type="(query, corpus, dim, k) -> List[TopKHit]">
+  <PySourceCode>
+    ```python
+    def top_k(self, query: Sequence[float], corpus: Sequence[float], dim: int, k: int) -> List[TopKHit]:
+        return top_k(query, corpus, dim, k, lib_path=self.lib_path)
+    ```
+  </PySourceCode>
+
+  <div>
+    <PyParameter name="query" type="Sequence[float]" />
+
+    <PyParameter name="corpus" type="Sequence[float]" />
+
+    <PyParameter name="dim" type="int" />
+
+    <PyParameter name="k" type="int" />
+  </div>
+
+  <PyFunctionReturn type="typing.List[bonnx.TopKHit]" />
+</PyFunction>
+
+<PyFunction name="open_session" type="(source, *, external=None, options=None) -> Session">
+  <PySourceCode>
+    ```python
+    def open_session(
+        self,
+        source: BytesOrPath,
+        *,
+        external: Optional[ExternalWeightsInput] = None,
+        options: Optional[SessionOptions] = None,
+    ) -> Session:
+        return Session.open(
+            source,
+            external=external,
+            options=options if options is not None else self.options,
+            lib_path=self.lib_path,
+        )
+    ```
+  </PySourceCode>
+
+  <div>
+    <PyParameter name="source" type="BytesOrPath" />
+
+    <PyParameter name="external" type="Optional[ExternalWeightsInput]" value="None" />
+
+    <PyParameter name="options" type="Optional[SessionOptions]" value="None" />
+  </div>
+
+  <PyFunctionReturn type="bonnx.Session" />
+</PyFunction>
+
+<PyFunction name="open_session_from_hub" type="(repo_id, *, revision='main', dtype='auto', model_file=None, subfolder=None, prefer_bundle=True, token=None, endpoint=None, cache_dir=None, headers=None, options=None) -> Session">
+  <PySourceCode>
+    ```python
+    def open_session_from_hub(
+        self,
+        repo_id: str,
+        *,
+        revision: str = "main",
+        dtype: HubDType = "auto",
+        model_file: Optional[str] = None,
+        subfolder: Optional[str] = None,
+        prefer_bundle: bool = True,
+        token: Optional[str] = None,
+        endpoint: Optional[str] = None,
+        cache_dir: Optional[PathLike] = None,
+        headers: Optional[Mapping[str, str]] = None,
+        options: Optional[SessionOptions] = None,
+    ) -> Session:
+        return Session.from_hub(
+            repo_id,
+            revision=revision,
+            dtype=dtype,
+            model_file=model_file,
+            subfolder=subfolder,
+            prefer_bundle=prefer_bundle,
+            token=token,
+            endpoint=endpoint,
+            cache_dir=cache_dir,
+            headers=headers,
+            options=options if options is not None else self.options,
+            lib_path=self.lib_path,
+        )
+    ```
+  </PySourceCode>
+
+  <div>
+    <PyParameter name="repo_id" type="str" />
+
+    <PyParameter name="revision" type="str" value="'main'" />
+
+    <PyParameter name="dtype" type="HubDType" value="'auto'" />
+
+    <PyParameter name="model_file" type="Optional[str]" value="None" />
+
+    <PyParameter name="subfolder" type="Optional[str]" value="None" />
+
+    <PyParameter name="prefer_bundle" type="bool" value="True" />
+
+    <PyParameter name="token" type="Optional[str]" value="None" />
+
+    <PyParameter name="endpoint" type="Optional[str]" value="None" />
+
+    <PyParameter name="cache_dir" type="Optional[PathLike]" value="None" />
+
+    <PyParameter name="headers" type="Optional[Mapping[str, str]]" value="None" />
+
+    <PyParameter name="options" type="Optional[SessionOptions]" value="None" />
+  </div>
+
+  <PyFunctionReturn type="bonnx.Session" />
+</PyFunction>
+
+<PyFunction name="open_embedder" type="(source=None, *, model=None, tokenizer=None, external=None, max_length=0) -> Embedder">
+  <PySourceCode>
+    ```python
+    def open_embedder(
+        self,
+        source: Optional[BytesOrPath] = None,
+        *,
+        model: Optional[BytesOrPath] = None,
+        tokenizer: Optional[BytesOrPath] = None,
+        external: Optional[ExternalWeights] = None,
+        max_length: int = 0,
+    ) -> Embedder:
+        return Embedder.open(
+            source,
+            model=model,
+            tokenizer=tokenizer,
+            external=external,
+            max_length=max_length,
+            lib_path=self.lib_path,
+        )
+    ```
+  </PySourceCode>
+
+  <div>
+    <PyParameter name="source" type="Optional[BytesOrPath]" value="None" />
+
+    <PyParameter name="model" type="Optional[BytesOrPath]" value="None" />
+
+    <PyParameter name="tokenizer" type="Optional[BytesOrPath]" value="None" />
+
+    <PyParameter name="external" type="Optional[ExternalWeights]" value="None" />
+
+    <PyParameter name="max_length" type="int" value="0" />
+  </div>
+
+  <PyFunctionReturn type="bonnx.Embedder" />
+</PyFunction>
+
+<PyFunction name="open_embedder_from_hub" type="(repo_id, *, revision='main', dtype='auto', model_file=None, subfolder=None, prefer_bundle=True, tokenizer_file='tokenizer.json', token=None, endpoint=None, cache_dir=None, headers=None, max_length=0) -> Embedder">
+  <PySourceCode>
+    ```python
+    def open_embedder_from_hub(
+        self,
+        repo_id: str,
+        *,
+        revision: str = "main",
+        dtype: HubDType = "auto",
+        model_file: Optional[str] = None,
+        subfolder: Optional[str] = None,
+        prefer_bundle: bool = True,
+        tokenizer_file: str = "tokenizer.json",
+        token: Optional[str] = None,
+        endpoint: Optional[str] = None,
+        cache_dir: Optional[PathLike] = None,
+        headers: Optional[Mapping[str, str]] = None,
+        max_length: int = 0,
+    ) -> Embedder:
+        return Embedder.from_hub(
+            repo_id,
+            revision=revision,
+            dtype=dtype,
+            model_file=model_file,
+            subfolder=subfolder,
+            prefer_bundle=prefer_bundle,
+            tokenizer_file=tokenizer_file,
+            token=token,
+            endpoint=endpoint,
+            cache_dir=cache_dir,
+            headers=headers,
+            max_length=max_length,
+            lib_path=self.lib_path,
+        )
+    ```
+  </PySourceCode>
+
+  <div>
+    <PyParameter name="repo_id" type="str" />
+
+    <PyParameter name="revision" type="str" value="'main'" />
+
+    <PyParameter name="dtype" type="HubDType" value="'auto'" />
+
+    <PyParameter name="model_file" type="Optional[str]" value="None" />
+
+    <PyParameter name="subfolder" type="Optional[str]" value="None" />
+
+    <PyParameter name="prefer_bundle" type="bool" value="True" />
+
+    <PyParameter name="tokenizer_file" type="str" value="'tokenizer.json'" />
+
+    <PyParameter name="token" type="Optional[str]" value="None" />
+
+    <PyParameter name="endpoint" type="Optional[str]" value="None" />
+
+    <PyParameter name="cache_dir" type="Optional[PathLike]" value="None" />
+
+    <PyParameter name="headers" type="Optional[Mapping[str, str]]" value="None" />
+
+    <PyParameter name="max_length" type="int" value="0" />
+  </div>
+
+  <PyFunctionReturn type="bonnx.Embedder" />
+</PyFunction>
+
+<PyFunction name="open_reranker" type="(source=None, *, model=None, tokenizer=None, external=None, max_length=0) -> Reranker">
+  <PySourceCode>
+    ```python
+    def open_reranker(
+        self,
+        source: Optional[BytesOrPath] = None,
+        *,
+        model: Optional[BytesOrPath] = None,
+        tokenizer: Optional[BytesOrPath] = None,
+        external: Optional[ExternalWeights] = None,
+        max_length: int = 0,
+    ) -> Reranker:
+        return Reranker.open(
+            source,
+            model=model,
+            tokenizer=tokenizer,
+            external=external,
+            max_length=max_length,
+            lib_path=self.lib_path,
+        )
+    ```
+  </PySourceCode>
+
+  <div>
+    <PyParameter name="source" type="Optional[BytesOrPath]" value="None" />
+
+    <PyParameter name="model" type="Optional[BytesOrPath]" value="None" />
+
+    <PyParameter name="tokenizer" type="Optional[BytesOrPath]" value="None" />
+
+    <PyParameter name="external" type="Optional[ExternalWeights]" value="None" />
+
+    <PyParameter name="max_length" type="int" value="0" />
+  </div>
+
+  <PyFunctionReturn type="bonnx.Reranker" />
+</PyFunction>
+
+<PyFunction name="open_reranker_from_hub" type="(repo_id, *, revision='main', dtype='auto', model_file=None, subfolder=None, prefer_bundle=True, tokenizer_file='tokenizer.json', token=None, endpoint=None, cache_dir=None, headers=None, max_length=0) -> Reranker">
+  <PySourceCode>
+    ```python
+    def open_reranker_from_hub(
+        self,
+        repo_id: str,
+        *,
+        revision: str = "main",
+        dtype: HubDType = "auto",
+        model_file: Optional[str] = None,
+        subfolder: Optional[str] = None,
+        prefer_bundle: bool = True,
+        tokenizer_file: str = "tokenizer.json",
+        token: Optional[str] = None,
+        endpoint: Optional[str] = None,
+        cache_dir: Optional[PathLike] = None,
+        headers: Optional[Mapping[str, str]] = None,
+        max_length: int = 0,
+    ) -> Reranker:
+        return Reranker.from_hub(
+            repo_id,
+            revision=revision,
+            dtype=dtype,
+            model_file=model_file,
+            subfolder=subfolder,
+            prefer_bundle=prefer_bundle,
+            tokenizer_file=tokenizer_file,
+            token=token,
+            endpoint=endpoint,
+            cache_dir=cache_dir,
+            headers=headers,
+            max_length=max_length,
+            lib_path=self.lib_path,
+        )
+    ```
+  </PySourceCode>
+
+  <div>
+    <PyParameter name="repo_id" type="str" />
+
+    <PyParameter name="revision" type="str" value="'main'" />
+
+    <PyParameter name="dtype" type="HubDType" value="'auto'" />
+
+    <PyParameter name="model_file" type="Optional[str]" value="None" />
+
+    <PyParameter name="subfolder" type="Optional[str]" value="None" />
+
+    <PyParameter name="prefer_bundle" type="bool" value="True" />
+
+    <PyParameter name="tokenizer_file" type="str" value="'tokenizer.json'" />
+
+    <PyParameter name="token" type="Optional[str]" value="None" />
+
+    <PyParameter name="endpoint" type="Optional[str]" value="None" />
+
+    <PyParameter name="cache_dir" type="Optional[PathLike]" value="None" />
+
+    <PyParameter name="headers" type="Optional[Mapping[str, str]]" value="None" />
+
+    <PyParameter name="max_length" type="int" value="0" />
+  </div>
+
+  <PyFunctionReturn type="bonnx.Reranker" />
+</PyFunction>

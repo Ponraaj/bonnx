@@ -1,0 +1,80 @@
+---
+title: "Worker (@ponraaj/bonnx-sdk/worker)"
+description: "Typed off-main-thread Web Worker RPC client and worker host."
+---
+
+<Callout type="info">
+`@ponraaj/bonnx-sdk/worker` · `@ponraaj/bonnx-sdk` **v0.1.0**
+</Callout>
+
+## Interfaces
+
+### `WorkerEndpoint` [#iface-workerendpoint]
+
+Minimal `Worker` / `DedicatedWorkerGlobalScope` transport interface.
+
+<auto-type-table path="../../../../../../../sdk/ts/worker.ts" name="WorkerEndpoint" />
+
+### `WorkerEmbedder` [#iface-workerembedder]
+
+Off-main-thread embedding handle returned by BonnxWorkerClient.
+
+<auto-type-table path="../../../../../../../sdk/ts/worker.ts" name="WorkerEmbedder" />
+
+### `WorkerReranker` [#iface-workerreranker]
+
+Off-main-thread reranker handle returned by BonnxWorkerClient.
+
+<auto-type-table path="../../../../../../../sdk/ts/worker.ts" name="WorkerReranker" />
+
+### `WorkerSession` [#iface-workersession]
+
+Off-main-thread generic ONNX session handle returned by BonnxWorkerClient.
+
+<auto-type-table path="../../../../../../../sdk/ts/worker.ts" name="WorkerSession" />
+
+### `BonnxWorkerClient` [#iface-bonnxworkerclient]
+
+Typed main-thread client talking to a worker initialized with exposeBonnxWorker.
+
+<auto-type-table path="../../../../../../../sdk/ts/worker.ts" name="BonnxWorkerClient" />
+
+## Functions
+
+### `exposeBonnxWorker` [#fn-exposebonnxworker]
+
+<ApiFunction name="exposeBonnxWorker" badge="func">
+
+```ts
+export function exposeBonnxWorker(
+  wasmSource: WasmSource,
+  scope?: WorkerEndpoint,
+): () => void;
+```
+
+Install the `bonnx` RPC handler inside a Web Worker. Runs all downloads, tokenization, Wasm instantiation, and inference off the main thread.
+
+<div>
+<ApiParam name="wasmSource" type={"WasmSource"} />
+<ApiParam name="scope" type={"WorkerEndpoint"} />
+</div>
+
+<ApiReturn type={"() => void"} />
+</ApiFunction>
+
+### `createBonnxWorker` [#fn-createbonnxworker]
+
+<ApiFunction name="createBonnxWorker" badge="func">
+
+```ts
+export function createBonnxWorker(worker: WorkerEndpoint): BonnxWorkerClient;
+```
+
+Create a typed main-thread client for an off-main-thread `bonnx` Web Worker.
+
+<div>
+<ApiParam name="worker" type={"WorkerEndpoint"} />
+</div>
+
+<ApiReturn type={"BonnxWorkerClient"} />
+</ApiFunction>

@@ -1,0 +1,62 @@
+---
+title: .bonnx Bundle Format
+description: Binary layout of the self-contained "BONX" v1 container format.
+---
+
+A `.bonnx` file (`"BONX"` v1) stores a model, tokenizer, metadata JSON, and optional `PackedI8` snapshot in one little-endian file.
+
+Source files: `packages/model/bundle.blood`, `packages/tools/bundle.blood`, and `packages/engine/session.blood`.
+
+## Visual layout
+
+<BonnxFormatVisual />
+
+## File header (16 bytes)
+
+| Offset | Field | Type | Value |
+| --- | --- | --- | --- |
+| `0..4` | `magic` | `[u8; 4]` | `"BONX"` (`0x42 0x4F 0x4E 0x58`) |
+| `4..8` | `version` | `u32` LE | `1` |
+| `8..12` | `flags` | `u32` LE | Bitmask (see table below) |
+| `12..16` | `section_count` | `u32` LE | `3` (no snapshot) or `4` (with snapshot) |
+
+### Header flags
+
+| Bit | Mask | Meaning |
+| --- | --- | --- |
+| `0` | `0x1` | Section `kind = 2` (ONNX model) is zstd-compressed. |
+| `1` | `0x2` | Section `kind = 3` (`tokenizer.json`) is zstd-compressed. |
+| `2` | `0x4` | Section `kind = 4` (`PackedI8` snapshot) is zstd-compressed. |
+| `3` | `0x8` | The ONNX model is already constant-folded. |
+
+## TLV sections
+
+Each section starts after byte `16` with `{ kind: u32 LE, len: u64 LE, payload: [u8; len] }`.
+
+| `kind` | Section | Compressed | Contents |
+| --- | --- | --- | --- |
+| `1` | Metadata JSON | Never | UTF-8 JSON with `name`, `kind`, `max_length`, `normalize`, `output_name`, and `dim`. |
+| `2` | ONNX model | Optional (bit `0`) | Pre-folded ONNX protobuf. Stripped weights set `bonnx_snapshot = "1"` in `external_data`. |
+| `3` | Tokenizer JSON | Optional (bit `1`) | Hugging Face `tokenizer.json`. |
+| `4` | `PackedI8` snapshot | Optional (bit `2`) | Pre-transposed int8 matrices and column sums. Omitted with `--no-snapshot`. |
+
+## Measured savings (`all-MiniLM-L6-v2` quantized)
+
+| Variant | Size | Native `open_bundle` | Wasm `open_bundle` |
+| --- | ---: | ---: | ---: |
+| Unstripped raw | `34.4 MB` | `60.3 ms` | `164.6 ms` |
+| Stripped raw | `23.8 MB` | `50.8 ms` | `120.8 ms` |
+| Stripped + zstd | `20.2 MB` | — | Fits under the 25 MiB Static Assets cap |
+
+## Commands
+
+```sh
+# Create a stripped, zstd-compressed embedding bundle
+bonnx bundle --kind embed --compress all-MiniLM-L6-v2 minilm.strip.zst.bonnx
+
+# Read metadata JSON in O(1) without decompressing weights
+bonnx bundle-info --json minilm.strip.zst.bonnx
+
+# Validate header, metadata, model, snapshot, and tokenizer
+bonnx check minilm.strip.zst.bonnx
+```

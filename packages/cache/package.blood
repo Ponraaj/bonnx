@@ -1,0 +1,9 @@
+/// Persistent key-value embedding cache service for bonnx.
+Package {
+    name: "bonnx_cache"
+    caps: [.Fs]
+    test_caps: [.Env, .Fs]
+    deps: [
+        Dep { name: "kv", source: .Blood, caps: [.Fs] }
+    ]
+}

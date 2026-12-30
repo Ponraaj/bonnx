@@ -1,0 +1,71 @@
+#!/usr/bin/env node
+/**
+ * Launcher for prebuilt bonnx binaries — same pattern as @ponraaj/dimple.
+ *
+ * The binary for the current platform is installed as an optional dependency
+ * (`@ponraaj/bonnx-<platform>`). Resolution order:
+ *   1. BONNX_BINARY environment override
+ *   2. Verified hard-link created by postinstall (`bin/bonnx-native`)
+ *   3. Installed optional platform package (`@ponraaj/bonnx-<platform>/bin/bonnx`)
+ */
+import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { createRequire } from "node:module";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const require = createRequire(import.meta.url);
+
+/** @type {Record<string, Record<string, { pkg: string, bin: string }>>} */
+const PLATFORMS = {
+  darwin: {
+    arm64: { pkg: "@ponraaj/bonnx-darwin-arm64", bin: "bin/bonnx" },
+  },
+  linux: {
+    x64: { pkg: "@ponraaj/bonnx-linux-x64", bin: "bin/bonnx" },
+    arm64: { pkg: "@ponraaj/bonnx-linux-arm64", bin: "bin/bonnx" },
+  },
+};
+
+const run = (command, commandArgs) => {
+  const result = spawnSync(command, commandArgs, { stdio: "inherit" });
+  if (result.error) {
+    console.error(`bonnx: failed to start ${command}: ${result.error.message}`);
+    process.exit(1);
+  }
+  process.exit(result.status ?? 1);
+};
+
+const args = process.argv.slice(2);
+const override = process.env["BONNX_BINARY"];
+
+if (override) {
+  if (!existsSync(override)) {
+    console.error(`bonnx: BONNX_BINARY points at ${override}, which does not exist`);
+    process.exit(1);
+  }
+  run(override, args);
+}
+
+const native = join(dirname(fileURLToPath(import.meta.url)), "bonnx-native");
+if (existsSync(native)) {
+  const result = spawnSync(native, args, { stdio: "inherit" });
+  if (!result.error) process.exit(result.status ?? 1);
+  console.error("bonnx: verified native binary failed to start; falling back.");
+}
+
+const target = PLATFORMS[process.platform]?.[process.arch];
+if (target) {
+  try {
+    run(require.resolve(`${target.pkg}/${target.bin}`), args);
+  } catch {
+    // Fall through to diagnostic below.
+  }
+}
+
+console.error(
+  `bonnx: no prebuilt binary found for ${process.platform}-${process.arch}.\n` +
+    `  Supported npm targets: linux-x64 (glibc), linux-arm64 (glibc), darwin-arm64.\n` +
+    `  Try reinstalling @ponraaj/bonnx without --omit=optional, or set BONNX_BINARY=/path/to/bonnx.`,
+);
+process.exit(1);

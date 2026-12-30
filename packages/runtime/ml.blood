@@ -1,0 +1,473 @@
+namespace bonnx_runtime
+
+/// ai.onnx.ml Binarizer: output 1 where x > threshold else 0, same dtype.
+pub fn binarizer_tensor(x: bonnx_core.Tensor, threshold: f32) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    let shape = x.shape.clone()
+    let n = x.numel()
+    match x.dtype() {
+        .F32 => {
+            let src = x.f32_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f32 view" }
+            let out: Vec<f32> = Vec.with_capacity(n)
+            for v in src { out.push(if v > threshold { 1.0f32 } else { 0.0f32 }) }
+            bonnx_core.Tensor.f32(shape, out)?
+        },
+        .F64 => {
+            let src = x.f64_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f64 view" }
+            let out: Vec<f64> = Vec.with_capacity(n)
+            for v in src { out.push(if v.to_f32() > threshold { 1.0f64 } else { 0.0f64 }) }
+            bonnx_core.Tensor.f64(shape, out)?
+        },
+        .I64 => {
+            let src = x.i64_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing i64 view" }
+            let out: Vec<i64> = Vec.with_capacity(n)
+            for v in src { out.push(if v.to_f32() > threshold { 1i64 } else { 0i64 }) }
+            bonnx_core.Tensor.i64(shape, out)?
+        },
+        .I32 => {
+            let src = x.i32_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing i32 view" }
+            let out: Vec<i32> = Vec.with_capacity(n)
+            for v in src { out.push(if v.to_f32() > threshold { 1i32 } else { 0i32 }) }
+            bonnx_core.Tensor.i32(shape, out)?
+        },
+        _ => fail bonnx_engine.Error.UnsupportedDType { dtype: x.dtype().to_onnx() },
+    }
+}
+
+priv fn scaler_feature(offset: [f32], scale: [f32], feature: u64) -> (f32, f32) {
+    let off: f32 = if offset.len() == 0u64 { 0.0f32 } else if offset.len() == 1u64 { offset[0] } else { offset[feature] }
+    let sc: f32 = if scale.len() == 0u64 { 1.0f32 } else if scale.len() == 1u64 { scale[0] } else { scale[feature] }
+    (off, sc)
+}
+
+/// ai.onnx.ml Scaler: Y = (X - offset) * scale, broadcasting over the last axis.
+pub fn scaler_tensor(
+    x: bonnx_core.Tensor,
+    offset_v: Vec<f32>,
+    scale_v: Vec<f32>,
+) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    let dims = x.shape.dims()
+    let rank = dims.len()
+    let features: u64 = if rank == 0u64 { 1u64 } else { dims[rank - 1u64] }
+    if offset_v.len() > 1u64 && offset_v.len() != features { fail bonnx_engine.Error.InvalidNode { what: "Scaler offset length mismatch" } }
+    if scale_v.len() > 1u64 && scale_v.len() != features { fail bonnx_engine.Error.InvalidNode { what: "Scaler scale length mismatch" } }
+    let shape = x.shape.clone()
+    let n = x.numel()
+    let off = offset_v.view_of()
+    let sc = scale_v.view_of()
+    match x.dtype() {
+        .F32 => {
+            let src = x.f32_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f32 view" }
+            let out: Vec<f32> = Vec.with_capacity(n)
+            for i in 0..n {
+                let (o, s) = scaler_feature(off, sc, i % features)
+                out.push((src[i] - o) * s)
+            }
+            bonnx_core.Tensor.f32(shape, out)?
+        },
+        .F64 => {
+            let src = x.f64_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f64 view" }
+            let out: Vec<f64> = Vec.with_capacity(n)
+            for i in 0..n {
+                let (o, s) = scaler_feature(off, sc, i % features)
+                out.push((src[i] - o.to_f64()) * s.to_f64())
+            }
+            bonnx_core.Tensor.f64(shape, out)?
+        },
+        .I64 => {
+            let src = x.i64_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing i64 view" }
+            let out: Vec<i64> = Vec.with_capacity(n)
+            for i in 0..n {
+                let (o, s) = scaler_feature(off, sc, i % features)
+                out.push(((src[i].to_f64() - o.to_f64()) * s.to_f64()).to_i64())
+            }
+            bonnx_core.Tensor.i64(shape, out)?
+        },
+        _ => fail bonnx_engine.Error.UnsupportedDType { dtype: x.dtype().to_onnx() },
+    }
+}
+
+/// ai.onnx.ml Normalizer: MAX, L1 or L2 row normalization over the last axis.
+pub fn normalizer_tensor(x: bonnx_core.Tensor, norm: str) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    let dims = x.shape.dims()
+    if dims.len() == 0u64 { fail bonnx_engine.Error.InvalidNode { what: "Normalizer needs rank >= 1" } }
+    let features = dims[dims.len() - 1u64]
+    let total = x.numel()
+    if features == 0u64 && total > 0u64 { fail bonnx_engine.Error.InvalidNode { what: "Normalizer empty feature axis" } }
+    let rows = if features == 0u64 { 0u64 } else { total / features }
+    if !(norm == "MAX" || norm == "L1" || norm == "L2") { fail bonnx_engine.Error.InvalidAttribute { name: "norm" } }
+    match x.dtype() {
+        .F32 => {
+            let src = x.f32_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f32 view" }
+            let out: Vec<f32> = Vec.filled(total, 0.0f32)
+            for r in 0..rows {
+                let base = r * features
+                let acc = 0.0f32
+                for j in 0..features {
+                    let v = src[base + j]
+                    if norm == "MAX" { let a = std.f32.abs(v); if a > acc { acc = a } }
+                    else if norm == "L1" { acc += std.f32.abs(v) }
+                    else { acc += v * v }
+                }
+                if norm == "L2" { acc = std.f32.sqrt(acc) }
+                let denom = if acc < 1e-30f32 { 1e-30f32 } else { acc }
+                for j in 0..features { out[base + j] = src[base + j] / denom }
+            }
+            bonnx_core.Tensor.f32(x.shape.clone(), out)?
+        },
+        .F64 => {
+            let src = x.f64_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f64 view" }
+            let out: Vec<f64> = Vec.filled(total, 0.0f64)
+            for r in 0..rows {
+                let base = r * features
+                let acc = 0.0f64
+                for j in 0..features {
+                    let v = src[base + j]
+                    if norm == "MAX" { let a = std.f64.abs(v); if a > acc { acc = a } }
+                    else if norm == "L1" { acc += std.f64.abs(v) }
+                    else { acc += v * v }
+                }
+                if norm == "L2" { acc = std.f64.sqrt(acc) }
+                let denom = if acc < 1e-30f64 { 1e-30f64 } else { acc }
+                for j in 0..features { out[base + j] = src[base + j] / denom }
+            }
+            bonnx_core.Tensor.f64(x.shape.clone(), out)?
+        },
+        _ => fail bonnx_engine.Error.UnsupportedDType { dtype: x.dtype().to_onnx() },
+    }
+}
+
+/// ai.onnx.ml Imputer for float or int64 tensors.
+pub fn imputer_tensor(
+    x: bonnx_core.Tensor,
+    imputed_floats: Vec<f32>,
+    imputed_ints: Vec<i64>,
+    replaced_float: Option<f32>,
+    replaced_int: Option<i64>,
+) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    let dims = x.shape.dims()
+    let rank = dims.len()
+    if rank == 0u64 || rank > 2u64 { fail bonnx_engine.Error.InvalidNode { what: "Imputer expects rank 1 or 2" } }
+    let features = dims[rank - 1u64]
+    let n = x.numel()
+    match x.dtype() {
+        .F32 => {
+            if imputed_floats.len() == 0u64 || !(imputed_floats.len() == features || imputed_floats.len() == 1u64) {
+                fail bonnx_engine.Error.InvalidNode { what: "Imputer imputed_value_floats size mismatch" }
+            }
+            let src = x.f32_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f32 view" }
+            let out: Vec<f32> = Vec.with_capacity(n)
+            for i in 0..n {
+                let feat = if rank == 1u64 { i } else { i % features }
+                let v = src[i]
+                let target = if imputed_floats.len() == 1u64 { imputed_floats[0] } else { imputed_floats[feat] }
+                let replace = match replaced_float { .Some(r) => r, .None => std.f32.NAN }
+                let is_replace = if replace != replace { v != v } else { v == replace }
+                out.push(if is_replace { target } else { v })
+            }
+            bonnx_core.Tensor.f32(x.shape.clone(), out)?
+        },
+        .I64 => {
+            if imputed_ints.len() == 0u64 || !(imputed_ints.len() == features || imputed_ints.len() == 1u64) {
+                fail bonnx_engine.Error.InvalidNode { what: "Imputer imputed_value_int64s size mismatch" }
+            }
+            let src = x.i64_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing i64 view" }
+            let replace = replaced_int ?? 0i64
+            let out: Vec<i64> = Vec.with_capacity(n)
+            for i in 0..n {
+                let feat = if rank == 1u64 { i } else { i % features }
+                let v = src[i]
+                let target = if imputed_ints.len() == 1u64 { imputed_ints[0] } else { imputed_ints[feat] }
+                out.push(if v == replace { target } else { v })
+            }
+            bonnx_core.Tensor.i64(x.shape.clone(), out)?
+        },
+        _ => fail bonnx_engine.Error.UnsupportedDType { dtype: x.dtype().to_onnx() },
+    }
+}
+
+/// ai.onnx.ml FeatureVectorizer for f32 inputs, cutting or zero-padding columns.
+pub fn feature_vectorizer_tensor(
+    inputs: [view bonnx_core.Tensor],
+    inputdimensions: Vec<i64>,
+) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    if inputs.len() == 0u64 || inputdimensions.len() != inputs.len() {
+        fail bonnx_engine.Error.InvalidNode { what: "FeatureVectorizer input/dimension mismatch" }
+    }
+    let rows: u64 = {
+        let d = inputs[0].shape.dims()
+        if d.len() == 0u64 || d.len() > 2u64 { fail bonnx_engine.Error.InvalidNode { what: "FeatureVectorizer expects rank 1 or 2" } }
+        d[0]
+    }
+    let total_cols: u64 = {
+        let s = 0u64
+        for i in 0..inputdimensions.len() {
+            if inputdimensions[i] < 0i64 { fail bonnx_engine.Error.InvalidNode { what: "FeatureVectorizer negative dimension" } }
+            s += inputdimensions[i].to_u64()
+        }
+        s
+    }
+    let out: Vec<f32> = Vec.filled(rows * total_cols, 0.0f32)
+    let col_off: u64 = 0u64
+    for ti in 0..inputs.len() {
+        let t = inputs[ti]
+        let d = t.shape.dims()
+        if d.len() == 0u64 || d.len() > 2u64 { fail bonnx_engine.Error.InvalidNode { what: "FeatureVectorizer expects rank 1 or 2" } }
+        if d[0] != rows { fail bonnx_engine.Error.InvalidNode { what: "FeatureVectorizer row mismatch" } }
+        let src_cols: u64 = if d.len() == 1u64 { 1u64 } else { d[1] }
+        let target_cols = inputdimensions[ti].to_u64()
+        let src = t.f32_view() ?? fail bonnx_engine.Error.UnsupportedDType { dtype: t.dtype().to_onnx() }
+        let copy_cols = std.num.min(src_cols, target_cols)
+        for n in 0..rows {
+            for c in 0..copy_cols {
+                out[n * total_cols + col_off + c] = src[n * src_cols + c]
+            }
+        }
+        col_off += target_cols
+    }
+    bonnx_core.Tensor.f32(bonnx_core.Shape.of_2(rows, total_cols), out)?
+}
+
+/// Shared linear score kernel for ML linear regressors/classifiers.
+priv fn linear_scores_f32(
+    x: bonnx_core.Tensor,
+    coefficients: Vec<f32>,
+    intercepts: Vec<f32>,
+    targets: u64,
+) -> (Vec<f32>, u64, u64) fails { bonnx_engine.Error } {
+    let dims = x.shape.dims()
+    let rank = dims.len()
+    if rank != 1u64 && rank != 2u64 { fail bonnx_engine.Error.InvalidNode { what: "linear model expects rank 1 or 2" } }
+    let rows: u64 = if rank == 1u64 { 1u64 } else { dims[0] }
+    let features: u64 = if rank == 1u64 { dims[0] } else { dims[1] }
+    if targets == 0u64 || features == 0u64 { fail bonnx_engine.Error.InvalidNode { what: "linear model empty features/targets" } }
+    if coefficients.len() != features * targets { fail bonnx_engine.Error.InvalidNode { what: "linear model coefficient length mismatch" } }
+    if intercepts.len() != 0u64 && intercepts.len() != targets { fail bonnx_engine.Error.InvalidNode { what: "linear model intercept length mismatch" } }
+    let src = x.f32_view() ?? fail bonnx_engine.Error.UnsupportedDType { dtype: x.dtype().to_onnx() }
+    let out: Vec<f32> = Vec.filled(rows * targets, 0.0f32)
+    let coef = coefficients.view_of()
+    let inter = intercepts.view_of()
+    for r in 0..rows {
+        for t in 0..targets {
+            let acc = if inter.len() == 0u64 { 0.0f32 } else { inter[t] }
+            let cbase = t * features
+            for f in 0..features { acc += src[r * features + f] * coef[cbase + f] }
+            out[r * targets + t] = acc
+        }
+    }
+    (out, rows, targets)
+}
+
+priv fn softmax_in_place_f32(mut row: [f32]) {
+    if row.len() == 0u64 { return }
+    let max = row[0]
+    for v in row { if v > max { max = v } }
+    let sum = 0.0f32
+    for v in mut row { v = std.f32.exp(v - max); sum += v }
+    for v in mut row { v = v / sum }
+}
+
+/// ai.onnx.ml LinearRegressor with NONE/LOGISTIC/SOFTMAX post transforms.
+pub fn linear_regressor_tensor(
+    x: bonnx_core.Tensor,
+    coefficients: Vec<f32>,
+    intercepts: Vec<f32>,
+    targets: u64,
+    post_transform: str,
+) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    let (scores, rows, n_targets) = linear_scores_f32(x, coefficients, intercepts, targets)?
+    if post_transform == "LOGISTIC" {
+        for v in mut scores { v = 1.0f32 / (1.0f32 + std.f32.exp(-v)) }
+    } else if post_transform == "SOFTMAX" {
+        let view = scores.view_of_mut()
+        for r in 0..rows {
+            let base = r * n_targets
+            softmax_in_place_f32(mut view[base..base + n_targets])
+        }
+    } else if !(post_transform == "NONE" || post_transform == "" || post_transform == "SOFTMAX_ZERO") {
+        fail bonnx_engine.Error.UnsupportedLayout { what: "LinearRegressor post_transform not supported" }
+    }
+    let shape = if x.rank() == 1u64 { bonnx_core.Shape.of_1(n_targets) } else { bonnx_core.Shape.of_2(rows, n_targets) }
+    bonnx_core.Tensor.f32(shape, scores)?
+}
+
+/// ai.onnx.ml LinearClassifier (numeric class labels) returning (labels, scores).
+pub fn linear_classifier_tensor(
+    x: bonnx_core.Tensor,
+    coefficients: Vec<f32>,
+    intercepts: Vec<f32>,
+    classlabels_ints: Vec<i64>,
+    post_transform: str,
+) -> (bonnx_core.Tensor, bonnx_core.Tensor) fails { bonnx_engine.Error, bonnx_core.Error } {
+    let dims = x.shape.dims()
+    let rank = dims.len()
+    if rank != 1u64 && rank != 2u64 { fail bonnx_engine.Error.InvalidNode { what: "LinearClassifier expects rank 1 or 2" } }
+    let rows: u64 = if rank == 1u64 { 1u64 } else { dims[0] }
+    let features: u64 = if rank == 1u64 { dims[0] } else { dims[1] }
+    if features == 0u64 || coefficients.len() % features != 0u64 {
+        fail bonnx_engine.Error.InvalidNode { what: "LinearClassifier coefficient length mismatch" }
+    }
+    let n_scores = coefficients.len() / features
+    if n_scores == 0u64 { fail bonnx_engine.Error.InvalidNode { what: "LinearClassifier empty coefficients" } }
+    if intercepts.len() != 0u64 && intercepts.len() != n_scores {
+        fail bonnx_engine.Error.InvalidNode { what: "LinearClassifier intercept length mismatch" }
+    }
+    let src = x.f32_view() ?? fail bonnx_engine.Error.UnsupportedDType { dtype: x.dtype().to_onnx() }
+    let coef = coefficients.view_of()
+    let inter = intercepts.view_of()
+    let n_cols = if n_scores == 1u64 && classlabels_ints.len() == 2u64 { 2u64 } else { n_scores }
+    let scores: Vec<f32> = Vec.filled(rows * n_cols, 0.0f32)
+    for r in 0..rows {
+        for t in 0..n_scores {
+            let acc = if inter.len() == 0u64 { 0.0f32 } else { inter[t] }
+            let cbase = t * features
+            for f in 0..features { acc += src[r * features + f] * coef[cbase + f] }
+            if n_scores == 1u64 && n_cols == 2u64 {
+                scores[r * 2u64] = -acc
+                scores[r * 2u64 + 1u64] = acc
+            } else {
+                scores[r * n_cols + t] = acc
+            }
+        }
+    }
+    if post_transform == "LOGISTIC" {
+        for v in mut scores { v = 1.0f32 / (1.0f32 + std.f32.exp(-v)) }
+    } else if post_transform == "SOFTMAX" || post_transform == "SOFTMAX_ZERO" {
+        let view = scores.view_of_mut()
+        for r in 0..rows {
+            let base = r * n_cols
+            softmax_in_place_f32(mut view[base..base + n_cols])
+        }
+    } else if !(post_transform == "NONE" || post_transform == "") {
+        fail bonnx_engine.Error.UnsupportedLayout { what: "LinearClassifier post_transform not supported" }
+    }
+    let labels: Vec<i64> = Vec.filled(rows, 0i64)
+    if n_cols > 1u64 {
+        for r in 0..rows {
+            let best = 0u64
+            let base = r * n_cols
+            for j in 1..n_cols { if scores[base + j] > scores[base + best] { best = j } }
+            labels[r] = if classlabels_ints.len() > best { classlabels_ints[best] } else { best.to_i64() }
+        }
+    } else {
+        let threshold: f32 = if post_transform == "NONE" || post_transform == "" { 0.0f32 } else { 0.5f32 }
+        for r in 0..rows {
+            let positive = scores[r] >= threshold
+            labels[r] = if classlabels_ints.len() > 0u64 { if positive { classlabels_ints[0] } else { 0i64 } }
+                else { if positive { 1i64 } else { 0i64 } }
+        }
+    }
+    let label_shape = bonnx_core.Shape.of_1(rows)
+    let score_shape = if rank == 1u64 && n_cols > 1u64 { bonnx_core.Shape.of_2(rows, n_cols) } else { bonnx_core.Shape.of_2(rows, n_cols) }
+    (bonnx_core.Tensor.i64(label_shape, labels)?, bonnx_core.Tensor.f32(score_shape, scores)?)
+}
+
+/// ai.onnx.ml OneHotEncoder for integer categories, output f32.
+pub fn one_hot_encoder_tensor(
+    x: bonnx_core.Tensor,
+    cats: Vec<i64>,
+    zeros: bool,
+) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    let dims = x.shape.dims()
+    let rank = dims.len()
+    if rank == 0u64 || rank > 2u64 { fail bonnx_engine.Error.InvalidNode { what: "OneHotEncoder expects rank 1 or 2" } }
+    if cats.len() == 0u64 { fail bonnx_engine.Error.InvalidNode { what: "OneHotEncoder has no categories" } }
+    let n_cats = cats.len()
+    let n = x.numel()
+    let input_vals = bonnx_engine.tensor_i64_values(x)?
+    let out_dims: Vec<u64> = Vec.with_capacity(rank + 1u64)
+    for i in 0..rank { out_dims.push(dims[i]) }
+    out_dims.push(n_cats)
+    let out_shape = bonnx_core.Shape.new(out_dims)
+    let out: Vec<f32> = Vec.filled(n * n_cats, 0.0f32)
+    for i in 0..n {
+        let v = input_vals[i]
+        let found = for c in 0..n_cats {
+            if cats[c] == v {
+                out[i * n_cats + c] = 1.0f32
+                break true
+            }
+        } else { false }
+        if !found && !zeros { fail bonnx_engine.Error.InvalidNode { what: "OneHotEncoder unknown category" } }
+    }
+    bonnx_core.Tensor.f32(out_shape, out)?
+}
+
+priv fn array_extract_generic<T: std.Clone>(
+    src: [T],
+    outer: u64,
+    last_dim: u64,
+    indices: [i64],
+) -> Vec<T> fails { bonnx_engine.Error } {
+    let out: Vec<T> = Vec.with_capacity(outer * indices.len())
+    for o in 0..outer {
+        for k in 0..indices.len() {
+            let raw = indices[k]
+            let idx = if raw < 0i64 { raw + last_dim.to_i64() } else { raw }
+            if idx < 0i64 || idx >= last_dim.to_i64() {
+                fail bonnx_engine.Error.InvalidNode { what: "ArrayFeatureExtractor index out of range" }
+            }
+            out.push(src[o * last_dim + idx.to_u64()].clone())
+        }
+    }
+    out
+}
+
+/// ai.onnx.ml ArrayFeatureExtractor selecting columns along the last axis.
+pub fn array_feature_extractor_tensor(
+    data: bonnx_core.Tensor,
+    indices: bonnx_core.Tensor,
+) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    let dims = data.shape.dims()
+    let rank = dims.len()
+    if rank == 0u64 { fail bonnx_engine.Error.InvalidNode { what: "ArrayFeatureExtractor needs rank >= 1" } }
+    let last_dim = dims[rank - 1u64]
+    let outer: u64 = if rank == 1u64 { 1u64 } else {
+        let p = 1u64
+        for i in 0..rank - 1u64 { p *= dims[i] }
+        p
+    }
+    let idx = bonnx_engine.tensor_i64_values(indices)?
+    let add = idx.len()
+    let out_dims: Vec<u64> = if rank == 1u64 {
+        let d: Vec<u64> = Vec.with_capacity(2u64)
+        d.push(1u64)
+        d.push(add)
+        d
+    } else {
+        let d: Vec<u64> = Vec.with_capacity(rank)
+        for i in 0..rank - 1u64 { d.push(dims[i]) }
+        d.push(add)
+        d
+    }
+    let out_shape = bonnx_core.Shape.new(out_dims)
+    match data.storage {
+        .F32 { data: s } => bonnx_core.Tensor.f32(out_shape, array_extract_generic(s.view_of(), outer, last_dim, idx.view_of())?)?,
+        .F64 { data: s } => bonnx_core.Tensor.f64(out_shape, array_extract_generic(s.view_of(), outer, last_dim, idx.view_of())?)?,
+        .F16 { data: s } => bonnx_core.Tensor.f16(out_shape, array_extract_generic(s.view_of(), outer, last_dim, idx.view_of())?)?,
+        .BF16 { data: s } => bonnx_core.Tensor.bf16(out_shape, array_extract_generic(s.view_of(), outer, last_dim, idx.view_of())?)?,
+        .F8E4M3FN { data: s } => bonnx_core.Tensor.f8e4m3fn(out_shape, array_extract_generic(s.view_of(), outer, last_dim, idx.view_of())?)?,
+        .F8E4M3FNUZ { data: s } => bonnx_core.Tensor.f8e4m3fnuz(out_shape, array_extract_generic(s.view_of(), outer, last_dim, idx.view_of())?)?,
+        .F8E5M2 { data: s } => bonnx_core.Tensor.f8e5m2(out_shape, array_extract_generic(s.view_of(), outer, last_dim, idx.view_of())?)?,
+        .F8E5M2FNUZ { data: s } => bonnx_core.Tensor.f8e5m2fnuz(out_shape, array_extract_generic(s.view_of(), outer, last_dim, idx.view_of())?)?,
+        .F8E8M0 { data: s } => bonnx_core.Tensor.f8e8m0(out_shape, array_extract_generic(s.view_of(), outer, last_dim, idx.view_of())?)?,
+        .F6E2M3 { data: s } => bonnx_core.Tensor.f6e2m3(out_shape, array_extract_generic(s.view_of(), outer, last_dim, idx.view_of())?)?,
+        .F6E3M2 { data: s } => bonnx_core.Tensor.f6e3m2(out_shape, array_extract_generic(s.view_of(), outer, last_dim, idx.view_of())?)?,
+        .F4E2M1 { data: s } => bonnx_core.Tensor.f4e2m1(out_shape, array_extract_generic(s.view_of(), outer, last_dim, idx.view_of())?)?,
+        .Complex64 { data: s } => bonnx_core.Tensor.complex64(out_shape, array_extract_generic(s.view_of(), outer, last_dim, idx.view_of())?)?,
+        .Complex128 { data: s } => bonnx_core.Tensor.complex128(out_shape, array_extract_generic(s.view_of(), outer, last_dim, idx.view_of())?)?,
+        .String { data: s } => bonnx_core.Tensor.string(out_shape, array_extract_generic(s.view_of(), outer, last_dim, idx.view_of())?)?,
+        .I64 { data: s } => bonnx_core.Tensor.i64(out_shape, array_extract_generic(s.view_of(), outer, last_dim, idx.view_of())?)?,
+        .I32 { data: s } => bonnx_core.Tensor.i32(out_shape, array_extract_generic(s.view_of(), outer, last_dim, idx.view_of())?)?,
+        .I16 { data: s } => bonnx_core.Tensor.i16(out_shape, array_extract_generic(s.view_of(), outer, last_dim, idx.view_of())?)?,
+        .U64 { data: s } => bonnx_core.Tensor.u64(out_shape, array_extract_generic(s.view_of(), outer, last_dim, idx.view_of())?)?,
+        .U32 { data: s } => bonnx_core.Tensor.u32(out_shape, array_extract_generic(s.view_of(), outer, last_dim, idx.view_of())?)?,
+        .U16 { data: s } => bonnx_core.Tensor.u16(out_shape, array_extract_generic(s.view_of(), outer, last_dim, idx.view_of())?)?,
+        .I8 { data: s } => bonnx_core.Tensor.i8(out_shape, array_extract_generic(s.view_of(), outer, last_dim, idx.view_of())?)?,
+        .I4 { data: s } => bonnx_core.Tensor.i4(out_shape, array_extract_generic(s.view_of(), outer, last_dim, idx.view_of())?)?,
+        .I2 { data: s } => bonnx_core.Tensor.i2(out_shape, array_extract_generic(s.view_of(), outer, last_dim, idx.view_of())?)?,
+        .U8 { data: s } => bonnx_core.Tensor.u8(out_shape, array_extract_generic(s.view_of(), outer, last_dim, idx.view_of())?)?,
+        .U4 { data: s } => bonnx_core.Tensor.u4(out_shape, array_extract_generic(s.view_of(), outer, last_dim, idx.view_of())?)?,
+        .U2 { data: s } => bonnx_core.Tensor.u2(out_shape, array_extract_generic(s.view_of(), outer, last_dim, idx.view_of())?)?,
+        .Bool { data: s } => bonnx_core.Tensor.bool(out_shape, array_extract_generic(s.view_of(), outer, last_dim, idx.view_of())?)?,
+    }
+}

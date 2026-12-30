@@ -1,0 +1,433 @@
+---
+title: "Wasm (@ponraaj/bonnx-sdk/wasm)"
+description: "Web-Standard Wasm runtime, Tensor, Session, Embedder, Reranker, and binary wire codecs."
+---
+
+<Callout type="info">
+`@ponraaj/bonnx-sdk/wasm` · `@ponraaj/bonnx-sdk` **v0.1.0**
+</Callout>
+
+## Classes
+
+### `BonnxError` [#cls-bonnxerror]
+
+Error thrown when any `bonnx` ABI function returns a negative error code or refuses a call on a closed handle.
+
+<auto-type-table path="../../../../../../../sdk/ts/wasm.ts" name="BonnxError" />
+
+### `Tensor` [#cls-tensor]
+
+First-class dense row-major tensor passed to or returned from Session.run.
+
+<auto-type-table path="../../../../../../../sdk/ts/wasm.ts" name="Tensor" />
+
+### `Bonnx` [#cls-bonnx]
+
+Zero-import WebAssembly runtime sharing one linear memory across calls.
+
+<auto-type-table path="../../../../../../../sdk/ts/wasm.ts" name="Bonnx" />
+
+### `Session` [#cls-session]
+
+Generic pure-Wasm session capable of running ANY supported ONNX model.
+
+<auto-type-table path="../../../../../../../sdk/ts/wasm.ts" name="Session" />
+
+### `Embedder` [#cls-embedder]
+
+Reusable pure-Wasm embedding session backed by a generation-tagged `std.hot` handle. Call close (or use `using`) to release memory deterministically.
+
+<auto-type-table path="../../../../../../../sdk/ts/wasm.ts" name="Embedder" />
+
+### `Reranker` [#cls-reranker]
+
+Reusable pure-Wasm cross-encoder reranker backed by a generation-tagged `std.hot` handle. Call close (or use `using`) to release memory deterministically.
+
+<auto-type-table path="../../../../../../../sdk/ts/wasm.ts" name="Reranker" />
+
+## Interfaces
+
+### `BundleMeta` [#iface-bundlemeta]
+
+Metadata JSON header stored uncompressed in `.bonnx` section `kind = 1`.
+
+<auto-type-table path="../../../../../../../sdk/ts/wasm.ts" name="BundleMeta" />
+
+### `OpsetInfo` [#iface-opsetinfo]
+
+ONNX opset domain/version entry returned by ModelInspectInfo.
+
+<auto-type-table path="../../../../../../../sdk/ts/wasm.ts" name="OpsetInfo" />
+
+### `ModelInspectInfo` [#iface-modelinspectinfo]
+
+Structural summary returned by `bonnx_inspect_json`.
+
+<auto-type-table path="../../../../../../../sdk/ts/wasm.ts" name="ModelInspectInfo" />
+
+### `ModelCheckResult` [#iface-modelcheckresult]
+
+Validation report returned by `bonnx_check_json`.
+
+<auto-type-table path="../../../../../../../sdk/ts/wasm.ts" name="ModelCheckResult" />
+
+### `TopKHit` [#iface-topkhit]
+
+Single ranked result from cosine similarity top-K search.
+
+<auto-type-table path="../../../../../../../sdk/ts/wasm.ts" name="TopKHit" />
+
+### `ExternalWeights` [#iface-externalweights]
+
+External weight blob paired with an ONNX graph that references it.
+
+<auto-type-table path="../../../../../../../sdk/ts/wasm.ts" name="ExternalWeights" />
+
+### `WasmExports` [#iface-wasmexports]
+
+Typed raw export table for `bonnx.wasm` / `bonnx.wasm`.
+
+<auto-type-table path="../../../../../../../sdk/ts/wasm.ts" name="WasmExports" />
+
+### `TensorInput` [#iface-tensorinput]
+
+Input tensor accepted by Session.run; `dtype` is inferred from data when omitted.
+
+<auto-type-table path="../../../../../../../sdk/ts/wasm.ts" name="TensorInput" />
+
+### `TensorInfo` [#iface-tensorinfo]
+
+Declared graph input or output metadata following ONNX `ValueInfoProto` (`-1` marks a dynamic dimension).
+
+<auto-type-table path="../../../../../../../sdk/ts/wasm.ts" name="TensorInfo" />
+
+### `ModelMetadata` [#iface-modelmetadata]
+
+ONNX `ModelProto` metadata exposed on an open Session.
+
+<auto-type-table path="../../../../../../../sdk/ts/wasm.ts" name="ModelMetadata" />
+
+### `SessionOptions` [#iface-sessionoptions]
+
+Options controlling session execution mode.
+
+<auto-type-table path="../../../../../../../sdk/ts/wasm.ts" name="SessionOptions" />
+
+### `RunOptions` [#iface-runoptions]
+
+Per-call inference options for Session.run.
+
+<auto-type-table path="../../../../../../../sdk/ts/wasm.ts" name="RunOptions" />
+
+## Functions
+
+### `isBonnxErrorCode` [#fn-isbonnxerrorcode]
+
+<ApiFunction name="isBonnxErrorCode" badge="func">
+
+```ts
+export function isBonnxErrorCode(code: number): code is BonnxErrorCode;
+```
+
+Type guard checking whether a numeric return value is a known BonnxErrorCode.
+
+<div>
+<ApiParam name="code" type={"number"}>- Numeric value returned by an ABI call.</ApiParam>
+</div>
+
+<ApiReturn type={"code is BonnxErrorCode"} />
+</ApiFunction>
+
+### `normalizeExternalWeights` [#fn-normalizeexternalweights]
+
+<ApiFunction name="normalizeExternalWeights" badge="func">
+
+```ts
+export function normalizeExternalWeights(input?: ExternalWeightsInput | undefined): ExternalWeights[];
+```
+
+<div>
+<ApiParam name="input" type={"ExternalWeightsInput | undefined"} />
+</div>
+
+<ApiReturn type={"ExternalWeights[]"} />
+</ApiFunction>
+
+### `encodeExternalPack` [#fn-encodeexternalpack]
+
+<ApiFunction name="encodeExternalPack" badge="func">
+
+```ts
+export function encodeExternalPack(blobs: ExternalWeightsInput): Uint8Array;
+```
+
+Encode multiple external `.onnx_data` shards into one ABI pack buffer.
+
+<div>
+<ApiParam name="blobs" type={"ExternalWeightsInput"} />
+</div>
+
+<ApiReturn type={"Uint8Array"} />
+</ApiFunction>
+
+### `encodeNameList` [#fn-encodenamelist]
+
+<ApiFunction name="encodeNameList" badge="func">
+
+```ts
+export function encodeNameList(names?: readonly string[] | undefined): Uint8Array;
+```
+
+Encode a list of UTF-8 tensor names into the `bonnx_session_run_outputs` wire format.
+
+<div>
+<ApiParam name="names" type={"readonly string[] | undefined"} />
+</div>
+
+<ApiReturn type={"Uint8Array"} />
+</ApiFunction>
+
+### `encodeTensorPack` [#fn-encodetensorpack]
+
+<ApiFunction name="encodeTensorPack" badge="func">
+
+```ts
+export function encodeTensorPack(tensors: Readonly<Record<string, TensorInput>>): Uint8Array;
+```
+
+Encode a named tensor map into the little-endian `bonnx_session_run` wire format.
+
+<div>
+<ApiParam name="tensors" type={"Readonly<Record<string, TensorInput>>"} />
+</div>
+
+<ApiReturn type={"Uint8Array"} />
+</ApiFunction>
+
+### `decodeTensorPack` [#fn-decodetensorpack]
+
+<ApiFunction name="decodeTensorPack" badge="func">
+
+```ts
+export function decodeTensorPack(bytes: Uint8Array): Record<string, Tensor>;
+```
+
+Decode a little-endian tensor-pack buffer returned by `bonnx_session_read_output`.
+
+<div>
+<ApiParam name="bytes" type={"Uint8Array"} />
+</div>
+
+<ApiReturn type={"Record<string, Tensor>"} />
+</ApiFunction>
+
+### `encodeValuePack` [#fn-encodevaluepack]
+
+<ApiFunction name="encodeValuePack" badge="func">
+
+```ts
+export function encodeValuePack(values: Readonly<Record<string, BonnxValue>>): Uint8Array;
+```
+
+Encode a named `BonnxValue` map into the recursive `bonnx_session_run_values` wire format.
+
+<div>
+<ApiParam name="values" type={"Readonly<Record<string, BonnxValue>>"} />
+</div>
+
+<ApiReturn type={"Uint8Array"} />
+</ApiFunction>
+
+### `decodeValuePack` [#fn-decodevaluepack]
+
+<ApiFunction name="decodeValuePack" badge="func">
+
+```ts
+export function decodeValuePack(bytes: Uint8Array): Record<string, BonnxValue>;
+```
+
+Decode a recursive `value_pack` buffer returned by `bonnx_session_run_values`.
+
+<div>
+<ApiParam name="bytes" type={"Uint8Array"} />
+</div>
+
+<ApiReturn type={"Record<string, BonnxValue>"} />
+</ApiFunction>
+
+### `instantiateBonnxWasm` [#fn-instantiatebonnxwasm]
+
+<ApiFunction name="instantiateBonnxWasm" badge="func">
+
+```ts
+export function instantiateBonnxWasm(source: WasmSource): Promise<WasmExports>;
+```
+
+Instantiate a zero-import `bonnx` WebAssembly module from bytes, a precompiled `WebAssembly.Module`, a `Response`, or a URL (using streaming compilation when available). Calls `__wasm_call_ctors` when present.
+
+<div>
+<ApiParam name="source" type={"WasmSource"}>- Wasm binary bytes, `WebAssembly.Module`, `Response`, or URL.</ApiParam>
+</div>
+
+<ApiReturn type={"Promise<WasmExports>"} />
+</ApiFunction>
+
+### `allocAndCopy` [#fn-allocandcopy]
+
+<ApiFunction name="allocAndCopy" badge="func">
+
+```ts
+export function allocAndCopy(e: WasmExports, data: Uint8Array): number;
+```
+
+<div>
+<ApiParam name="e" type={"WasmExports"} />
+<ApiParam name="data" type={"Uint8Array"} />
+</div>
+
+<ApiReturn type={"number"} />
+</ApiFunction>
+
+### `packTexts` [#fn-packtexts]
+
+<ApiFunction name="packTexts" badge="func">
+
+```ts
+export function packTexts(texts: readonly string[]): { blob: Uint8Array; lengths: Uint32Array<ArrayBufferLike>; };
+```
+
+<div>
+<ApiParam name="texts" type={"readonly string[]"} />
+</div>
+
+<ApiReturn type={"{ blob: Uint8Array; lengths: Uint32Array<ArrayBufferLike>; }"} />
+</ApiFunction>
+
+## Type aliases
+
+### `BonnxErrorCode` [#type-bonnxerrorcode]
+
+Literal union of known negative `bonnx_lib` error codes.
+
+```ts
+export type BonnxErrorCode = (typeof ERROR_CODES)[keyof typeof ERROR_CODES];
+```
+
+### `BundleKind` [#type-bundlekind]
+
+Model kind stored inside a `.bonnx` bundle's metadata JSON.
+
+```ts
+export type BundleKind = "embed" | "rerank" | (string & {});
+```
+
+### `ModelInput` [#type-modelinput]
+
+Model source accepted by `embedder()` / `reranker()` / `open()`: either a self-contained `.bonnx` bundle, or separate ONNX model and `tokenizer.json` bytes (with optional external weight blob).
+
+```ts
+export type ModelInput =
+  | Uint8Array
+  | {
+      /** Raw ONNX model bytes (plain, `.gz`, or `.zst`). */
+      readonly model: Uint8Array;
+      /** Raw UTF-8 bytes of `tokenizer.json`. */
+      readonly tokenizer: Uint8Array;
+      /** Optional external weight blob referenced by `model`. */
+      readonly external?: ExternalWeights;
+    };
+```
+
+### `WasmSource` [#type-wasmsource]
+
+Accepted input types for loading a zero-import `bonnx` WebAssembly module. Passing a `Response`, `URL`, or URL string uses `WebAssembly.instantiateStreaming` when supported so browsers compile Wasm concurrently while downloading.
+
+```ts
+export type WasmSource = BufferSource | WebAssembly.Module | Response | URL | string;
+```
+
+### `TensorDType` [#type-tensordtype]
+
+```ts
+export type TensorDType = keyof typeof DTYPE_CODES;
+```
+
+### `TensorArray` [#type-tensorarray]
+
+```ts
+export type TensorArray =
+  | Float32Array
+  | Float64Array
+  | BigInt64Array
+  | BigUint64Array
+  | Int32Array
+  | Uint32Array
+  | Int16Array
+  | Uint16Array
+  | Int8Array
+  | Uint8Array;
+```
+
+### `TensorData` [#type-tensordata]
+
+```ts
+export type TensorData = TensorArray | readonly string[];
+```
+
+### `ValueKind` [#type-valuekind]
+
+ONNX `TypeProto` value category reported by `ValueInfo`.
+
+```ts
+export type ValueKind =
+  | "tensor"
+  | "sequence"
+  | "map"
+  | "optional"
+  | "sparse_tensor"
+  | "opaque"
+  | "unknown";
+```
+
+### `ValueInfo` [#type-valueinfo]
+
+ONNX-spec alias for TensorInfo.
+
+```ts
+export type ValueInfo = TensorInfo;
+```
+
+### `ExternalWeightsInput` [#type-externalweightsinput]
+
+External weight shard(s) accepted by Bonnx.open / `Session.open`.
+
+```ts
+export type ExternalWeightsInput =
+  | ExternalWeights
+  | readonly ExternalWeights[]
+  | Readonly<Record<string, Uint8Array>>;
+```
+
+### `RawModelInput` [#type-rawmodelinput]
+
+Input source accepted by Bonnx.open / `Session.open`.
+
+```ts
+export type RawModelInput =
+  | Uint8Array
+  | { readonly model: Uint8Array; readonly external?: ExternalWeightsInput };
+```
+
+### `BonnxValue` [#type-bonnxvalue]
+
+Tagged value supporting dense tensors, string tensors, sequences, optionals, and maps.
+
+```ts
+export type BonnxValue =
+  | Tensor
+  | { readonly kind: "tensor"; readonly value: Tensor }
+  | { readonly kind: "strings"; readonly shape: readonly number[]; readonly data: readonly Uint8Array[] }
+  | { readonly kind: "sequence"; readonly items: readonly BonnxValue[] }
+  | { readonly kind: "optional"; readonly value: BonnxValue | null }
+  | { readonly kind: "map"; readonly entries: readonly (readonly [BonnxValue, BonnxValue])[] };
+```

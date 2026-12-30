@@ -1,0 +1,708 @@
+namespace bonnx_model
+
+priv fn decode_dim(data: [u8], mut r: proto.Reader) -> Dim fails { proto.Error } {
+    let d = Dim {}
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => d.value = .Some(r.int64(data, f)?),
+            2 => d.param = .Some(r.string(data, f)?),
+            3 => d.denotation = .Some(r.string(data, f)?),
+            _ => (),
+        }
+    }
+    d
+}
+
+priv fn decode_shape(data: [u8], mut r: proto.Reader) -> TensorShape fails { proto.Error } {
+    let s = TensorShape { present: true }
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => {
+                let sub: proto.Reader = r.child(data, f)?
+                s.dims.push(decode_dim(data, mut sub)?)
+            },
+            3 => s.unknown_rank = r.bool(data, f)?,
+            _ => (),
+        }
+    }
+    s
+}
+
+priv fn decode_tensor_type(data: [u8], mut r: proto.Reader) -> TensorType fails { proto.Error } {
+    let t = TensorType { shape: TensorShape { present: false } }
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => t.elem_type = r.int32(data, f)?,
+            2 => {
+                let sub: proto.Reader = r.child(data, f)?
+                t.shape = decode_shape(data, mut sub)?
+            },
+            _ => (),
+        }
+    }
+    t
+}
+
+priv fn decode_type_proto(data: [u8], mut r: proto.Reader) -> TypeProto fails { proto.Error } {
+    let t = TypeProto { kind: .Unknown, denotation: "" }
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => {
+                let sub: proto.Reader = r.child(data, f)?
+                let tt = decode_tensor_type(data, mut sub)?
+                t.kind = .Tensor { elem_type: tt.elem_type, shape: tt.shape }
+            },
+            4 => {
+                let sub: proto.Reader = r.child(data, f)?
+                let elem = decode_type_proto(data, mut sub)?
+                t.kind = .Sequence { elem: Box.new(move elem) }
+            },
+            5 => {
+                let sub: proto.Reader = r.child(data, f)?
+                let key_type = 0i32
+                let value: TypeProto = TypeProto { kind: .Unknown, denotation: "" }
+                while sub.next(data)? is .Some(sf) {
+                    match sf.number() {
+                        1 => key_type = sub.int32(data, sf)?,
+                        2 => {
+                            let vsub: proto.Reader = sub.child(data, sf)?
+                            value = decode_type_proto(data, mut vsub)?
+                        },
+                        _ => (),
+                    }
+                }
+                t.kind = .Map { key_type, value: Box.new(move value) }
+            },
+            6 => t.denotation = r.string(data, f)?,
+            7 => {
+                let sub: proto.Reader = r.child(data, f)?
+                let domain = ""
+                let name = ""
+                while sub.next(data)? is .Some(sf) {
+                    match sf.number() {
+                        1 => domain = sub.string(data, sf)?,
+                        2 => name = sub.string(data, sf)?,
+                        _ => (),
+                    }
+                }
+                t.kind = .Opaque { domain, name }
+            },
+            8 => {
+                let sub: proto.Reader = r.child(data, f)?
+                let tt = decode_tensor_type(data, mut sub)?
+                t.kind = .SparseTensor { elem_type: tt.elem_type, shape: tt.shape }
+            },
+            9 => {
+                let sub: proto.Reader = r.child(data, f)?
+                let elem = decode_type_proto(data, mut sub)?
+                t.kind = .Optional { elem: Box.new(move elem) }
+            },
+            _ => (),
+        }
+    }
+    t
+}
+
+priv fn decode_value_info(data: [u8], mut r: proto.Reader) -> ValueInfo fails { proto.Error } {
+    let v = ValueInfo {}
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => v.name = r.string(data, f)?,
+            2 => {
+                let sub: proto.Reader = r.child(data, f)?
+                let parsed = decode_type_proto(data, mut sub)?
+                v.type_proto = .Some(parsed.clone())
+                match parsed.kind {
+                    .Tensor { elem_type, shape } => {
+                        v.elem_type = .Some(elem_type)
+                        v.shape = shape
+                    },
+                    _ => (),
+                }
+            },
+            3 => v.doc_string = r.string(data, f)?,
+            4 => {
+                let sub: proto.Reader = r.child(data, f)?
+                v.metadata_props.push(decode_string_entry(data, mut sub)?)
+            },
+            _ => (),
+        }
+    }
+    v
+}
+
+priv fn decode_string_entry(data: [u8], mut r: proto.Reader) -> StringEntry fails { proto.Error } {
+    let e = StringEntry {}
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => e.key = r.string(data, f)?,
+            2 => e.value = r.string(data, f)?,
+            _ => (),
+        }
+    }
+    e
+}
+
+priv fn decode_opset(data: [u8], mut r: proto.Reader) -> OpsetImport fails { proto.Error } {
+    let o = OpsetImport {}
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => o.domain = r.string(data, f)?,
+            2 => o.version = r.int64(data, f)?,
+            _ => (),
+        }
+    }
+    o
+}
+
+priv fn decode_segment(data: [u8], mut r: proto.Reader) -> TensorSegment fails { proto.Error } {
+    let s = TensorSegment {}
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => s.begin = r.int64(data, f)?,
+            2 => s.end = r.int64(data, f)?,
+            _ => (),
+        }
+    }
+    s
+}
+
+pub fn Tensor.decode(data: [u8], mut r: proto.Reader) -> Tensor fails { proto.Error } {
+    let t = Tensor {}
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => r.read_repeated_int64(data, f, mut t.dims)?,
+            2 => t.data_type = r.int32(data, f)?,
+            3 => {
+                let sub: proto.Reader = r.child(data, f)?
+                t.segment = .Some(decode_segment(data, mut sub)?)
+            },
+            4 => r.read_repeated_float(data, f, mut t.float_data)?,
+            5 => r.read_repeated_int32(data, f, mut t.int32_data)?,
+            6 => t.string_data.push(r.bytes(data, f)?),
+            7 => r.read_repeated_int64(data, f, mut t.int64_data)?,
+            8 => t.name = r.string(data, f)?,
+            9 => t.raw_data = r.bytes(data, f)?,
+            10 => r.read_repeated_double(data, f, mut t.double_data)?,
+            11 => r.read_repeated_uint64(data, f, mut t.uint64_data)?,
+            12 => t.doc_string = r.string(data, f)?,
+            13 => {
+                let sub: proto.Reader = r.child(data, f)?
+                t.external_data.push(decode_string_entry(data, mut sub)?)
+            },
+            14 => t.data_location = r.enum_i32(data, f)?,
+            16 => {
+                let sub: proto.Reader = r.child(data, f)?
+                t.metadata_props.push(decode_string_entry(data, mut sub)?)
+            },
+            _ => (),
+        }
+    }
+    t
+}
+
+priv fn decode_sparse_tensor(data: [u8], mut r: proto.Reader) -> SparseTensor fails { proto.Error } {
+    let s = SparseTensor {}
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => {
+                let sub: proto.Reader = r.child(data, f)?
+                s.values = .Some(Tensor.decode(data, mut sub)?)
+            },
+            2 => {
+                let sub: proto.Reader = r.child(data, f)?
+                s.indices = .Some(Tensor.decode(data, mut sub)?)
+            },
+            3 => r.read_repeated_int64(data, f, mut s.dims)?,
+            _ => (),
+        }
+    }
+    s
+}
+
+priv fn decode_tensor_annotation(data: [u8], mut r: proto.Reader) -> TensorAnnotation fails { proto.Error } {
+    let a = TensorAnnotation {}
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => a.tensor_name = r.string(data, f)?,
+            2 => {
+                let sub: proto.Reader = r.child(data, f)?
+                a.quant_parameter_tensor_names.push(decode_string_entry(data, mut sub)?)
+            },
+            _ => (),
+        }
+    }
+    a
+}
+
+pub fn Attribute.decode(data: [u8], mut r: proto.Reader) -> Attribute fails { proto.Error } {
+    let a = Attribute {}
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => a.name = r.string(data, f)?,
+            2 => a.f = .Some(r.float(data, f)?),
+            3 => a.i = .Some(r.int64(data, f)?),
+            4 => a.s = .Some(r.bytes(data, f)?),
+            5 => {
+                let sub: proto.Reader = r.child(data, f)?
+                a.tensor = .Some(Tensor.decode(data, mut sub)?)
+            },
+            6 => {
+                let sub: proto.Reader = r.child(data, f)?
+                a.graph = .Some(Box.new(Graph.decode(data, mut sub)?))
+            },
+            7 => r.read_repeated_float(data, f, mut a.floats)?,
+            8 => r.read_repeated_int64(data, f, mut a.ints)?,
+            9 => a.strings.push(r.bytes(data, f)?),
+            10 => {
+                let sub: proto.Reader = r.child(data, f)?
+                a.tensors.push(Tensor.decode(data, mut sub)?)
+            },
+            11 => {
+                let sub: proto.Reader = r.child(data, f)?
+                a.graphs.push(Box.new(Graph.decode(data, mut sub)?))
+            },
+            13 => a.doc_string = r.string(data, f)?,
+            14 => {
+                let sub: proto.Reader = r.child(data, f)?
+                a.type_proto = .Some(decode_type_proto(data, mut sub)?)
+            },
+            15 => {
+                let sub: proto.Reader = r.child(data, f)?
+                a.type_protos.push(decode_type_proto(data, mut sub)?)
+            },
+            20 => a.attr_type = r.enum_i32(data, f)?,
+            21 => a.ref_attr_name = r.string(data, f)?,
+            22 => {
+                let sub: proto.Reader = r.child(data, f)?
+                a.sparse_tensor = .Some(decode_sparse_tensor(data, mut sub)?)
+            },
+            23 => {
+                let sub: proto.Reader = r.child(data, f)?
+                a.sparse_tensors.push(decode_sparse_tensor(data, mut sub)?)
+            },
+            _ => (),
+        }
+    }
+    a
+}
+
+priv fn decode_int_int_entry(data: [u8], mut r: proto.Reader) -> IntIntEntry fails { proto.Error } {
+    let e = IntIntEntry {}
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => e.key = r.int64(data, f)?,
+            2 => r.read_repeated_int64(data, f, mut e.value)?,
+            _ => (),
+        }
+    }
+    e
+}
+
+priv fn decode_simple_sharded_dim(data: [u8], mut r: proto.Reader) -> SimpleShardedDim fails { proto.Error } {
+    let d = SimpleShardedDim {}
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => d.dim_value = .Some(r.int64(data, f)?),
+            2 => d.dim_param = .Some(r.string(data, f)?),
+            3 => d.num_shards = r.int64(data, f)?,
+            _ => (),
+        }
+    }
+    d
+}
+
+priv fn decode_sharded_dim(data: [u8], mut r: proto.Reader) -> ShardedDim fails { proto.Error } {
+    let d = ShardedDim {}
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => d.axis = r.int64(data, f)?,
+            2 => {
+                let sub: proto.Reader = r.child(data, f)?
+                d.simple_sharding.push(decode_simple_sharded_dim(data, mut sub)?)
+            },
+            _ => (),
+        }
+    }
+    d
+}
+
+priv fn decode_sharding_spec(data: [u8], mut r: proto.Reader) -> ShardingSpec fails { proto.Error } {
+    let s = ShardingSpec {}
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => s.tensor_name = r.string(data, f)?,
+            2 => r.read_repeated_int64(data, f, mut s.devices)?,
+            3 => {
+                let sub: proto.Reader = r.child(data, f)?
+                s.index_to_device_group_map.push(decode_int_int_entry(data, mut sub)?)
+            },
+            4 => {
+                let sub: proto.Reader = r.child(data, f)?
+                s.sharded_dims.push(decode_sharded_dim(data, mut sub)?)
+            },
+            _ => (),
+        }
+    }
+    s
+}
+
+priv fn decode_node_device_configuration(
+    data: [u8],
+    mut r: proto.Reader,
+) -> NodeDeviceConfiguration fails { proto.Error } {
+    let c = NodeDeviceConfiguration {}
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => c.configuration_id = r.string(data, f)?,
+            2 => {
+                let sub: proto.Reader = r.child(data, f)?
+                c.sharding_spec.push(decode_sharding_spec(data, mut sub)?)
+            },
+            3 => c.pipeline_stage = r.int32(data, f)?,
+            _ => (),
+        }
+    }
+    c
+}
+
+pub fn Node.decode(data: [u8], mut r: proto.Reader) -> Node fails { proto.Error } {
+    let n = Node {}
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => n.inputs.push(r.string(data, f)?),
+            2 => n.outputs.push(r.string(data, f)?),
+            3 => n.name = r.string(data, f)?,
+            4 => n.op_type = r.string(data, f)?,
+            5 => {
+                let sub: proto.Reader = r.child(data, f)?
+                n.attributes.push(Attribute.decode(data, mut sub)?)
+            },
+            6 => n.doc_string = r.string(data, f)?,
+            7 => n.domain = r.string(data, f)?,
+            8 => n.overload = r.string(data, f)?,
+            9 => {
+                let sub: proto.Reader = r.child(data, f)?
+                n.metadata_props.push(decode_string_entry(data, mut sub)?)
+            },
+            10 => {
+                let sub: proto.Reader = r.child(data, f)?
+                n.device_configurations.push(decode_node_device_configuration(data, mut sub)?)
+            },
+            _ => (),
+        }
+    }
+    n
+}
+
+pub fn Graph.decode(data: [u8], mut r: proto.Reader) -> Graph fails { proto.Error } {
+    let g = Graph {}
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => {
+                let sub: proto.Reader = r.child(data, f)?
+                g.nodes.push(Node.decode(data, mut sub)?)
+            },
+            2 => g.name = r.string(data, f)?,
+            5 => {
+                let sub: proto.Reader = r.child(data, f)?
+                g.initializers.push(Tensor.decode(data, mut sub)?)
+            },
+            10 => g.doc_string = r.string(data, f)?,
+            11 => {
+                let sub: proto.Reader = r.child(data, f)?
+                g.inputs.push(decode_value_info(data, mut sub)?)
+            },
+            12 => {
+                let sub: proto.Reader = r.child(data, f)?
+                g.outputs.push(decode_value_info(data, mut sub)?)
+            },
+            13 => {
+                let sub: proto.Reader = r.child(data, f)?
+                g.value_info.push(decode_value_info(data, mut sub)?)
+            },
+            14 => {
+                let sub: proto.Reader = r.child(data, f)?
+                g.quantization_annotations.push(decode_tensor_annotation(data, mut sub)?)
+            },
+            15 => {
+                let sub: proto.Reader = r.child(data, f)?
+                g.sparse_initializers.push(decode_sparse_tensor(data, mut sub)?)
+            },
+            16 => {
+                let sub: proto.Reader = r.child(data, f)?
+                g.metadata_props.push(decode_string_entry(data, mut sub)?)
+            },
+            _ => (),
+        }
+    }
+    g
+}
+
+pub fn Function.decode(data: [u8], mut r: proto.Reader) -> Function fails { proto.Error } {
+    let fnp = Function {}
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => fnp.name = r.string(data, f)?,
+            4 => fnp.inputs.push(r.string(data, f)?),
+            5 => fnp.outputs.push(r.string(data, f)?),
+            6 => fnp.attributes.push(r.string(data, f)?),
+            7 => {
+                let sub: proto.Reader = r.child(data, f)?
+                fnp.nodes.push(Node.decode(data, mut sub)?)
+            },
+            8 => fnp.doc_string = r.string(data, f)?,
+            9 => {
+                let sub: proto.Reader = r.child(data, f)?
+                fnp.opsets.push(decode_opset(data, mut sub)?)
+            },
+            10 => fnp.domain = r.string(data, f)?,
+            11 => {
+                let sub: proto.Reader = r.child(data, f)?
+                fnp.attribute_protos.push(Attribute.decode(data, mut sub)?)
+            },
+            12 => {
+                let sub: proto.Reader = r.child(data, f)?
+                fnp.value_info.push(decode_value_info(data, mut sub)?)
+            },
+            13 => fnp.overload = r.string(data, f)?,
+            14 => {
+                let sub: proto.Reader = r.child(data, f)?
+                fnp.metadata_props.push(decode_string_entry(data, mut sub)?)
+            },
+            _ => (),
+        }
+    }
+    fnp
+}
+
+priv fn decode_training_info(data: [u8], mut r: proto.Reader) -> TrainingInfo fails { proto.Error } {
+    let t = TrainingInfo {}
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => {
+                let sub: proto.Reader = r.child(data, f)?
+                t.initialization = .Some(Box.new(Graph.decode(data, mut sub)?))
+            },
+            2 => {
+                let sub: proto.Reader = r.child(data, f)?
+                t.algorithm = .Some(Box.new(Graph.decode(data, mut sub)?))
+            },
+            3 => {
+                let sub: proto.Reader = r.child(data, f)?
+                t.initialization_binding.push(decode_string_entry(data, mut sub)?)
+            },
+            4 => {
+                let sub: proto.Reader = r.child(data, f)?
+                t.update_binding.push(decode_string_entry(data, mut sub)?)
+            },
+            _ => (),
+        }
+    }
+    t
+}
+
+priv fn decode_device_configuration(data: [u8], mut r: proto.Reader) -> DeviceConfiguration fails { proto.Error } {
+    let d = DeviceConfiguration {}
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => d.name = r.string(data, f)?,
+            2 => d.num_devices = r.int32(data, f)?,
+            3 => d.devices.push(r.string(data, f)?),
+            _ => (),
+        }
+    }
+    d
+}
+
+/// Decompress a gzip- or zstd-compressed ONNX model payload if it carries a
+/// known compression magic; otherwise return the input bytes unchanged.
+pub fn decompress_model_bytes(data: [u8]) -> Vec<u8> fails { Error } {
+    if data.len() >= 2u64 && data[0] == 0x1fu8 && data[1] == 0x8bu8 {
+        return try {
+            std.compress.gzip.decompress(data, MAX_DECOMPRESSED_MODEL_BYTES)?
+        } catch {
+            e => fail Error.DecompressFailed { what: std.text.show(e) }
+        }
+    }
+    if data.len() >= 4u64 && std.bytes.load_u32_le(data, 0u64) == 0xfd2fb528u32 {
+        return try {
+            std.compress.zstd.decompress(data, MAX_DECOMPRESSED_MODEL_BYTES)?
+        } catch {
+            e => fail Error.DecompressFailed { what: std.text.show(e) }
+        }
+    }
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    for b in data { out.push(b) }
+    out
+}
+
+pub const MAX_DECOMPRESSED_MODEL_BYTES: u64 = 2_147_483_648u64
+
+/// Decode a binary ONNX ModelProto, transparently accepting gzip or zstd
+/// compressed payloads. Limits scale to the input size rather than the proto
+/// default 4 MiB so real models load without special cases.
+pub fn Model.decode(data: [u8]) -> Model fails { proto.Error, Error } {
+    if is_compressed_model_bytes(data) {
+        let payload = decompress_model_bytes(data)?
+        return decode_raw(payload)?
+    }
+    decode_raw(data)?
+}
+
+pub fn is_compressed_model_bytes(data: [u8]) -> bool {
+    (data.len() >= 2u64 && data[0] == 0x1fu8 && data[1] == 0x8bu8)
+        || (data.len() >= 4u64 && std.bytes.load_u32_le(data, 0u64) == 0xfd2fb528u32)
+}
+
+priv fn decode_raw(data: [u8]) -> Model fails { proto.Error, Error } {
+    let opts = proto.Options {
+        max_message_bytes: data.len(),
+        max_unknown_bytes: 0u64,
+        discard_unknown: true,
+    }
+    let r: proto.Reader = proto.Reader.new(data, opts)?
+    let m = Model {}
+    let has_graph = false
+    while r.next(data)? is .Some(f) {
+        match f.number() {
+            1 => m.ir_version = r.int64(data, f)?,
+            2 => m.producer_name = r.string(data, f)?,
+            3 => m.producer_version = r.string(data, f)?,
+            4 => m.domain = r.string(data, f)?,
+            5 => m.model_version = r.int64(data, f)?,
+            6 => m.doc_string = r.string(data, f)?,
+            7 => {
+                let sub: proto.Reader = r.child(data, f)?
+                m.graph = Graph.decode(data, mut sub)?
+                has_graph = true
+            },
+            8 => {
+                let sub: proto.Reader = r.child(data, f)?
+                m.opsets.push(decode_opset(data, mut sub)?)
+            },
+            14 => {
+                let sub: proto.Reader = r.child(data, f)?
+                m.metadata.push(decode_string_entry(data, mut sub)?)
+            },
+            20 => {
+                let sub: proto.Reader = r.child(data, f)?
+                m.training_info.push(decode_training_info(data, mut sub)?)
+            },
+            25 => {
+                let sub: proto.Reader = r.child(data, f)?
+                m.functions.push(Function.decode(data, mut sub)?)
+            },
+            26 => {
+                let sub: proto.Reader = r.child(data, f)?
+                m.configurations.push(decode_device_configuration(data, mut sub)?)
+            },
+            _ => (),
+        }
+    }
+    if !has_graph { fail Error.MissingGraph }
+    m
+}
+
+pub fn Model.opset_version(m: Model, domain: str) -> Option<i64> {
+    for o in m.opsets {
+        if o.domain == domain { return .Some(o.version) }
+    }
+    .None
+}
+
+pub fn Model.initializer(m: Model, name: str) -> Option<Tensor> {
+    for t in m.graph.initializers {
+        if t.name == name { return Option.Some(t.clone()) }
+    }
+    Option.None
+}
+
+pub fn Model.function(m: Model, domain: str, name: str) -> Option<Function> {
+    for f in m.functions {
+        if f.domain == domain && f.name == name { return Option.Some(f.clone()) }
+    }
+    Option.None
+}
+
+/// Sorted unique operator types used by the graph.
+pub fn Graph.ops(g: Graph) -> Vec<str> {
+    let names: Vec<str> = Vec.new<str>()
+    for node in g.nodes {
+        let seen = false
+        for existing in names {
+            if existing == node.op_type { seen = true }
+        }
+        if !seen { names.push(node.op_type.clone()) }
+    }
+    names.sort()
+    names
+}
+
+pub fn Graph.node_count(g: Graph, op_type: str) -> u64 {
+    let n: u64 = 0
+    for node in g.nodes {
+        if node.op_type == op_type { n += 1 }
+    }
+    n
+}
+
+pub fn ValueInfo.shape_string(v: ValueInfo) -> str {
+    let out: str = "["
+    let first = true
+    for d in v.shape.dims {
+        if !first { out.push(",") }
+        first = false
+        if d.value is .Some(value) {
+            out.push(std.text.show(value))
+        } else if d.param is .Some(param) {
+            out.push(param)
+        } else {
+            out.push("?")
+        }
+    }
+    out.push("]")
+    out
+}
+
+pub fn TypeProto.kind_name(t: TypeProto) -> str {
+    match t.kind {
+        .Tensor { .. } => "tensor",
+        .Sequence { .. } => "sequence",
+        .Map { .. } => "map",
+        .Optional { .. } => "optional",
+        .SparseTensor { .. } => "sparse_tensor",
+        .Opaque { .. } => "opaque",
+        .Unknown => "unknown",
+    }
+}
+
+pub fn Model.summarize(m: Model) -> str {
+    let out: str = ""
+    out.push("ir_version=${m.ir_version} producer=${m.producer_name}")
+    if m.producer_version.len() > 0 { out.push(" ${m.producer_version}") }
+    out.push("\nopsets:")
+    for o in m.opsets {
+        let domain: str = if o.domain.len() == 0 { "ai.onnx" } else { o.domain.clone() }
+        out.push(" ${domain}:${o.version}")
+    }
+    out.push("\ninputs:")
+    for v in m.graph.inputs {
+        let ty: str = match v.elem_type { .Some(e) => std.text.show(e), .None => "?" }
+        out.push(" ${v.name}:${ty}${v.shape_string()}")
+    }
+    out.push("\noutputs:")
+    for v in m.graph.outputs {
+        let ty: str = match v.elem_type { .Some(e) => std.text.show(e), .None => "?" }
+        out.push(" ${v.name}:${ty}${v.shape_string()}")
+    }
+    let ops = m.graph.ops()
+    out.push("\nnodes=${m.graph.nodes.len()} initializers=${m.graph.initializers.len()} sparse_initializers=${m.graph.sparse_initializers.len()} functions=${m.functions.len()} ops=")
+    let first = true
+    for op in ops {
+        if !first { out.push(",") }
+        first = false
+        out.push(op)
+    }
+    out
+}

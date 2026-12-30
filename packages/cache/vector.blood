@@ -1,0 +1,50 @@
+namespace bonnx_cache
+
+/// Encode a dense f32 vector as cache bytes: u64 count followed by little-endian
+/// IEEE-754 f32 words.
+pub fn encode_f32_vector(values: [f32]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(values.len())
+    for v in values {
+        b.push_u32_le(std.f32.to_bits(v))
+    }
+    b.into_vec()
+}
+
+pub fn decode_f32_vector(bytes: [u8]) -> Option<Vec<f32>> {
+    if bytes.len() < 8u64 { return Option.None }
+    let count = std.bytes.load_u64_le(bytes, 0u64)
+    if count > (std.u64.MAX - 8u64) / 4u64 { return Option.None }
+    let need = 8u64 + count * 4u64
+    if bytes.len() < need { return Option.None }
+    let out: Vec<f32> = Vec.with_capacity(count)
+    for i in 0..count {
+        out.push(std.f32.from_bits(std.bytes.load_u32_le(bytes, 8u64 + i * 4u64)))
+    }
+    Option.Some(out)
+}
+
+/// Stable cache key for an embedding model/text pair. The tokenizer content is
+/// hashed so vocabulary changes invalidate previous cached vectors.
+pub fn embedding_cache_key(model_path: str, tokenizer_json: str, text: str) -> Vec<u8> {
+    let key = std.bytes.Bytes.new()
+    key.push_str("bonnx:embed:v1:")
+    let h = std.hash.Blake3.new()
+    h.update(std.bytes.of_str(tokenizer_json).view_of())
+    let digest: [u8; 32] = h.finish()
+    key.push_bytes(digest)
+    key.push_byte(0u8)
+    key.push_str(model_path)
+    key.push_byte(0u8)
+    key.push_str(text)
+    key.into_vec()
+}
+
+pub fn format_vector(values: [f32]) -> str {
+    let out: str = ""
+    for i in 0..values.len() {
+        if i > 0u64 { out.push(" ") }
+        out.push(std.text.show(values[i]))
+    }
+    out
+}

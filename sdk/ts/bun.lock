@@ -1,0 +1,17 @@
+{
+  "lockfileVersion": 2,
+  "configVersion": 1,
+  "workspaces": {
+    "": {
+      "name": "@ponraaj/bonnx-sdk",
+      "optionalDependencies": {
+        "wasmshake": "^0.10.4",
+      },
+    },
+  },
+  "packages": {
+    "acorn": ["acorn@8.19.2", "", { "bin": { "acorn": "bin/acorn" } }, "sha512-UlXz1bm+5jr58+6wbIbp2doUeFW8j+aQzLQjdP5o3jymYJ4GzQcYgqEKrMXG+4GSaQ3UB6pF6TmtxQwLmLq6gA=="],
+
+    "wasmshake": ["wasmshake@0.10.4", "", { "dependencies": { "acorn": "^8.14.0" }, "peerDependencies": { "esbuild": ">=0.20", "rolldown": ">=0.15", "rollup": ">=4", "vite": ">=5" }, "optionalPeers": ["esbuild", "rolldown", "rollup", "vite"], "bin": { "wasmshake": "cli.mjs" } }, "sha512-nZmZIbnNnICttvitaSeTRAq8yMdOwwQqeXvKAjL6NRWfBDKIqPzBRRtiRfaTguLCDRIrQi+jFM/b6E7iD/w6iQ=="],
+  }
+}

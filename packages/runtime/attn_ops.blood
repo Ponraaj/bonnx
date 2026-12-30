@@ -1,0 +1,209 @@
+namespace bonnx_runtime
+
+// ---------------------------------------------------------------------------
+// CausalConvWithState
+// ---------------------------------------------------------------------------
+
+pub fn causal_conv_with_state_tensor(
+    input: bonnx_core.Tensor,
+    weight: bonnx_core.Tensor,
+    bias: Option<view bonnx_core.Tensor>,
+    past_state: Option<view bonnx_core.Tensor>,
+    activation: str,
+    dilation: u64,
+) -> (bonnx_core.Tensor, bonnx_core.Tensor) fails { bonnx_engine.Error, bonnx_core.Error } {
+    if input.dtype() != bonnx_core.DType.F32 || weight.dtype() != bonnx_core.DType.F32 {
+        fail bonnx_engine.Error.UnsupportedDType { dtype: input.dtype().to_onnx() }
+    }
+    if activation != "none" && activation != "silu" && activation != "swish" {
+        fail bonnx_engine.Error.InvalidAttribute { name: "activation" }
+    }
+    let xd = input.shape.dims()
+    let wd = weight.shape.dims()
+    if xd.len() != 3u64 || wd.len() != 3u64 { fail bonnx_engine.Error.InvalidNode { what: "CausalConvWithState expects rank-3 input and weight" } }
+    if dilation == 0u64 { fail bonnx_engine.Error.InvalidNode { what: "CausalConvWithState dilation must be >= 1" } }
+    let batch = xd[0]; let channels = xd[1]; let length = xd[2]
+    let k = wd[2]
+    if k == 0u64 || wd[0] != channels || wd[1] != 1u64 {
+        fail bonnx_engine.Error.InvalidNode { what: "CausalConvWithState weight shape mismatch" }
+    }
+    let history = (k - 1u64) * dilation
+    if bias is .Some(b) && b.numel() != channels {
+        fail bonnx_engine.Error.InvalidNode { what: "CausalConvWithState bias shape mismatch" }
+    }
+    if past_state is .Some(p) {
+        let pd = p.shape.dims()
+        if pd.len() != 3u64 || pd[0] != batch || pd[1] != channels || pd[2] != history {
+            fail bonnx_engine.Error.InvalidNode { what: "CausalConvWithState past_state shape mismatch" }
+        }
+    }
+    let xv = input.f32_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f32 view" }
+    let wv = weight.f32_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f32 view" }
+    let bv: [f32] = if bias is .Some(b) {
+        b.f32_view() ?? fail bonnx_engine.Error.UnsupportedDType { dtype: b.dtype().to_onnx() }
+    } else { [] }
+    let has_bias = bias is .Some(_)
+    let pv: [f32] = if past_state is .Some(p) {
+        p.f32_view() ?? fail bonnx_engine.Error.UnsupportedDType { dtype: p.dtype().to_onnx() }
+    } else { [] }
+    let has_past = past_state is .Some(_)
+    // padded value at (b, c, idx), idx in 0..history+length
+    let y: Vec<f32> = Vec.with_capacity(batch * channels * length)
+    for b in 0..batch {
+        for c in 0..channels {
+            for t in 0..length {
+                let acc = if has_bias { bv[c] } else { 0.0f32 }
+                for kk in 0..k {
+                    let pidx = t + kk * dilation
+                    let pval: f32 = if pidx < history {
+                        if has_past { pv[(b * channels + c) * history + pidx] } else { 0.0f32 }
+                    } else {
+                        xv[(b * channels + c) * length + (pidx - history)]
+                    }
+                    acc += pval * wv[(c * 1u64) * k + kk]
+                }
+                let out_val = if activation == "silu" || activation == "swish" {
+                    acc * (1.0f32 / (1.0f32 + std.f32.exp(-acc)))
+                } else { acc }
+                y.push(out_val)
+            }
+        }
+    }
+    let present: Vec<f32> = Vec.with_capacity(batch * channels * history)
+    for b in 0..batch {
+        for c in 0..channels {
+            for h in 0..history {
+                let pidx = length + h
+                let pval: f32 = if pidx < history {
+                    if has_past { pv[(b * channels + c) * history + pidx] } else { 0.0f32 }
+                } else {
+                    xv[(b * channels + c) * length + (pidx - history)]
+                }
+                present.push(pval)
+            }
+        }
+    }
+    let y_t = bonnx_core.Tensor.f32(input.shape.clone(), y)?
+    let p_shape = bonnx_core.Shape.new([batch, channels, history])
+    let p_t = bonnx_core.Tensor.f32(p_shape, present)?
+    (y_t, p_t)
+}
+
+// ---------------------------------------------------------------------------
+// RotaryEmbedding
+// ---------------------------------------------------------------------------
+
+pub struct RotaryOptions {
+    pub interleaved: bool,
+    pub rotary_embedding_dim: u64,
+    pub num_heads: u64,
+}
+
+@inline
+priv fn rotary_cache_at(cache: bonnx_core.Tensor, batch: u64, seq: u64, half: u64, j: u64, pos_ids: Option<view bonnx_core.Tensor>, seq_len: u64) -> f32 fails { bonnx_engine.Error } {
+    let v = cache.f32_view() ?? fail bonnx_engine.Error.UnsupportedDType { dtype: cache.dtype().to_onnx() }
+    let dims = cache.shape.dims()
+    if pos_ids is .Some(pid) {
+        let pv = if pid.dtype() == bonnx_core.DType.I64 {
+            let p = pid.i64_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing i64 view" }
+            if p.len() == seq_len { p[seq] } else { p[batch * seq_len + seq] }
+        } else if pid.dtype() == bonnx_core.DType.I32 {
+            let p = pid.i32_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing i32 view" }
+            if p.len() == seq_len { p[seq].to_i64() } else { p[batch * seq_len + seq].to_i64() }
+        } else { fail bonnx_engine.Error.UnsupportedDType { dtype: pid.dtype().to_onnx() } }
+        v[pv.to_u64() * half + j]
+    } else if dims.len() == 3u64 {
+        v[(batch * seq_len + seq) * half + j]
+    } else {
+        v[seq * half + j]
+    }
+}
+
+pub fn rotary_embedding_tensor(
+    input: bonnx_core.Tensor,
+    cos_cache: bonnx_core.Tensor,
+    sin_cache: bonnx_core.Tensor,
+    position_ids: Option<view bonnx_core.Tensor>,
+    options: RotaryOptions,
+) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    if input.dtype() != bonnx_core.DType.F32 || cos_cache.dtype() != bonnx_core.DType.F32 || sin_cache.dtype() != bonnx_core.DType.F32 {
+        fail bonnx_engine.Error.UnsupportedDType { dtype: input.dtype().to_onnx() }
+    }
+    let dims = input.shape.dims()
+    let rank = dims.len()
+    if rank != 3u64 && rank != 4u64 { fail bonnx_engine.Error.InvalidNode { what: "RotaryEmbedding expects rank 3 or 4 input" } }
+    let batch = dims[0]
+    let seq_len: u64 = if rank == 4u64 { dims[2] } else { dims[1] }
+    let num_heads: u64 = if rank == 4u64 { dims[1] } else { options.num_heads }
+    if num_heads == 0u64 { fail bonnx_engine.Error.InvalidAttribute { name: "num_heads" } }
+    let head_size: u64 = if rank == 4u64 { dims[3] } else {
+        if dims[2] % num_heads != 0u64 { fail bonnx_engine.Error.InvalidNode { what: "RotaryEmbedding hidden size not divisible by num_heads" } }
+        dims[2] / num_heads
+    }
+    let rot_dim: u64 = if options.rotary_embedding_dim == 0u64 { head_size } else { options.rotary_embedding_dim }
+    if rot_dim == 0u64 || rot_dim > head_size || rot_dim % 2u64 != 0u64 {
+        fail bonnx_engine.Error.InvalidNode { what: "RotaryEmbedding rotary_embedding_dim invalid" }
+    }
+    let half = rot_dim / 2u64
+    let src = input.f32_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f32 view" }
+    let out: Vec<f32> = Vec.with_capacity(src.len())
+    // Iterate in logical [batch, seq, heads, head_size] order and map to the
+    // input's storage order (3D is [B,S,H*D], 4D is [B,H,S,D]).
+    for b in 0..batch {
+        for s in 0..seq_len {
+            for h in 0..num_heads {
+                for d in 0..head_size {
+                    let input_idx: u64 = if rank == 4u64 {
+                        ((b * num_heads + h) * seq_len + s) * head_size + d
+                    } else {
+                        ((b * seq_len + s) * num_heads + h) * head_size + d
+                    }
+                    let val = src[input_idx]
+                    if d >= rot_dim {
+                        out.push(val)
+                    } else {
+                        let pair_j = if options.interleaved { d / 2u64 } else if d < half { d } else { d - half }
+                        let cos_v = rotary_cache_at(cos_cache, b, s, half, pair_j, position_ids, seq_len)?
+                        let sin_v = rotary_cache_at(sin_cache, b, s, half, pair_j, position_ids, seq_len)?
+                        if options.interleaved {
+                            let other_d = if d % 2u64 == 0u64 { d + 1u64 } else { d - 1u64 }
+                            let other_idx = if rank == 4u64 {
+                                ((b * num_heads + h) * seq_len + s) * head_size + other_d
+                            } else {
+                                ((b * seq_len + s) * num_heads + h) * head_size + other_d
+                            }
+                            let other = src[other_idx]
+                            if d % 2u64 == 0u64 { out.push(cos_v * val - sin_v * other) }
+                            else { out.push(sin_v * other + cos_v * val) }
+                        } else {
+                            let other_d = if d < half { d + half } else { d - half }
+                            let other_idx = if rank == 4u64 {
+                                ((b * num_heads + h) * seq_len + s) * head_size + other_d
+                            } else {
+                                ((b * seq_len + s) * num_heads + h) * head_size + other_d
+                            }
+                            let other = src[other_idx]
+                            if d < half { out.push(cos_v * val - sin_v * other) }
+                            else { out.push(sin_v * other + cos_v * val) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // `out` was produced in [B,S,H,D] logical order; reshape to original layout.
+    if rank == 4u64 {
+        let res = Vec.with_capacity(out.len())
+        for b in 0..batch {
+            for h in 0..num_heads {
+                for s in 0..seq_len {
+                    for d in 0..head_size {
+                        res.push(out[((b * seq_len + s) * num_heads + h) * head_size + d])
+                    }
+                }
+            }
+        }
+        return bonnx_core.Tensor.f32(input.shape.clone(), res)?
+    }
+    bonnx_core.Tensor.f32(input.shape.clone(), out)?
+}

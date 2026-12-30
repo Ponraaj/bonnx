@@ -1,0 +1,568 @@
+namespace bonnx_model
+
+/// Remove graph nodes and initializers that do not contribute to any graph
+/// output. Node attributes (including nested control-flow graphs) are kept
+/// intact; sparse initializers are retained conservatively.
+pub fn Graph.prune_unused(move g: Graph) -> Graph {
+    let needed: Map<str, bool> = Map.new<str, bool>()
+    for output in g.outputs {
+        if output.name.len() > 0u64 { needed.insert(output.name.clone(), true) }
+    }
+    let keep: Vec<bool> = Vec.filled(g.nodes.len(), false)
+    let i = g.nodes.len()
+    while i > 0u64 {
+        i -= 1u64
+        let node = g.nodes[i]
+        let contributes = false
+        for output in node.outputs {
+            if output.len() > 0u64 && needed.contains_str(output) { contributes = true }
+        }
+        if contributes {
+            keep[i] = true
+            for input in node.inputs {
+                if input.len() > 0u64 { needed.insert(input.clone(), true) }
+            }
+        }
+    }
+    let kept_nodes: Vec<Node> = Vec.with_capacity(g.nodes.len())
+    let idx: u64 = 0u64
+    for node in move g.nodes {
+        if keep[idx] { kept_nodes.push(node) }
+        idx += 1u64
+    }
+    let keep_all_inits = g.outputs.len() == 0u64
+    let kept_initializers: Vec<Tensor> = Vec.with_capacity(g.initializers.len())
+    for t in move g.initializers {
+        if keep_all_inits || needed.contains_str(t.name) {
+            kept_initializers.push(t)
+        }
+    }
+    Graph {
+        name: g.name,
+        nodes: kept_nodes,
+        initializers: kept_initializers,
+        sparse_initializers: g.sparse_initializers,
+        inputs: g.inputs,
+        outputs: g.outputs,
+        value_info: g.value_info,
+        quantization_annotations: g.quantization_annotations,
+        metadata_props: g.metadata_props,
+        doc_string: g.doc_string,
+    }
+}
+
+/// Prune a model's main graph without changing its interface or metadata.
+pub fn Model.prune_unused(move m: Model) -> Model {
+    let graph = m.graph.prune_unused()
+    Model {
+        ir_version: m.ir_version,
+        opsets: m.opsets,
+        producer_name: m.producer_name,
+        producer_version: m.producer_version,
+        domain: m.domain,
+        model_version: m.model_version,
+        doc_string: m.doc_string,
+        graph,
+        metadata: m.metadata,
+        training_info: m.training_info,
+        functions: m.functions,
+        configurations: m.configurations,
+    }
+}
+
+priv fn is_foldable_constant(node: Node) -> bool {
+    if node.op_type != "Constant" || node.outputs.len() != 1u64 || node.outputs[0].len() == 0u64 {
+        return false
+    }
+    for a in node.attributes {
+        if a.name == "value" && a.tensor is .Some(_) { return true }
+        if a.name == "value_float" && a.f is .Some(_) { return true }
+        if a.name == "value_floats" { return true }
+        if a.name == "value_int" && a.i is .Some(_) { return true }
+        if a.name == "value_ints" { return true }
+        if a.name == "value_string" && a.s is .Some(_) { return true }
+        if a.name == "value_strings" { return true }
+    }
+    false
+}
+
+priv enum FoldResult {
+    Folded { tensor: Tensor }
+    Keep { node: Node }
+}
+
+priv fn try_fold_constant(move node: Node, move output_name: str) -> FoldResult {
+    let attrs = std.mem.take(mut node.attributes)
+    for a in move attrs {
+        if a.name == "value" {
+            if a.tensor is .Some(raw) {
+                return .Folded {
+                    tensor: Tensor {
+                        name: output_name,
+                        dims: raw.dims,
+                        data_type: raw.data_type,
+                        raw_data: raw.raw_data,
+                        float_data: raw.float_data,
+                        double_data: raw.double_data,
+                        int32_data: raw.int32_data,
+                        int64_data: raw.int64_data,
+                        uint64_data: raw.uint64_data,
+                        string_data: raw.string_data,
+                    },
+                }
+            }
+        } else if a.name == "value_float" {
+            if a.f is .Some(v) {
+                return .Folded { tensor: Tensor { name: output_name, dims: [], data_type: 1i32, float_data: [v] } }
+            }
+        } else if a.name == "value_floats" {
+            let n = a.floats.len().to_i64()
+            return .Folded { tensor: Tensor { name: output_name, dims: [n], data_type: 1i32, float_data: a.floats } }
+        } else if a.name == "value_int" {
+            if a.i is .Some(v) {
+                return .Folded { tensor: Tensor { name: output_name, dims: [], data_type: 7i32, int64_data: [v] } }
+            }
+        } else if a.name == "value_ints" {
+            let n = a.ints.len().to_i64()
+            return .Folded { tensor: Tensor { name: output_name, dims: [n], data_type: 7i32, int64_data: a.ints } }
+        } else if a.name == "value_string" {
+            if a.s is .Some(bytes) {
+                return .Folded { tensor: Tensor { name: output_name, dims: [], data_type: 8i32, string_data: [bytes] } }
+            }
+        } else if a.name == "value_strings" {
+            let n = a.strings.len().to_i64()
+            return .Folded { tensor: Tensor { name: output_name, dims: [n], data_type: 8i32, string_data: a.strings } }
+        }
+    }
+    .Keep { node }
+}
+
+/// Replace `Constant` nodes with graph initializers. This removes per-run
+/// dispatch and result allocation for model constants while preserving the
+/// graph interface and all non-constant nodes.
+pub fn Graph.fold_constants(move g: Graph) -> Graph {
+    let existing: Map<str, bool> = Map.new<str, bool>()
+    for t in g.initializers { existing.insert(t.name.clone(), true) }
+    let initializers = g.initializers
+    let kept_nodes: Vec<Node> = Vec.with_capacity(g.nodes.len())
+    for node in move g.nodes {
+        let can_fold = is_foldable_constant(node) && !existing.contains_str(node.outputs[0])
+        if can_fold {
+            let out_name = node.outputs[0].clone()
+            match try_fold_constant(move node, move out_name) {
+                .Folded { tensor } => {
+                    let name = tensor.name.clone()
+                    initializers.push(tensor)
+                    existing.insert(name, true)
+                },
+                .Keep { node: kept } => kept_nodes.push(kept),
+            }
+            continue
+        }
+        kept_nodes.push(node)
+    }
+    Graph {
+        name: g.name,
+        nodes: kept_nodes,
+        initializers,
+        sparse_initializers: g.sparse_initializers,
+        inputs: g.inputs,
+        outputs: g.outputs,
+        value_info: g.value_info,
+        quantization_annotations: g.quantization_annotations,
+        metadata_props: g.metadata_props,
+        doc_string: g.doc_string,
+    }
+}
+
+/// Fold constant nodes in a model's main graph.
+pub fn Model.fold_constants(move m: Model) -> Model {
+    let graph = m.graph.fold_constants()
+    Model {
+        ir_version: m.ir_version,
+        opsets: m.opsets,
+        producer_name: m.producer_name,
+        producer_version: m.producer_version,
+        domain: m.domain,
+        model_version: m.model_version,
+        doc_string: m.doc_string,
+        graph,
+        metadata: m.metadata,
+        training_info: m.training_info,
+        functions: m.functions,
+        configurations: m.configurations,
+    }
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 255u32).to_u8())
+    out.push(((v >> 8u32) & 255u32).to_u8())
+    out.push(((v >> 16u32) & 255u32).to_u8())
+    out.push(((v >> 24u32) & 255u32).to_u8())
+}
+
+priv fn push_u64_le(mut out: Vec<u8>, v: u64) {
+    for s in 0..8u64 { out.push(((v >> (s * 8u64)) & 255u64).to_u8()) }
+}
+
+priv fn read_f32_le(bytes: [u8], at: u64) -> f32 {
+    let bits: u32 = bytes[at].to_u32()
+        | (bytes[at + 1u64].to_u32() << 8u32)
+        | (bytes[at + 2u64].to_u32() << 16u32)
+        | (bytes[at + 3u64].to_u32() << 24u32)
+    std.f32.from_bits(bits)
+}
+
+priv fn tensor_payload_bytes(t: Tensor) -> Vec<u8> {
+    if t.raw_data.len() > 0u64 {
+        let out: Vec<u8> = Vec.with_capacity(t.raw_data.len())
+        for b in t.raw_data { out.push(b) }
+        return out
+    }
+    let out: Vec<u8> = Vec.new<u8>()
+    if t.float_data.len() > 0u64 {
+        for v in t.float_data { push_u32_le(mut out, v.to_bits()) }
+    } else if t.double_data.len() > 0u64 {
+        for v in t.double_data { push_u64_le(mut out, v.to_bits()) }
+    } else if t.int32_data.len() > 0u64 {
+        let dt = t.data_type
+        if dt == 2i32 || dt == 3i32 || dt == 9i32 || dt == 17i32 || dt == 18i32 || dt == 19i32 || dt == 20i32 || dt == 24i32 {
+            for v in t.int32_data { out.push(v.to_u8()) }
+        } else if dt == 4i32 || dt == 5i32 || dt == 10i32 || dt == 16i32 {
+            for v in t.int32_data {
+                let u = v.to_u16()
+                out.push((u & 255u16).to_u8())
+                out.push(((u >> 8u16) & 255u16).to_u8())
+            }
+        } else {
+            for v in t.int32_data { push_u32_le(mut out, v.to_u32()) }
+        }
+    } else if t.int64_data.len() > 0u64 {
+        for v in t.int64_data { push_u64_le(mut out, v.to_u64()) }
+    } else if t.uint64_data.len() > 0u64 {
+        if t.data_type == 12i32 {
+            for v in t.uint64_data { push_u32_le(mut out, v.to_u32()) }
+        } else {
+            for v in t.uint64_data { push_u64_le(mut out, v) }
+        }
+    }
+    out
+}
+
+/// Move inline initializer payloads at least `min_bytes` long into one 8-byte
+/// aligned external data blob, updating each tensor's `external_data` entries
+/// and `data_location = 1` (`EXTERNAL`). String and already-external tensors
+/// stay inline.
+pub fn Graph.pack_external(
+    move g: Graph,
+    location: str,
+    min_bytes: u64,
+) -> (Graph, Vec<u8>) {
+    let blob: Vec<u8> = Vec.new<u8>()
+    let out_inits: Vec<Tensor> = Vec.with_capacity(g.initializers.len())
+    for t in move g.initializers {
+        if t.data_type == 8i32 || t.data_location == 1i32 || t.external_data.len() > 0u64 {
+            out_inits.push(t)
+            continue
+        }
+        let payload: Vec<u8> = if t.raw_data.len() > 0u64 {
+            if t.raw_data.len() < min_bytes {
+                out_inits.push(t)
+                continue
+            }
+            std.mem.take(mut t.raw_data)
+        } else {
+            let p = tensor_payload_bytes(t)
+            if p.len() < min_bytes {
+                out_inits.push(t)
+                continue
+            }
+            let _ = std.mem.take(mut t.float_data)
+            let _ = std.mem.take(mut t.double_data)
+            let _ = std.mem.take(mut t.int32_data)
+            let _ = std.mem.take(mut t.int64_data)
+            let _ = std.mem.take(mut t.uint64_data)
+            p
+        }
+        let pad = (8u64 - (blob.len() % 8u64)) % 8u64
+        for _ in 0..pad { blob.push(0u8) }
+        let offset = blob.len()
+        let length = payload.len()
+        for b in move payload { blob.push(b) }
+        t.data_location = 1i32
+        t.external_data = [
+            StringEntry { key: "location", value: location.clone() },
+            StringEntry { key: "offset", value: "${offset}" },
+            StringEntry { key: "length", value: "${length}" },
+        ]
+        out_inits.push(t)
+    }
+    let graph = Graph {
+        name: g.name,
+        nodes: g.nodes,
+        initializers: out_inits,
+        sparse_initializers: g.sparse_initializers,
+        inputs: g.inputs,
+        outputs: g.outputs,
+        value_info: g.value_info,
+        quantization_annotations: g.quantization_annotations,
+        metadata_props: g.metadata_props,
+        doc_string: g.doc_string,
+    }
+    (graph, blob)
+}
+
+/// Pack inline initializers in a model's main graph into an external data blob.
+pub fn Model.pack_external(
+    move m: Model,
+    location: str,
+    min_bytes: u64,
+) -> (Model, Vec<u8>) {
+    let (graph, blob) = m.graph.pack_external(location, min_bytes)
+    let model = Model {
+        ir_version: m.ir_version,
+        opsets: m.opsets,
+        producer_name: m.producer_name,
+        producer_version: m.producer_version,
+        domain: m.domain,
+        model_version: m.model_version,
+        doc_string: m.doc_string,
+        graph,
+        metadata: m.metadata,
+        training_info: m.training_info,
+        functions: m.functions,
+        configurations: m.configurations,
+    }
+    (model, blob)
+}
+
+priv fn quantize_weight_i8_per_col64(t: Tensor) -> Option<(Vec<u8>, Vec<f32>)> {
+    if t.data_type != 1i32 || t.dims.len() != 2u64 { return Option.None }
+    let d0 = t.dims[0]
+    let d1 = t.dims[1]
+    if d0 <= 0i64 || d1 <= 0i64 { return Option.None }
+    let k = d0.to_u64()
+    let n = d1.to_u64()
+    let total = k * n
+    let use_raw = t.raw_data.len() == total * 4u64
+    let use_float = !use_raw && t.float_data.len() == total
+    if !use_raw && !use_float { return Option.None }
+    let scales: Vec<f32> = Vec.filled(n, 0.0f32)
+    let invs: Vec<f32> = Vec.filled(n, 1.0f32)
+    let rb = t.raw_data.view_of()
+    for r in 0..k {
+        let base = r * n
+        for c in 0..n {
+            let v = if use_raw { std.f32.abs(read_f32_le(rb, (base + c) * 4u64)) } else { std.f32.abs(t.float_data[base + c]) }
+            if v > scales[c] { scales[c] = v }
+        }
+    }
+    for c in 0..n {
+        let s = if scales[c] == 0.0f32 { 1.0f32 } else { scales[c] / 64.0f32 }
+        scales[c] = s
+        invs[c] = 1.0f32 / s
+    }
+    let q: Vec<u8> = Vec.with_capacity(total)
+    for r in 0..k {
+        let base = r * n
+        for c in 0..n {
+            let raw_v = if use_raw { read_f32_le(rb, (base + c) * 4u64) } else { t.float_data[base + c] }
+            let qf = std.f32.round_ties_even(raw_v * invs[c])
+            if qf < -64.0f32 { qf = -64.0f32 }
+            if qf > 64.0f32 { qf = 64.0f32 }
+            q.push(qf.to_i32().to_i8().to_u8())
+        }
+    }
+    Option.Some((q, scales))
+}
+
+priv fn quantize_weight_i8_sym127(t: Tensor) -> Option<(Vec<u8>, f32)> {
+    if t.data_type != 1i32 || t.dims.len() != 2u64 { return Option.None }
+    let d0 = t.dims[0]
+    let d1 = t.dims[1]
+    if d0 <= 0i64 || d1 <= 0i64 { return Option.None }
+    let total = d0.to_u64() * d1.to_u64()
+    if total < 4096u64 { return Option.None }
+    let use_raw = t.raw_data.len() == total * 4u64
+    let use_float = !use_raw && t.float_data.len() == total
+    if !use_raw && !use_float { return Option.None }
+    let rb = t.raw_data.view_of()
+    let max_abs = 0.0f32
+    for i in 0..total {
+        let v = if use_raw { std.f32.abs(read_f32_le(rb, i * 4u64)) } else { std.f32.abs(t.float_data[i]) }
+        if v > max_abs { max_abs = v }
+    }
+    let scale = if max_abs == 0.0f32 { 1.0f32 } else { max_abs / 127.0f32 }
+    let inv = 1.0f32 / scale
+    let q: Vec<u8> = Vec.with_capacity(total)
+    for i in 0..total {
+        let raw_v = if use_raw { read_f32_le(rb, i * 4u64) } else { t.float_data[i] }
+        let qf = std.f32.round_ties_even(raw_v * inv)
+        if qf < -127.0f32 { qf = -127.0f32 }
+        if qf > 127.0f32 { qf = 127.0f32 }
+        q.push(qf.to_i32().to_i8().to_u8())
+    }
+    Option.Some((q, scale))
+}
+
+/// Dynamically quantize 2-D `f32` `MatMul` weight initializers to per-column
+/// symmetric `i8` (`[-64, 64]`, saturation-free for AVX2 `vpmaddubsw`) and
+/// large 2-D `f32` `Gather` embedding tables (`numel >= 4096`) to symmetric
+/// `i8` (`[-127, 127]`) + `DequantizeLinear`. Reuses `DynamicQuantizeLinear`
+/// across shared activation inputs such as Q/K/V. Call `.prune_unused()`
+/// afterward to drop replaced f32 weights.
+pub fn Graph.quantize_dynamic(move g: Graph) -> Graph {
+    let f32_inits: Map<str, u64> = Map.new<str, u64>()
+    for idx in 0..g.initializers.len() {
+        let t = g.initializers[idx]
+        if t.data_type == 1i32 && t.dims.len() == 2u64 && t.name.len() > 0u64 {
+            f32_inits.insert(t.name.clone(), idx)
+        }
+    }
+    let q_map: Map<str, (str, str, str)> = Map.new<str, (str, str, str)>()
+    let g_map: Map<str, (str, str, str)> = Map.new<str, (str, str, str)>()
+    let new_inits = g.initializers
+    let dq_map: Map<str, (str, str, str)> = Map.new<str, (str, str, str)>()
+    let new_nodes: Vec<Node> = Vec.with_capacity(g.nodes.len() * 2u64)
+    let counter: u64 = 0u64
+
+    for node in move g.nodes {
+        if node.op_type == "Gather" && node.inputs.len() == 2u64 && node.outputs.len() == 1u64 && node.outputs[0].len() > 0u64 {
+            let w_name = node.inputs[0]
+            if f32_inits.lookup_str(w_name) is .Some(w_idx) {
+                let g_names: (str, str, str) = if g_map.lookup_str(w_name) is .Some(existing) {
+                    existing
+                } else if quantize_weight_i8_sym127(new_inits[w_idx]) is .Some((q_bytes, w_scale)) {
+                    let wq_name = "${w_name}_quant"
+                    let ws_name = "${w_name}_scale"
+                    let wz_name = "${w_name}_zero_point"
+                    let w_dims: Vec<i64> = [new_inits[w_idx].dims[0], new_inits[w_idx].dims[1]]
+                    new_inits.push(Tensor { name: wq_name.clone(), dims: w_dims, data_type: 3i32, raw_data: q_bytes })
+                    new_inits.push(Tensor { name: ws_name.clone(), dims: [], data_type: 1i32, float_data: [w_scale] })
+                    new_inits.push(Tensor { name: wz_name.clone(), dims: [], data_type: 3i32, raw_data: [0u8] })
+                    let entry = (wq_name, ws_name, wz_name)
+                    g_map.insert(w_name.clone(), entry.clone())
+                    entry
+                } else {
+                    new_nodes.push(node)
+                    continue
+                }
+                let out_name = node.outputs[0]
+                let gather_q = "${out_name}_bonnx_gq_${counter}"
+                counter += 1u64
+                new_nodes.push(Node {
+                    inputs: [g_names.0.clone(), node.inputs[1].clone()],
+                    outputs: [gather_q.clone()],
+                    op_type: "Gather",
+                    attributes: node.attributes,
+                })
+                new_nodes.push(Node {
+                    inputs: [gather_q, g_names.1.clone(), g_names.2.clone()],
+                    outputs: [out_name.clone()],
+                    op_type: "DequantizeLinear",
+                })
+                continue
+            }
+        }
+        if node.op_type == "MatMul" && node.inputs.len() == 2u64 && node.outputs.len() == 1u64 && node.outputs[0].len() > 0u64 {
+            let a_name = node.inputs[0]
+            let b_name = node.inputs[1]
+            if f32_inits.lookup_str(b_name) is .Some(w_idx) {
+                let q_names: (str, str, str) = if q_map.lookup_str(b_name) is .Some(existing) {
+                    existing
+                } else if quantize_weight_i8_per_col64(new_inits[w_idx]) is .Some((q_bytes, w_scales)) {
+                    let wq_name = "${b_name}_quant"
+                    let ws_name = "${b_name}_scale"
+                    let wz_name = "${b_name}_zero_point"
+                    let w_dims: Vec<i64> = [new_inits[w_idx].dims[0], new_inits[w_idx].dims[1]]
+                    let ws_len = w_scales.len().to_i64()
+                    new_inits.push(Tensor { name: wq_name.clone(), dims: w_dims, data_type: 3i32, raw_data: q_bytes })
+                    new_inits.push(Tensor { name: ws_name.clone(), dims: [ws_len], data_type: 1i32, float_data: w_scales })
+                    new_inits.push(Tensor { name: wz_name.clone(), dims: [], data_type: 3i32, raw_data: [0u8] })
+                    let entry = (wq_name, ws_name, wz_name)
+                    q_map.insert(b_name.clone(), entry.clone())
+                    entry
+                } else {
+                    new_nodes.push(node)
+                    continue
+                }
+                let dq_names: (str, str, str) = if dq_map.lookup_str(a_name) is .Some(existing) {
+                    existing
+                } else {
+                    let aq = "${a_name}_bonnx_dq_q_${counter}"
+                    let asc = "${a_name}_bonnx_dq_sc_${counter}"
+                    let azp = "${a_name}_bonnx_dq_zp_${counter}"
+                    counter += 1u64
+                    new_nodes.push(Node {
+                        inputs: [a_name.clone()],
+                        outputs: [aq.clone(), asc.clone(), azp.clone()],
+                        op_type: "DynamicQuantizeLinear",
+                    })
+                    let entry = (aq, asc, azp)
+                    dq_map.insert(a_name.clone(), entry.clone())
+                    entry
+                }
+                let out_name = node.outputs[0]
+                let mm_out = "${out_name}_bonnx_mm_i32_${counter}"
+                let cast_out = "${out_name}_bonnx_mm_f32_${counter}"
+                let sc_out = "${out_name}_bonnx_ab_sc_${counter}"
+                counter += 1u64
+                new_nodes.push(Node {
+                    inputs: [dq_names.1.clone(), q_names.1.clone()],
+                    outputs: [sc_out.clone()],
+                    op_type: "Mul",
+                })
+                new_nodes.push(Node {
+                    inputs: [dq_names.0.clone(), q_names.0.clone(), dq_names.2.clone(), q_names.2.clone()],
+                    outputs: [mm_out.clone()],
+                    op_type: "MatMulInteger",
+                })
+                new_nodes.push(Node {
+                    inputs: [mm_out],
+                    outputs: [cast_out.clone()],
+                    op_type: "Cast",
+                    attributes: [Attribute { name: "to", attr_type: 2i32, i: Option.Some(1i64) }],
+                })
+                new_nodes.push(Node {
+                    inputs: [cast_out, sc_out],
+                    outputs: [out_name.clone()],
+                    op_type: "Mul",
+                })
+                continue
+            }
+        }
+        new_nodes.push(node)
+    }
+
+    Graph {
+        name: g.name,
+        nodes: new_nodes,
+        initializers: new_inits,
+        sparse_initializers: g.sparse_initializers,
+        inputs: g.inputs,
+        outputs: g.outputs,
+        value_info: g.value_info,
+        quantization_annotations: g.quantization_annotations,
+        metadata_props: g.metadata_props,
+        doc_string: g.doc_string,
+    }
+}
+
+/// Dynamically quantize 2-D `f32` `MatMul` weights in a model's main graph.
+pub fn Model.quantize_dynamic(move m: Model) -> Model {
+    let graph = m.graph.quantize_dynamic().prune_unused()
+    Model {
+        ir_version: m.ir_version,
+        opsets: m.opsets,
+        producer_name: m.producer_name,
+        producer_version: m.producer_version,
+        domain: m.domain,
+        model_version: m.model_version,
+        doc_string: m.doc_string,
+        graph,
+        metadata: m.metadata,
+        training_info: m.training_info,
+        functions: m.functions,
+        configurations: m.configurations,
+    }
+}

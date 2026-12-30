@@ -1,0 +1,501 @@
+namespace bonnx_runtime
+
+@inline
+priv fn loss_finish_f32(sum: f64, count: f64, reduction: str) -> f32 fails { bonnx_engine.Error } {
+    if reduction == "mean" {
+        if count == 0.0f64 { return 0.0f32 }
+        return (sum / count).to_f32()
+    }
+    if reduction == "none" || reduction == "sum" { return sum.to_f32() }
+    fail bonnx_engine.Error.InvalidAttribute { name: "reduction" }
+}
+
+@inline
+priv fn loss_finish_f64(sum: f64, count: f64, reduction: str) -> f64 fails { bonnx_engine.Error } {
+    if reduction == "mean" {
+        if count == 0.0f64 { return 0.0f64 }
+        return sum / count
+    }
+    if reduction == "none" || reduction == "sum" { return sum }
+    fail bonnx_engine.Error.InvalidAttribute { name: "reduction" }
+}
+
+priv fn nll_f32_impl<I: std.Copy>(
+    x: [f32],
+    dims: [u64],
+    target: [I],
+    to_i64: I -> i64 from {},
+    weight: Option<view bonnx_core.Tensor>,
+    ignore_index: Option<i64>,
+    reduction: str,
+    out_shape: bonnx_core.Shape,
+) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    let rank = dims.len()
+    if rank < 2u64 { fail bonnx_engine.Error.InvalidNode { what: "NegativeLogLikelihoodLoss input rank must be >= 2" } }
+    let n = dims[0]
+    let c = dims[1]
+    let spatial = bonnx_engine.product_dims(dims, 2u64, rank)
+    let total = n * spatial
+    if target.len() != total { fail bonnx_engine.Error.InvalidNode { what: "NegativeLogLikelihoodLoss target size mismatch" } }
+    let has_weight = weight is .Some(_)
+    let wv: [f32] = if weight is .Some(w) {
+        let v = w.f32_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: w.dtype(), to: bonnx_core.DType.F32 }
+        if v.len() != c { fail bonnx_engine.Error.InvalidNode { what: "NegativeLogLikelihoodLoss weight size mismatch" } }
+        v
+    } else { [] }
+    let explicit_weight = has_weight || ignore_index is .Some(_)
+    if reduction == "none" {
+        let out: Vec<f32> = Vec.with_capacity(total)
+        for t in 0..total {
+            let label = to_i64(target[t].clone())
+            let ignored = false
+            if ignore_index is .Some(ig) && label == ig { ignored = true }
+            if ignored {
+                out.push(0.0f32)
+                continue
+            }
+            if label < 0i64 || label >= c.to_i64() { fail bonnx_engine.Error.InvalidNode { what: "NegativeLogLikelihoodLoss target out of range" } }
+            let ni = t / spatial
+            let di = t % spatial
+            let raw = -x[(ni * c + label.to_u64()) * spatial + di]
+            let w: f32 = if has_weight { wv[label.to_u64()] } else { 1.0f32 }
+            out.push(raw * w)
+        }
+        return bonnx_core.Tensor.f32(out_shape.clone(), out)?
+    }
+    let sum = 0.0f64
+    let count = 0.0f64
+    for t in 0..total {
+        let label = to_i64(target[t].clone())
+        let ignored = false
+        if ignore_index is .Some(ig) && label == ig { ignored = true }
+        if ignored { continue }
+        if label < 0i64 || label >= c.to_i64() { fail bonnx_engine.Error.InvalidNode { what: "NegativeLogLikelihoodLoss target out of range" } }
+        let ni = t / spatial
+        let di = t % spatial
+        let raw = -x[(ni * c + label.to_u64()) * spatial + di]
+        let w: f32 = if has_weight { wv[label.to_u64()] } else { 1.0f32 }
+        sum += (raw * w).to_f64()
+        if explicit_weight { count += w.to_f64() } else { count += 1.0f64 }
+    }
+    let scalar_rc = loss_finish_f32(sum, count, reduction)?
+    bonnx_core.Tensor.f32(bonnx_core.Shape.scalar(), [scalar_rc])?
+}
+
+priv fn nll_f64_impl<I: std.Copy>(
+    x: [f64],
+    dims: [u64],
+    target: [I],
+    to_i64: I -> i64 from {},
+    weight: Option<view bonnx_core.Tensor>,
+    ignore_index: Option<i64>,
+    reduction: str,
+    out_shape: bonnx_core.Shape,
+) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    let rank = dims.len()
+    if rank < 2u64 { fail bonnx_engine.Error.InvalidNode { what: "NegativeLogLikelihoodLoss input rank must be >= 2" } }
+    let n = dims[0]
+    let c = dims[1]
+    let spatial = bonnx_engine.product_dims(dims, 2u64, rank)
+    let total = n * spatial
+    if target.len() != total { fail bonnx_engine.Error.InvalidNode { what: "NegativeLogLikelihoodLoss target size mismatch" } }
+    let has_weight = weight is .Some(_)
+    let wv: [f64] = if weight is .Some(w) {
+        let v = w.f64_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: w.dtype(), to: bonnx_core.DType.F64 }
+        if v.len() != c { fail bonnx_engine.Error.InvalidNode { what: "NegativeLogLikelihoodLoss weight size mismatch" } }
+        v
+    } else { [] }
+    let explicit_weight = has_weight || ignore_index is .Some(_)
+    if reduction == "none" {
+        let out: Vec<f64> = Vec.with_capacity(total)
+        for t in 0..total {
+            let label = to_i64(target[t].clone())
+            let ignored = false
+            if ignore_index is .Some(ig) && label == ig { ignored = true }
+            if ignored {
+                out.push(0.0f64)
+                continue
+            }
+            if label < 0i64 || label >= c.to_i64() { fail bonnx_engine.Error.InvalidNode { what: "NegativeLogLikelihoodLoss target out of range" } }
+            let ni = t / spatial
+            let di = t % spatial
+            let raw = -x[(ni * c + label.to_u64()) * spatial + di]
+            let w: f64 = if has_weight { wv[label.to_u64()] } else { 1.0f64 }
+            out.push(raw * w)
+        }
+        return bonnx_core.Tensor.f64(out_shape.clone(), out)?
+    }
+    let sum = 0.0f64
+    let count = 0.0f64
+    for t in 0..total {
+        let label = to_i64(target[t].clone())
+        let ignored = false
+        if ignore_index is .Some(ig) && label == ig { ignored = true }
+        if ignored { continue }
+        if label < 0i64 || label >= c.to_i64() { fail bonnx_engine.Error.InvalidNode { what: "NegativeLogLikelihoodLoss target out of range" } }
+        let ni = t / spatial
+        let di = t % spatial
+        let raw = -x[(ni * c + label.to_u64()) * spatial + di]
+        let w: f64 = if has_weight { wv[label.to_u64()] } else { 1.0f64 }
+        sum += raw * w
+        if explicit_weight { count += w } else { count += 1.0f64 }
+    }
+    let scalar_rc = loss_finish_f64(sum, count, reduction)?
+    bonnx_core.Tensor.f64(bonnx_core.Shape.scalar(), [scalar_rc])?
+}
+
+pub fn negative_log_likelihood_loss_tensor(
+    x: bonnx_core.Tensor,
+    target: bonnx_core.Tensor,
+    weight: Option<view bonnx_core.Tensor>,
+    ignore_index: Option<i64>,
+    reduction: str,
+) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    let dims = x.shape.dims()
+    let target_shape = target.shape.clone()
+    if x.dtype() == bonnx_core.DType.F32 {
+        let xv = x.f32_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f32 view" }
+        match target.storage {
+            .I64 { data: td } => nll_f32_impl<i64>(xv, dims, td.view_of(), { v => v }, weight, ignore_index, reduction, target_shape)?,
+            .I32 { data: td } => nll_f32_impl<i32>(xv, dims, td.view_of(), { v: i32 => v.to_i64() }, weight, ignore_index, reduction, target_shape)?,
+            _ => fail bonnx_engine.Error.UnsupportedDType { dtype: target.dtype().to_onnx() },
+        }
+    } else if x.dtype() == bonnx_core.DType.F64 {
+        let xv = x.f64_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f64 view" }
+        match target.storage {
+            .I64 { data: td } => nll_f64_impl<i64>(xv, dims, td.view_of(), { v => v }, weight, ignore_index, reduction, target_shape)?,
+            .I32 { data: td } => nll_f64_impl<i32>(xv, dims, td.view_of(), { v: i32 => v.to_i64() }, weight, ignore_index, reduction, target_shape)?,
+            _ => fail bonnx_engine.Error.UnsupportedDType { dtype: target.dtype().to_onnx() },
+        }
+    } else {
+        fail bonnx_engine.Error.UnsupportedDType { dtype: x.dtype().to_onnx() }
+    }
+}
+
+priv fn softmax_ce_f32_impl<I: std.Copy>(
+    x: [f32],
+    dims: [u64],
+    target: [I],
+    to_i64: I -> i64 from {},
+    weight: Option<view bonnx_core.Tensor>,
+    ignore_index: Option<i64>,
+    reduction: str,
+    want_log_prob: bool,
+    x_shape: bonnx_core.Shape,
+    target_shape: bonnx_core.Shape,
+) -> (bonnx_core.Tensor, Option<bonnx_core.Tensor>) fails { bonnx_engine.Error, bonnx_core.Error } {
+    let rank = dims.len()
+    if rank < 2u64 { fail bonnx_engine.Error.InvalidNode { what: "SoftmaxCrossEntropyLoss input rank must be >= 2" } }
+    let n = dims[0]
+    let c = dims[1]
+    let spatial = bonnx_engine.product_dims(dims, 2u64, rank)
+    let total = n * spatial
+    if target.len() != total { fail bonnx_engine.Error.InvalidNode { what: "SoftmaxCrossEntropyLoss target size mismatch" } }
+    let has_weight = weight is .Some(_)
+    let wv: [f32] = if weight is .Some(w) {
+        let v = w.f32_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: w.dtype(), to: bonnx_core.DType.F32 }
+        if v.len() != c { fail bonnx_engine.Error.InvalidNode { what: "SoftmaxCrossEntropyLoss weight size mismatch" } }
+        v
+    } else { [] }
+    let explicit_weight = has_weight || ignore_index is .Some(_)
+    let lse: Vec<f32> = Vec.with_capacity(total)
+    for ni in 0..n {
+        for di in 0..spatial {
+            let base = ni * c * spatial + di
+            let maxv = x[base]
+            for ci in 1u64..c {
+                let v = x[base + ci * spatial]
+                if v > maxv { maxv = v }
+            }
+            let sum = 0.0f32
+            for ci in 0..c { sum += std.f32.exp(x[base + ci * spatial] - maxv) }
+            lse.push(maxv + std.f32.ln(sum))
+        }
+    }
+    let log_prob: Option<bonnx_core.Tensor> = if want_log_prob {
+        let lp: Vec<f32> = Vec.with_capacity(x.len())
+        for ni in 0..n {
+            for ci in 0..c {
+                for di in 0..spatial {
+                    let idx = (ni * c + ci) * spatial + di
+                    lp.push(x[idx] - lse[ni * spatial + di])
+                }
+            }
+        }
+        Option.Some(bonnx_core.Tensor.f32(x_shape.clone(), lp)?)
+    } else { Option.None }
+    if reduction == "none" {
+        let out: Vec<f32> = Vec.with_capacity(total)
+        for t in 0..total {
+            let label = to_i64(target[t].clone())
+            let ignored = false
+            if ignore_index is .Some(ig) && label == ig { ignored = true }
+            if ignored {
+                out.push(0.0f32)
+                continue
+            }
+            if label < 0i64 || label >= c.to_i64() { fail bonnx_engine.Error.InvalidNode { what: "SoftmaxCrossEntropyLoss target out of range" } }
+            let ni = t / spatial
+            let di = t % spatial
+            let raw = -(x[(ni * c + label.to_u64()) * spatial + di] - lse[ni * spatial + di])
+            let w: f32 = if has_weight { wv[label.to_u64()] } else { 1.0f32 }
+            out.push(raw * w)
+        }
+        return (bonnx_core.Tensor.f32(target_shape.clone(), out)?, log_prob)
+    }
+    let sum = 0.0f64
+    let count = 0.0f64
+    for t in 0..total {
+        let label = to_i64(target[t].clone())
+        let ignored = false
+        if ignore_index is .Some(ig) && label == ig { ignored = true }
+        if ignored { continue }
+        if label < 0i64 || label >= c.to_i64() { fail bonnx_engine.Error.InvalidNode { what: "SoftmaxCrossEntropyLoss target out of range" } }
+        let ni = t / spatial
+        let di = t % spatial
+        let raw = -(x[(ni * c + label.to_u64()) * spatial + di] - lse[ni * spatial + di])
+        let w: f32 = if has_weight { wv[label.to_u64()] } else { 1.0f32 }
+        sum += (raw * w).to_f64()
+        if explicit_weight { count += w.to_f64() } else { count += 1.0f64 }
+    }
+    let scalar_rc = loss_finish_f32(sum, count, reduction)?
+    (bonnx_core.Tensor.f32(bonnx_core.Shape.scalar(), [scalar_rc])?, log_prob)
+}
+
+priv fn softmax_ce_f64_impl<I: std.Copy>(
+    x: [f64],
+    dims: [u64],
+    target: [I],
+    to_i64: I -> i64 from {},
+    weight: Option<view bonnx_core.Tensor>,
+    ignore_index: Option<i64>,
+    reduction: str,
+    want_log_prob: bool,
+    x_shape: bonnx_core.Shape,
+    target_shape: bonnx_core.Shape,
+) -> (bonnx_core.Tensor, Option<bonnx_core.Tensor>) fails { bonnx_engine.Error, bonnx_core.Error } {
+    let rank = dims.len()
+    if rank < 2u64 { fail bonnx_engine.Error.InvalidNode { what: "SoftmaxCrossEntropyLoss input rank must be >= 2" } }
+    let n = dims[0]
+    let c = dims[1]
+    let spatial = bonnx_engine.product_dims(dims, 2u64, rank)
+    let total = n * spatial
+    if target.len() != total { fail bonnx_engine.Error.InvalidNode { what: "SoftmaxCrossEntropyLoss target size mismatch" } }
+    let has_weight = weight is .Some(_)
+    let wv: [f64] = if weight is .Some(w) {
+        let v = w.f64_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: w.dtype(), to: bonnx_core.DType.F64 }
+        if v.len() != c { fail bonnx_engine.Error.InvalidNode { what: "SoftmaxCrossEntropyLoss weight size mismatch" } }
+        v
+    } else { [] }
+    let explicit_weight = has_weight || ignore_index is .Some(_)
+    let lse: Vec<f64> = Vec.with_capacity(total)
+    for ni in 0..n {
+        for di in 0..spatial {
+            let base = ni * c * spatial + di
+            let maxv = x[base]
+            for ci in 1u64..c {
+                let v = x[base + ci * spatial]
+                if v > maxv { maxv = v }
+            }
+            let sum = 0.0f64
+            for ci in 0..c { sum += std.f64.exp(x[base + ci * spatial] - maxv) }
+            lse.push(maxv + std.f64.ln(sum))
+        }
+    }
+    let log_prob: Option<bonnx_core.Tensor> = if want_log_prob {
+        let lp: Vec<f64> = Vec.with_capacity(x.len())
+        for ni in 0..n {
+            for ci in 0..c {
+                for di in 0..spatial {
+                    let idx = (ni * c + ci) * spatial + di
+                    lp.push(x[idx] - lse[ni * spatial + di])
+                }
+            }
+        }
+        Option.Some(bonnx_core.Tensor.f64(x_shape.clone(), lp)?)
+    } else { Option.None }
+    if reduction == "none" {
+        let out: Vec<f64> = Vec.with_capacity(total)
+        for t in 0..total {
+            let label = to_i64(target[t].clone())
+            let ignored = false
+            if ignore_index is .Some(ig) && label == ig { ignored = true }
+            if ignored {
+                out.push(0.0f64)
+                continue
+            }
+            if label < 0i64 || label >= c.to_i64() { fail bonnx_engine.Error.InvalidNode { what: "SoftmaxCrossEntropyLoss target out of range" } }
+            let ni = t / spatial
+            let di = t % spatial
+            let raw = -(x[(ni * c + label.to_u64()) * spatial + di] - lse[ni * spatial + di])
+            let w: f64 = if has_weight { wv[label.to_u64()] } else { 1.0f64 }
+            out.push(raw * w)
+        }
+        return (bonnx_core.Tensor.f64(target_shape.clone(), out)?, log_prob)
+    }
+    let sum = 0.0f64
+    let count = 0.0f64
+    for t in 0..total {
+        let label = to_i64(target[t].clone())
+        let ignored = false
+        if ignore_index is .Some(ig) && label == ig { ignored = true }
+        if ignored { continue }
+        if label < 0i64 || label >= c.to_i64() { fail bonnx_engine.Error.InvalidNode { what: "SoftmaxCrossEntropyLoss target out of range" } }
+        let ni = t / spatial
+        let di = t % spatial
+        let raw = -(x[(ni * c + label.to_u64()) * spatial + di] - lse[ni * spatial + di])
+        let w: f64 = if has_weight { wv[label.to_u64()] } else { 1.0f64 }
+        sum += raw * w
+        if explicit_weight { count += w } else { count += 1.0f64 }
+    }
+    let scalar_rc = loss_finish_f64(sum, count, reduction)?
+    (bonnx_core.Tensor.f64(bonnx_core.Shape.scalar(), [scalar_rc])?, log_prob)
+}
+
+pub fn softmax_cross_entropy_loss_tensor(
+    x: bonnx_core.Tensor,
+    target: bonnx_core.Tensor,
+    weight: Option<view bonnx_core.Tensor>,
+    ignore_index: Option<i64>,
+    reduction: str,
+    want_log_prob: bool,
+) -> (bonnx_core.Tensor, Option<bonnx_core.Tensor>) fails { bonnx_engine.Error, bonnx_core.Error } {
+    let dims = x.shape.dims()
+    let x_shape = x.shape.clone()
+    let target_shape = target.shape.clone()
+    if x.dtype() == bonnx_core.DType.F32 {
+        let xv = x.f32_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f32 view" }
+        match target.storage {
+            .I64 { data: td } => softmax_ce_f32_impl<i64>(xv, dims, td.view_of(), { v => v }, weight, ignore_index, reduction, want_log_prob, x_shape, target_shape)?,
+            .I32 { data: td } => softmax_ce_f32_impl<i32>(xv, dims, td.view_of(), { v: i32 => v.to_i64() }, weight, ignore_index, reduction, want_log_prob, x_shape, target_shape)?,
+            _ => fail bonnx_engine.Error.UnsupportedDType { dtype: target.dtype().to_onnx() },
+        }
+    } else if x.dtype() == bonnx_core.DType.F64 {
+        let xv = x.f64_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f64 view" }
+        match target.storage {
+            .I64 { data: td } => softmax_ce_f64_impl<i64>(xv, dims, td.view_of(), { v => v }, weight, ignore_index, reduction, want_log_prob, x_shape, target_shape)?,
+            .I32 { data: td } => softmax_ce_f64_impl<i32>(xv, dims, td.view_of(), { v: i32 => v.to_i64() }, weight, ignore_index, reduction, want_log_prob, x_shape, target_shape)?,
+            _ => fail bonnx_engine.Error.UnsupportedDType { dtype: target.dtype().to_onnx() },
+        }
+    } else {
+        fail bonnx_engine.Error.UnsupportedDType { dtype: x.dtype().to_onnx() }
+    }
+}
+
+pub fn non_max_suppression_tensor(
+    boxes: bonnx_core.Tensor,
+    scores: bonnx_core.Tensor,
+    max_output_per_class: Option<i64>,
+    iou_threshold: Option<f32>,
+    score_threshold: Option<f32>,
+    center_point_box: bool,
+) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    let bd = boxes.shape.dims()
+    let sd = scores.shape.dims()
+    if bd.len() != 3u64 || bd[2] != 4u64 || sd.len() != 3u64 {
+        fail bonnx_engine.Error.InvalidNode { what: "NonMaxSuppression expects boxes [B,N,4] and scores [B,C,N]" }
+    }
+    let num_batches = bd[0]
+    let num_boxes = bd[1]
+    let num_classes = sd[1]
+    if sd[0] != num_batches || sd[2] != num_boxes {
+        fail bonnx_engine.Error.InvalidNode { what: "NonMaxSuppression boxes/scores shape mismatch" }
+    }
+    let max_out = if max_output_per_class is .Some(v) { if v < 0i64 { 0u64 } else { v.to_u64() } } else { 0u64 }
+    let iou_thr = iou_threshold ?? 0.0f32
+    if max_out == 0u64 {
+        return bonnx_core.Tensor.i64(bonnx_core.Shape.new([0u64, 3u64]), Vec.new<i64>())?
+    }
+    let bv = boxes.f32_view() ?? fail bonnx_engine.Error.UnsupportedDType { dtype: boxes.dtype().to_onnx() }
+    let sv = scores.f32_view() ?? fail bonnx_engine.Error.UnsupportedDType { dtype: scores.dtype().to_onnx() }
+    let out: Vec<i64> = Vec.new<i64>()
+    for b in 0..num_batches {
+        for cls in 0..num_classes {
+            let candidates: Vec<u64> = Vec.new<u64>()
+            for box_i in 0..num_boxes {
+                let sc = sv[(b * num_classes + cls) * num_boxes + box_i]
+                let pass = if score_threshold is .Some(thr) { sc > thr } else { true }
+                if pass { candidates.push(box_i) }
+            }
+            candidates.sort_by(|ia: u64, ib: u64| -> std.Ordering {
+                let sa = sv[(b * num_classes + cls) * num_boxes + ia]
+                let sb = sv[(b * num_classes + cls) * num_boxes + ib]
+                let c = std.Ord.cmp(sa, sb)
+                if c is .Equal { std.Ord.cmp(ib, ia) } else { c }
+            })
+            let selected: Vec<u64> = Vec.new<u64>()
+            while candidates.len() > 0u64 && selected.len() < max_out {
+                let next = candidates.pop() ?? fail bonnx_engine.Error.InvalidNode { what: "NMS candidate pop failed" }
+                let keep = for sel in selected {
+                    if nms_iou_overlap(bv, b, num_boxes, next, sel, center_point_box, iou_thr) {
+                        break false
+                    }
+                } else { true }
+                if keep {
+                    selected.push(next)
+                    out.push(b.to_i64())
+                    out.push(cls.to_i64())
+                    out.push(next.to_i64())
+                }
+            }
+        }
+    }
+    let count = out.len() / 3u64
+    bonnx_core.Tensor.i64(bonnx_core.Shape.new([count, 3u64]), out)?
+}
+
+priv fn nms_iou_overlap(
+    boxes: [f32],
+    batch: u64,
+    num_boxes: u64,
+    i: u64,
+    j: u64,
+    center_point_box: bool,
+    thr: f32,
+) -> bool {
+    let b1 = (batch * num_boxes + i) * 4u64
+    let b2 = (batch * num_boxes + j) * 4u64
+    let x1_min = 0.0f32
+    let x1_max = 0.0f32
+    let y1_min = 0.0f32
+    let y1_max = 0.0f32
+    let x2_min = 0.0f32
+    let x2_max = 0.0f32
+    let y2_min = 0.0f32
+    let y2_max = 0.0f32
+    if !center_point_box {
+        x1_min = std.num.min(boxes[b1 + 1u64], boxes[b1 + 3u64])
+        x1_max = std.num.max(boxes[b1 + 1u64], boxes[b1 + 3u64])
+        x2_min = std.num.min(boxes[b2 + 1u64], boxes[b2 + 3u64])
+        x2_max = std.num.max(boxes[b2 + 1u64], boxes[b2 + 3u64])
+        y1_min = std.num.min(boxes[b1], boxes[b1 + 2u64])
+        y1_max = std.num.max(boxes[b1], boxes[b1 + 2u64])
+        y2_min = std.num.min(boxes[b2], boxes[b2 + 2u64])
+        y2_max = std.num.max(boxes[b2], boxes[b2 + 2u64])
+    } else {
+        let hw1 = boxes[b1 + 2u64] / 2.0f32
+        let hh1 = boxes[b1 + 3u64] / 2.0f32
+        let hw2 = boxes[b2 + 2u64] / 2.0f32
+        let hh2 = boxes[b2 + 3u64] / 2.0f32
+        x1_min = boxes[b1] - hw1
+        x1_max = boxes[b1] + hw1
+        x2_min = boxes[b2] - hw2
+        x2_max = boxes[b2] + hw2
+        y1_min = boxes[b1 + 1u64] - hh1
+        y1_max = boxes[b1 + 1u64] + hh1
+        y2_min = boxes[b2 + 1u64] - hh2
+        y2_max = boxes[b2 + 1u64] + hh2
+    }
+    let ix0 = std.num.max(x1_min, x2_min)
+    let ix1 = std.num.min(x1_max, x2_max)
+    let iy0 = std.num.max(y1_min, y2_min)
+    let iy1 = std.num.min(y1_max, y2_max)
+    if ix1 <= ix0 || iy1 <= iy0 { return false }
+    let inter = (ix1 - ix0) * (iy1 - iy0)
+    if inter <= 0.0f32 { return false }
+    let area1 = (x1_max - x1_min) * (y1_max - y1_min)
+    let area2 = (x2_max - x2_min) * (y2_max - y2_min)
+    let union = area1 + area2 - inter
+    if area1 <= 0.0f32 || area2 <= 0.0f32 || union <= 0.0f32 { return false }
+    inter / union > thr
+}

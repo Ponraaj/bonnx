@@ -1,0 +1,733 @@
+namespace bonnx_runtime
+
+@inline
+priv fn rnn_act(name: str, x: f32, alpha: f32, beta: f32) -> f32 fails { bonnx_engine.Error } {
+    if name == "Tanh" || name == "tanh" { return std.f32.tanh(x) }
+    if name == "Sigmoid" || name == "sigmoid" { return 1.0f32 / (1.0f32 + std.f32.exp(-x)) }
+    if name == "Relu" || name == "relu" { return if x > 0.0f32 { x } else { 0.0f32 } }
+    if name == "LeakyRelu" || name == "leakyrelu" { return if x > 0.0f32 { x } else { alpha * x } }
+    if name == "Elu" || name == "elu" { return if x > 0.0f32 { x } else { alpha * (std.f32.exp(x) - 1.0f32) } }
+    if name == "HardSigmoid" || name == "hardsigmoid" {
+        let v = alpha * x + beta
+        if v < 0.0f32 { return 0.0f32 }
+        if v > 1.0f32 { return 1.0f32 }
+        return v
+    }
+    if name == "Affine" || name == "affine" { return x * alpha + beta }
+    fail bonnx_engine.Error.InvalidAttribute { name: "activations" }
+}
+
+@inline
+priv fn rnn_act_list(
+    activations: [str],
+    default_names: [str],
+    dir_idx: u64,
+    gate_idx: u64,
+    alpha: [f32],
+    beta: [f32],
+) -> (str, f32, f32) {
+    let default_idx = gate_idx % default_names.len()
+    let dir_count = if activations.len() > 0u64 { activations.len() / default_names.len() } else { 0u64 }
+    let name: str = if activations.len() > 0u64 {
+        let idx = dir_idx * default_names.len() + gate_idx
+        if idx < activations.len() { activations[idx].clone() } else { default_names[default_idx].clone() }
+    } else { default_names[default_idx].clone() }
+    let av = if alpha.len() > 0u64 {
+        let idx = dir_idx * default_names.len() + gate_idx
+        if idx < alpha.len() { alpha[idx] } else { 0.0f32 }
+    } else if name == "HardSigmoid" { 0.2f32 } else if name == "LeakyRelu" { 0.01f32 } else if name == "Elu" { 1.0f32 } else { 1.0f32 }
+    let bet = if beta.len() > 0u64 {
+        let idx = dir_idx * default_names.len() + gate_idx
+        if idx < beta.len() { beta[idx] } else { 0.0f32 }
+    } else if name == "HardSigmoid" { 0.5f32 } else { 0.0f32 }
+    let _ = dir_count
+    (name, av, bet)
+}
+
+pub struct RecurrentParams {
+    pub direction: str,
+    pub layout: i64,
+    pub hidden_size: u64,
+    pub linear_before_reset: bool,
+    pub activations: Vec<str>,
+    pub activation_alpha: Vec<f32>,
+    pub activation_beta: Vec<f32>,
+}
+
+@inline
+priv fn recurrent_x_at(x: bonnx_core.Tensor, seq: u64, batch: u64, feature: u64, seq_len: u64, batch_size: u64, input_size: u64, layout: i64) -> f32 fails { bonnx_engine.Error } {
+    let v = x.f32_view() ?? fail bonnx_engine.Error.UnsupportedDType { dtype: x.dtype().to_onnx() }
+    let idx = if layout == 1i64 {
+        ((batch * seq_len + seq) * input_size) + feature
+    } else {
+        ((seq * batch_size + batch) * input_size) + feature
+    }
+    v[idx]
+}
+
+@inline
+priv fn recurrent_y_index(seq: u64, dir: u64, batch: u64, hidden: u64, seq_len: u64, num_dir: u64, batch_size: u64, hidden_size: u64, layout: i64) -> u64 {
+    if layout == 1i64 {
+        (((batch * seq_len + seq) * num_dir + dir) * hidden_size + hidden)
+    } else {
+        (((seq * num_dir + dir) * batch_size + batch) * hidden_size + hidden)
+    }
+}
+
+@inline
+priv fn recurrent_yh_index(dir: u64, batch: u64, hidden: u64, num_dir: u64, batch_size: u64, hidden_size: u64, layout: i64) -> u64 {
+    if layout == 1i64 {
+        ((batch * num_dir + dir) * hidden_size + hidden)
+    } else {
+        ((dir * batch_size + batch) * hidden_size + hidden)
+    }
+}
+
+pub fn rnn_tensor(
+    x: bonnx_core.Tensor,
+    w: bonnx_core.Tensor,
+    r: bonnx_core.Tensor,
+    b: Option<view bonnx_core.Tensor>,
+    initial_h: Option<view bonnx_core.Tensor>,
+    params: RecurrentParams,
+) -> (bonnx_core.Tensor, bonnx_core.Tensor) fails { bonnx_engine.Error, bonnx_core.Error } {
+    if x.dtype() != bonnx_core.DType.F32 || w.dtype() != bonnx_core.DType.F32 || r.dtype() != bonnx_core.DType.F32 {
+        fail bonnx_engine.Error.UnsupportedDType { dtype: x.dtype().to_onnx() }
+    }
+    let xd = x.shape.dims()
+    if xd.len() != 3u64 { fail bonnx_engine.Error.InvalidNode { what: "RNN expects X rank 3" } }
+    let seq_len = if params.layout == 1i64 { xd[1] } else { xd[0] }
+    let batch_size = if params.layout == 1i64 { xd[0] } else { xd[1] }
+    let input_size = xd[2]
+    let wd = w.shape.dims()
+    let rd = r.shape.dims()
+    if wd.len() != 3u64 || rd.len() != 3u64 { fail bonnx_engine.Error.InvalidNode { what: "RNN W/R must be rank 3" } }
+    let num_dir = wd[0]
+    let hidden_size = params.hidden_size
+    if hidden_size == 0u64 { fail bonnx_engine.Error.InvalidNode { what: "RNN hidden_size must be set" } }
+    if wd[1] != hidden_size || wd[2] != input_size || rd[0] != num_dir || rd[1] != hidden_size || rd[2] != hidden_size {
+        fail bonnx_engine.Error.InvalidNode { what: "RNN weight shape mismatch" }
+    }
+    let xv = x.f32_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f32 view" }
+    let wv = w.f32_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f32 view" }
+    let rv = r.f32_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f32 view" }
+    let bv: [f32] = if b is .Some(bt) {
+        bt.f32_view() ?? fail bonnx_engine.Error.UnsupportedDType { dtype: bt.dtype().to_onnx() }
+    } else { [] }
+    let has_b = b is .Some(_)
+    let h0v: [f32] = if initial_h is .Some(ht) {
+        ht.f32_view() ?? fail bonnx_engine.Error.UnsupportedDType { dtype: ht.dtype().to_onnx() }
+    } else { [] }
+    let has_h0 = initial_h is .Some(_)
+    let y_len = seq_len * num_dir * batch_size * hidden_size
+    let y_data: Vec<f32> = Vec.filled(y_len, 0.0f32)
+    let yh_data: Vec<f32> = Vec.filled(num_dir * batch_size * hidden_size, 0.0f32)
+    let defaults: Vec<str> = ["Tanh"]
+    let direction = params.direction
+    for dir in 0..num_dir {
+        let reverse = direction == "reverse" || (direction == "bidirectional" && dir == 1u64)
+        let (act_name, act_a, act_b) = rnn_act_list(params.activations.view_of(), defaults.view_of(), dir, 0u64, params.activation_alpha.view_of(), params.activation_beta.view_of())
+        for batch in 0..batch_size {
+            let h_state: Vec<f32> = Vec.with_capacity(hidden_size)
+            for j in 0..hidden_size {
+                if has_h0 {
+                    let idx = if params.layout == 1i64 {
+                        ((batch * num_dir + dir) * hidden_size) + j
+                    } else {
+                        ((dir * batch_size + batch) * hidden_size) + j
+                    }
+                    h_state.push(h0v[idx])
+                } else { h_state.push(0.0f32) }
+            }
+            for step in 0..seq_len {
+                let t = if reverse { seq_len - 1u64 - step } else { step }
+                let xbase = if params.layout == 1i64 {
+                    (batch * seq_len + t) * input_size
+                } else {
+                    (t * batch_size + batch) * input_size
+                }
+                let new_h: Vec<f32> = Vec.with_capacity(hidden_size)
+                for j in 0..hidden_size {
+                    let acc = 0.0f32
+                    let wbase = (dir * hidden_size + j) * input_size
+                    for k in 0..input_size { acc += xv[xbase + k] * wv[wbase + k] }
+                    let rbase = (dir * hidden_size + j) * hidden_size
+                    for k in 0..hidden_size { acc += h_state[k] * rv[rbase + k] }
+                    if has_b {
+                        let bbase = dir * 2u64 * hidden_size
+                        acc += bv[bbase + j] + bv[bbase + hidden_size + j]
+                    }
+                    new_h.push(rnn_act(act_name, acc, act_a, act_b)?)
+                }
+                for j in 0..hidden_size { h_state[j] = new_h[j] }
+                let ybase = recurrent_y_index(t, dir, batch, 0u64, seq_len, num_dir, batch_size, hidden_size, params.layout)
+                for j in 0..hidden_size { y_data[ybase + j] = h_state[j] }
+            }
+            let yhbase = recurrent_yh_index(dir, batch, 0u64, num_dir, batch_size, hidden_size, params.layout)
+            for j in 0..hidden_size { yh_data[yhbase + j] = h_state[j] }
+        }
+    }
+    let y_shape = if params.layout == 1i64 {
+        bonnx_core.Shape.new([batch_size, seq_len, num_dir, hidden_size])
+    } else {
+        bonnx_core.Shape.new([seq_len, num_dir, batch_size, hidden_size])
+    }
+    let yh_shape = if params.layout == 1i64 {
+        bonnx_core.Shape.new([batch_size, num_dir, hidden_size])
+    } else {
+        bonnx_core.Shape.new([num_dir, batch_size, hidden_size])
+    }
+    (bonnx_core.Tensor.f32(y_shape, y_data)?, bonnx_core.Tensor.f32(yh_shape, yh_data)?)
+}
+
+pub fn gru_tensor(
+    x: bonnx_core.Tensor,
+    w: bonnx_core.Tensor,
+    r: bonnx_core.Tensor,
+    b: Option<view bonnx_core.Tensor>,
+    initial_h: Option<view bonnx_core.Tensor>,
+    params: RecurrentParams,
+) -> (bonnx_core.Tensor, bonnx_core.Tensor) fails { bonnx_engine.Error, bonnx_core.Error } {
+    if x.dtype() != bonnx_core.DType.F32 || w.dtype() != bonnx_core.DType.F32 || r.dtype() != bonnx_core.DType.F32 {
+        fail bonnx_engine.Error.UnsupportedDType { dtype: x.dtype().to_onnx() }
+    }
+    let xd = x.shape.dims()
+    if xd.len() != 3u64 { fail bonnx_engine.Error.InvalidNode { what: "GRU expects X rank 3" } }
+    let seq_len = if params.layout == 1i64 { xd[1] } else { xd[0] }
+    let batch_size = if params.layout == 1i64 { xd[0] } else { xd[1] }
+    let input_size = xd[2]
+    let wd = w.shape.dims()
+    let rd = r.shape.dims()
+    if wd.len() != 3u64 || rd.len() != 3u64 { fail bonnx_engine.Error.InvalidNode { what: "GRU W/R must be rank 3" } }
+    let num_dir = wd[0]
+    let hidden_size = params.hidden_size
+    if hidden_size == 0u64 || wd[1] != 3u64 * hidden_size || wd[2] != input_size || rd[0] != num_dir || rd[1] != 3u64 * hidden_size || rd[2] != hidden_size {
+        fail bonnx_engine.Error.InvalidNode { what: "GRU weight shape mismatch" }
+    }
+    let xv = x.f32_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f32 view" }
+    let wv = w.f32_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f32 view" }
+    let rv = r.f32_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f32 view" }
+    let bv: [f32] = if b is .Some(bt) {
+        bt.f32_view() ?? fail bonnx_engine.Error.UnsupportedDType { dtype: bt.dtype().to_onnx() }
+    } else { [] }
+    let has_b = b is .Some(_)
+    let h0v: [f32] = if initial_h is .Some(ht) {
+        ht.f32_view() ?? fail bonnx_engine.Error.UnsupportedDType { dtype: ht.dtype().to_onnx() }
+    } else { [] }
+    let has_h0 = initial_h is .Some(_)
+    let y_data: Vec<f32> = Vec.filled(seq_len * num_dir * batch_size * hidden_size, 0.0f32)
+    let yh_data: Vec<f32> = Vec.filled(num_dir * batch_size * hidden_size, 0.0f32)
+    let defaults: Vec<str> = ["Sigmoid", "Tanh"]
+    let direction = params.direction
+    for dir in 0..num_dir {
+        let reverse = direction == "reverse" || (direction == "bidirectional" && dir == 1u64)
+        let (f_name, f_a, f_b) = rnn_act_list(params.activations.view_of(), defaults.view_of(), dir, 0u64, params.activation_alpha.view_of(), params.activation_beta.view_of())
+        let (g_name, g_a, g_b) = rnn_act_list(params.activations.view_of(), defaults.view_of(), dir, 1u64, params.activation_alpha.view_of(), params.activation_beta.view_of())
+        for batch in 0..batch_size {
+            let h_state: Vec<f32> = Vec.with_capacity(hidden_size)
+            for j in 0..hidden_size {
+                if has_h0 {
+                    let idx = if params.layout == 1i64 {
+                        ((batch * num_dir + dir) * hidden_size) + j
+                    } else {
+                        ((dir * batch_size + batch) * hidden_size) + j
+                    }
+                    h_state.push(h0v[idx])
+                } else { h_state.push(0.0f32) }
+            }
+            for step in 0..seq_len {
+                let t = if reverse { seq_len - 1u64 - step } else { step }
+                let xbase = if params.layout == 1i64 {
+                    (batch * seq_len + t) * input_size
+                } else {
+                    (t * batch_size + batch) * input_size
+                }
+                let z: Vec<f32> = Vec.with_capacity(hidden_size)
+                let rr: Vec<f32> = Vec.with_capacity(hidden_size)
+                let h_cand: Vec<f32> = Vec.with_capacity(hidden_size)
+                for j in 0..hidden_size {
+                    // Gate z (slice 0), r (slice 1), h (slice 2).
+                    let z_acc = 0.0f32
+                    let r_acc = 0.0f32
+                    let hdot = 0.0f32
+                    for k in 0..input_size {
+                        let xv_k = xv[xbase + k]
+                        z_acc += xv_k * wv[(dir * 3u64 * hidden_size + j) * input_size + k]
+                        r_acc += xv_k * wv[(dir * 3u64 * hidden_size + hidden_size + j) * input_size + k]
+                        hdot += xv_k * wv[(dir * 3u64 * hidden_size + 2u64 * hidden_size + j) * input_size + k]
+                    }
+                    let z_r_h = 0.0f32
+                    let r_r_h = 0.0f32
+                    for k in 0..hidden_size {
+                        let hk = h_state[k]
+                        z_r_h += hk * rv[(dir * 3u64 * hidden_size + j) * hidden_size + k]
+                        r_r_h += hk * rv[(dir * 3u64 * hidden_size + hidden_size + j) * hidden_size + k]
+                    }
+                    if has_b {
+                        let bbase = dir * 6u64 * hidden_size
+                        z_acc += bv[bbase + j] + bv[bbase + 3u64 * hidden_size + j]
+                        r_acc += bv[bbase + hidden_size + j] + bv[bbase + 4u64 * hidden_size + j]
+                    }
+                    z.push(rnn_act(f_name, z_acc + z_r_h, f_a, f_b)?)
+                    rr.push(rnn_act(f_name, r_acc + r_r_h, f_a, f_b)?)
+                    let hb = if has_b {
+                        let bbase = dir * 6u64 * hidden_size
+                        bv[bbase + 2u64 * hidden_size + j] + bv[bbase + 5u64 * hidden_size + j]
+                    } else { 0.0f32 }
+                    let h_rh = 0.0f32
+                    let rbase = (dir * 3u64 * hidden_size + 2u64 * hidden_size + j) * hidden_size
+                    if params.linear_before_reset {
+                        let t_rh = 0.0f32
+                        for k in 0..hidden_size { t_rh += h_state[k] * rv[rbase + k] }
+                        let rb = if has_b { bv[dir * 6u64 * hidden_size + 5u64 * hidden_size + j] } else { 0.0f32 }
+                        h_rh = rr[j] * (t_rh + rb)
+                    } else {
+                        for k in 0..hidden_size { h_rh += (rr[j] * h_state[k]) * rv[rbase + k] }
+                    }
+                    let h_acc = hdot + h_rh + hb
+                    h_cand.push(rnn_act(g_name, h_acc, g_a, g_b)?)
+                }
+                for j in 0..hidden_size {
+                    h_state[j] = (1.0f32 - z[j]) * h_cand[j] + z[j] * h_state[j]
+                }
+                let ybase = recurrent_y_index(t, dir, batch, 0u64, seq_len, num_dir, batch_size, hidden_size, params.layout)
+                for j in 0..hidden_size { y_data[ybase + j] = h_state[j] }
+            }
+            let yhbase = recurrent_yh_index(dir, batch, 0u64, num_dir, batch_size, hidden_size, params.layout)
+            for j in 0..hidden_size { yh_data[yhbase + j] = h_state[j] }
+        }
+    }
+    let y_shape = if params.layout == 1i64 {
+        bonnx_core.Shape.new([batch_size, seq_len, num_dir, hidden_size])
+    } else {
+        bonnx_core.Shape.new([seq_len, num_dir, batch_size, hidden_size])
+    }
+    let yh_shape = if params.layout == 1i64 {
+        bonnx_core.Shape.new([batch_size, num_dir, hidden_size])
+    } else {
+        bonnx_core.Shape.new([num_dir, batch_size, hidden_size])
+    }
+    (bonnx_core.Tensor.f32(y_shape, y_data)?, bonnx_core.Tensor.f32(yh_shape, yh_data)?)
+}
+
+@inline
+priv fn dot4_rows_f32(
+    a: [f32],
+    a_off: u64,
+    b: [f32],
+    b0: u64,
+    b1: u64,
+    b2: u64,
+    b3: u64,
+    k: u64,
+) -> (f32, f32, f32, f32) {
+    let acc0 = std.simd.f32x8.splat(0.0f32)
+    let acc1 = std.simd.f32x8.splat(0.0f32)
+    let acc2 = std.simd.f32x8.splat(0.0f32)
+    let acc3 = std.simd.f32x8.splat(0.0f32)
+    let p: u64 = 0u64
+    while p + 8u64 <= k {
+        let av = std.simd.f32x8.load_slice(a, a_off + p)
+        acc0 = std.simd.f32x8.fma(av, std.simd.f32x8.load_slice(b, b0 + p), acc0)
+        acc1 = std.simd.f32x8.fma(av, std.simd.f32x8.load_slice(b, b1 + p), acc1)
+        acc2 = std.simd.f32x8.fma(av, std.simd.f32x8.load_slice(b, b2 + p), acc2)
+        acc3 = std.simd.f32x8.fma(av, std.simd.f32x8.load_slice(b, b3 + p), acc3)
+        p += 8u64
+    }
+    let s0 = std.simd.f32x8.reduce_add(acc0)
+    let s1 = std.simd.f32x8.reduce_add(acc1)
+    let s2 = std.simd.f32x8.reduce_add(acc2)
+    let s3 = std.simd.f32x8.reduce_add(acc3)
+    let t0 = 0.0f32; let t1 = 0.0f32; let t2 = 0.0f32; let t3 = 0.0f32
+    while p < k {
+        let av = a[a_off + p]
+        t0 += av * b[b0 + p]
+        t1 += av * b[b1 + p]
+        t2 += av * b[b2 + p]
+        t3 += av * b[b3 + p]
+        p += 1u64
+    }
+    (s0 + t0, s1 + t1, s2 + t2, s3 + t3)
+}
+
+pub fn lstm_tensor(
+    x: bonnx_core.Tensor,
+    w: bonnx_core.Tensor,
+    r: bonnx_core.Tensor,
+    b: Option<view bonnx_core.Tensor>,
+    initial_h: Option<view bonnx_core.Tensor>,
+    initial_c: Option<view bonnx_core.Tensor>,
+    p: Option<view bonnx_core.Tensor>,
+    params: RecurrentParams,
+) -> (bonnx_core.Tensor, bonnx_core.Tensor, bonnx_core.Tensor) fails { bonnx_engine.Error, bonnx_core.Error } {
+    if x.dtype() != bonnx_core.DType.F32 || w.dtype() != bonnx_core.DType.F32 || r.dtype() != bonnx_core.DType.F32 {
+        fail bonnx_engine.Error.UnsupportedDType { dtype: x.dtype().to_onnx() }
+    }
+    let xd = x.shape.dims()
+    if xd.len() != 3u64 { fail bonnx_engine.Error.InvalidNode { what: "LSTM expects X rank 3" } }
+    let seq_len = if params.layout == 1i64 { xd[1] } else { xd[0] }
+    let batch_size = if params.layout == 1i64 { xd[0] } else { xd[1] }
+    let input_size = xd[2]
+    let wd = w.shape.dims()
+    let rd = r.shape.dims()
+    if wd.len() != 3u64 || rd.len() != 3u64 { fail bonnx_engine.Error.InvalidNode { what: "LSTM W/R must be rank 3" } }
+    let num_dir = wd[0]
+    let hidden_size = params.hidden_size
+    if hidden_size == 0u64 || wd[1] != 4u64 * hidden_size || wd[2] != input_size || rd[0] != num_dir || rd[1] != 4u64 * hidden_size || rd[2] != hidden_size {
+        fail bonnx_engine.Error.InvalidNode { what: "LSTM weight shape mismatch" }
+    }
+    let xv = x.f32_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f32 view" }
+    let wv = w.f32_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f32 view" }
+    let rv = r.f32_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f32 view" }
+    let bv: [f32] = if b is .Some(bt) {
+        bt.f32_view() ?? fail bonnx_engine.Error.UnsupportedDType { dtype: bt.dtype().to_onnx() }
+    } else { [] }
+    let has_b = b is .Some(_)
+    let pv: [f32] = if p is .Some(pt) {
+        pt.f32_view() ?? fail bonnx_engine.Error.UnsupportedDType { dtype: pt.dtype().to_onnx() }
+    } else { [] }
+    let has_p = p is .Some(_)
+    let h0v: [f32] = if initial_h is .Some(ht) {
+        ht.f32_view() ?? fail bonnx_engine.Error.UnsupportedDType { dtype: ht.dtype().to_onnx() }
+    } else { [] }
+    let has_h0 = initial_h is .Some(_)
+    let c0v: [f32] = if initial_c is .Some(ct) {
+        ct.f32_view() ?? fail bonnx_engine.Error.UnsupportedDType { dtype: ct.dtype().to_onnx() }
+    } else { [] }
+    let has_c0 = initial_c is .Some(_)
+    let y_data: Vec<f32> = Vec.filled(seq_len * num_dir * batch_size * hidden_size, 0.0f32)
+    let yh_data: Vec<f32> = Vec.filled(num_dir * batch_size * hidden_size, 0.0f32)
+    let yc_data: Vec<f32> = Vec.filled(num_dir * batch_size * hidden_size, 0.0f32)
+    let defaults: Vec<str> = ["Sigmoid", "Tanh", "Tanh"]
+    let direction = params.direction
+    for dir in 0..num_dir {
+        let reverse = direction == "reverse" || (direction == "bidirectional" && dir == 1u64)
+        let (f_name, f_a, f_b) = rnn_act_list(params.activations.view_of(), defaults.view_of(), dir, 0u64, params.activation_alpha.view_of(), params.activation_beta.view_of())
+        let (g_name, g_a, g_b) = rnn_act_list(params.activations.view_of(), defaults.view_of(), dir, 1u64, params.activation_alpha.view_of(), params.activation_beta.view_of())
+        let (h_name, h_a, h_b) = rnn_act_list(params.activations.view_of(), defaults.view_of(), dir, 2u64, params.activation_alpha.view_of(), params.activation_beta.view_of())
+        for batch in 0..batch_size {
+            let h_state: Vec<f32> = Vec.with_capacity(hidden_size)
+            let c_state: Vec<f32> = Vec.with_capacity(hidden_size)
+            for j in 0..hidden_size {
+                let idx = if params.layout == 1i64 {
+                    ((batch * num_dir + dir) * hidden_size) + j
+                } else {
+                    ((dir * batch_size + batch) * hidden_size) + j
+                }
+                h_state.push(if has_h0 { h0v[idx] } else { 0.0f32 })
+                c_state.push(if has_c0 { c0v[idx] } else { 0.0f32 })
+            }
+            let gates: Vec<f32> = Vec.filled(4u64 * hidden_size, 0.0f32)
+            for step in 0..seq_len {
+                let t = if reverse { seq_len - 1u64 - step } else { step }
+                let xbase = if params.layout == 1i64 {
+                    (batch * seq_len + t) * input_size
+                } else {
+                    (t * batch_size + batch) * input_size
+                }
+                let hsv = h_state.view_of()
+                for j in 0..hidden_size {
+                    let w_stem = (dir * 4u64 * hidden_size + j) * input_size
+                    let h_in = hidden_size * input_size
+                    let (x0, x1, x2, x3) = dot4_rows_f32(
+                        xv, xbase, wv,
+                        w_stem, w_stem + h_in, w_stem + 2u64 * h_in, w_stem + 3u64 * h_in,
+                        input_size,
+                    )
+                    let r_stem = (dir * 4u64 * hidden_size + j) * hidden_size
+                    let hh = hidden_size * hidden_size
+                    let (r0, r1, r2, r3) = dot4_rows_f32(
+                        hsv, 0u64, rv,
+                        r_stem, r_stem + hh, r_stem + 2u64 * hh, r_stem + 3u64 * hh,
+                        hidden_size,
+                    )
+                    let g0 = x0 + r0
+                    let g1 = x1 + r1
+                    let g2 = x2 + r2
+                    let g3 = x3 + r3
+                    if has_b {
+                        let bbase = dir * 8u64 * hidden_size
+                        g0 += bv[bbase + j] + bv[bbase + 4u64 * hidden_size + j]
+                        g1 += bv[bbase + hidden_size + j] + bv[bbase + 5u64 * hidden_size + j]
+                        g2 += bv[bbase + 2u64 * hidden_size + j] + bv[bbase + 6u64 * hidden_size + j]
+                        g3 += bv[bbase + 3u64 * hidden_size + j] + bv[bbase + 7u64 * hidden_size + j]
+                    }
+                    gates[j] = g0
+                    gates[hidden_size + j] = g1
+                    gates[2u64 * hidden_size + j] = g2
+                    gates[3u64 * hidden_size + j] = g3
+                }
+                for j in 0..hidden_size {
+                    let i_pre = gates[j]
+                    let o_pre = gates[hidden_size + j]
+                    let f_pre = gates[2u64 * hidden_size + j]
+                    let c_pre = gates[3u64 * hidden_size + j]
+                    let i_val = i_pre
+                    let o_val = o_pre
+                    let f_val = f_pre
+                    if has_p {
+                        let pbase = dir * 3u64 * hidden_size
+                        let ct = c_state[j]
+                        i_val += pv[pbase + j] * ct
+                        f_val += pv[pbase + 2u64 * hidden_size + j] * ct
+                    }
+                    let i_g = rnn_act(f_name, i_val, f_a, f_b)?
+                    let f_g = rnn_act(f_name, f_val, f_a, f_b)?
+                    let c_g = rnn_act(g_name, c_pre, g_a, g_b)?
+                    let c_new = f_g * c_state[j] + i_g * c_g
+                    let o_acc = if has_p { o_val + pv[dir * 3u64 * hidden_size + hidden_size + j] * c_new } else { o_val }
+                    let o_g = rnn_act(f_name, o_acc, f_a, f_b)?
+                    let h_new = o_g * rnn_act(h_name, c_new, h_a, h_b)?
+                    c_state[j] = c_new
+                    h_state[j] = h_new
+                }
+                let ybase = recurrent_y_index(t, dir, batch, 0u64, seq_len, num_dir, batch_size, hidden_size, params.layout)
+                for j in 0..hidden_size { y_data[ybase + j] = h_state[j] }
+            }
+            let yhbase = recurrent_yh_index(dir, batch, 0u64, num_dir, batch_size, hidden_size, params.layout)
+            for j in 0..hidden_size {
+                yh_data[yhbase + j] = h_state[j]
+                yc_data[yhbase + j] = c_state[j]
+            }
+        }
+    }
+    let y_shape = if params.layout == 1i64 {
+        bonnx_core.Shape.new([batch_size, seq_len, num_dir, hidden_size])
+    } else {
+        bonnx_core.Shape.new([seq_len, num_dir, batch_size, hidden_size])
+    }
+    let yh_shape = if params.layout == 1i64 {
+        bonnx_core.Shape.new([batch_size, num_dir, hidden_size])
+    } else {
+        bonnx_core.Shape.new([num_dir, batch_size, hidden_size])
+    }
+    (
+        bonnx_core.Tensor.f32(y_shape.clone(), y_data)?,
+        bonnx_core.Tensor.f32(yh_shape.clone(), yh_data)?,
+        bonnx_core.Tensor.f32(yh_shape, yc_data)?,
+    )
+}
+
+@overflow(wrap)
+priv fn f32_row_add_scaled(mut dst: [f32], row: [f32], scalar: f32, n: u64) {
+    let sv = std.simd.f32x8.splat(scalar)
+    let j: u64 = 0u64
+    while j + 8u64 <= n {
+        let rv = std.simd.f32x8.load_slice(row, j)
+        let acc = std.simd.f32x8.load_slice(dst, j)
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(sv, rv, acc), mut dst, j)
+        j += 8u64
+    }
+    while j < n {
+        dst[j] = std.f32.fma(scalar, row[j], dst[j])
+        j += 1u64
+    }
+}
+
+/// Fused ORT `com.microsoft.DynamicQuantizeLSTM`: operates directly on the
+/// untransposed `[num_dir, K, 4*H]` quantized `W`/`R` tensors with zero
+/// full-weight dequantization copy and zero transpose copy.
+pub fn dynamic_quantize_lstm_tensor(
+    x: bonnx_core.Tensor,
+    w: bonnx_core.Tensor,
+    r: bonnx_core.Tensor,
+    b: Option<view bonnx_core.Tensor>,
+    initial_h: Option<view bonnx_core.Tensor>,
+    initial_c: Option<view bonnx_core.Tensor>,
+    p: Option<view bonnx_core.Tensor>,
+    w_scale: bonnx_core.Tensor,
+    w_zp: Option<view bonnx_core.Tensor>,
+    r_scale: bonnx_core.Tensor,
+    r_zp: Option<view bonnx_core.Tensor>,
+    params: RecurrentParams,
+) -> Option<(bonnx_core.Tensor, bonnx_core.Tensor, bonnx_core.Tensor)> fails { bonnx_engine.Error, bonnx_core.Error } {
+    if x.dtype() != bonnx_core.DType.F32 { return Option.None }
+    let w_dt = w.dtype()
+    let r_dt = r.dtype()
+    if (w_dt != bonnx_core.DType.U8 && w_dt != bonnx_core.DType.I8)
+        || (r_dt != bonnx_core.DType.U8 && r_dt != bonnx_core.DType.I8) {
+        return Option.None
+    }
+    let xd = x.shape.dims()
+    let wd = w.shape.dims()
+    let rd = r.shape.dims()
+    if xd.len() != 3u64 || wd.len() != 3u64 || rd.len() != 3u64 { return Option.None }
+    let num_dir = wd[0]
+    let seq_len = if params.layout == 1i64 { xd[1] } else { xd[0] }
+    let batch_size = if params.layout == 1i64 { xd[0] } else { xd[1] }
+    let input_size = xd[2]
+    let hidden_size = params.hidden_size
+    let h4 = 4u64 * hidden_size
+    if hidden_size == 0u64 || wd[1] != input_size || wd[2] != h4 || rd[0] != num_dir || rd[1] != hidden_size || rd[2] != h4 {
+        return Option.None
+    }
+    let ws_v = w_scale.f32_view() ?? return Option.None
+    let rs_v = r_scale.f32_view() ?? return Option.None
+    if (ws_v.len() != 1u64 && ws_v.len() != num_dir) || (rs_v.len() != 1u64 && rs_v.len() != num_dir) {
+        return Option.None
+    }
+    let w_zps = bonnx_engine.zero_point_vec(w_zp, num_dir)?
+    let r_zps = bonnx_engine.zero_point_vec(r_zp, num_dir)?
+    let xv = x.f32_view() ?? return Option.None
+    let bv: [f32] = if b is .Some(bt) {
+        bt.f32_view() ?? return Option.None
+    } else { [] }
+    let has_b = b is .Some(_)
+    let pv: [f32] = if p is .Some(pt) {
+        pt.f32_view() ?? return Option.None
+    } else { [] }
+    let has_p = p is .Some(_)
+    let h0v: [f32] = if initial_h is .Some(ht) {
+        ht.f32_view() ?? return Option.None
+    } else { [] }
+    let has_h0 = initial_h is .Some(_)
+    let c0v: [f32] = if initial_c is .Some(ct) {
+        ct.f32_view() ?? return Option.None
+    } else { [] }
+    let has_c0 = initial_c is .Some(_)
+    let w_u8: [u8] = if w_dt == bonnx_core.DType.U8 { w.u8_view() ?? return Option.None } else { [] }
+    let w_i8: [i8] = if w_dt == bonnx_core.DType.I8 { w.i8_view() ?? return Option.None } else { [] }
+    let r_u8: [u8] = if r_dt == bonnx_core.DType.U8 { r.u8_view() ?? return Option.None } else { [] }
+    let r_i8: [i8] = if r_dt == bonnx_core.DType.I8 { r.i8_view() ?? return Option.None } else { [] }
+
+    let y_data: Vec<f32> = Vec.filled(seq_len * num_dir * batch_size * hidden_size, 0.0f32)
+    let yh_data: Vec<f32> = Vec.filled(num_dir * batch_size * hidden_size, 0.0f32)
+    let yc_data: Vec<f32> = Vec.filled(num_dir * batch_size * hidden_size, 0.0f32)
+    let defaults: Vec<str> = ["Sigmoid", "Tanh", "Tanh"]
+    let direction = params.direction
+    let w_dir_stride = input_size * h4
+    let r_dir_stride = hidden_size * h4
+    let sb = seq_len * batch_size
+    let xw_all: Vec<f32> = Vec.filled(sb * h4, 0.0f32)
+    let r_buf: Vec<f32> = Vec.filled(r_dir_stride, 0.0f32)
+    let h_state: Vec<f32> = Vec.filled(hidden_size, 0.0f32)
+    let c_state: Vec<f32> = Vec.filled(hidden_size, 0.0f32)
+    let gates: Vec<f32> = Vec.filled(h4, 0.0f32)
+
+    for dir in 0..num_dir {
+        let reverse = direction == "reverse" || (direction == "bidirectional" && dir == 1u64)
+        let (f_name, f_a, f_b) = rnn_act_list(params.activations.view_of(), defaults.view_of(), dir, 0u64, params.activation_alpha.view_of(), params.activation_beta.view_of())
+        let (g_name, g_a, g_b) = rnn_act_list(params.activations.view_of(), defaults.view_of(), dir, 1u64, params.activation_alpha.view_of(), params.activation_beta.view_of())
+        let (h_name, h_a, h_b) = rnn_act_list(params.activations.view_of(), defaults.view_of(), dir, 2u64, params.activation_alpha.view_of(), params.activation_beta.view_of())
+        let ws = if ws_v.len() == 1u64 { ws_v[0] } else { ws_v[dir] }
+        let wz_f = w_zps[dir].to_f32()
+        let rs = if rs_v.len() == 1u64 { rs_v[0] } else { rs_v[dir] }
+        let rz_f = r_zps[dir].to_f32()
+
+        // Precompute `R[dir]` once per direction (contiguous `[H, 4*H]`).
+        let r_base = dir * r_dir_stride
+        let rv_mut = r_buf.view_of_mut()
+        if r_dt == bonnx_core.DType.U8 {
+            for i in 0..r_dir_stride { rv_mut[i] = (r_u8[r_base + i].to_f32() - rz_f) * rs }
+        } else {
+            for i in 0..r_dir_stride { rv_mut[i] = (r_i8[r_base + i].to_f32() - rz_f) * rs }
+        }
+        let rv = r_buf.view_of()
+
+        // Precompute `XW[t_b, 4*H] = X[t_b] @ W[dir] + bias` once for all timesteps.
+        // Stream each row `W[dir, k, 0..4*H]` ONCE into an L1-resident scratch row
+        // `w_tmp`, then FMA across all `sb` timesteps so `W` is read/converted 1x.
+        let xw_mut = xw_all.view_of_mut()
+        let w_base = dir * w_dir_stride
+        let bbase = dir * 8u64 * hidden_size
+        let w_tmp: Vec<f32> = Vec.filled(h4, 0.0f32)
+        for tb in 0..sb {
+            let xbase = tb * input_size
+            let gbase = tb * h4
+            let sum_x: f32 = 0.0f32
+            for k in 0..input_size { sum_x += xv[xbase + k] }
+            let zp_corr = -wz_f * ws * sum_x
+            if has_b {
+                for j in 0..h4 {
+                    xw_mut[gbase + j] = zp_corr + bv[bbase + j] + bv[bbase + h4 + j]
+                }
+            } else {
+                for j in 0..h4 { xw_mut[gbase + j] = zp_corr }
+            }
+        }
+        for k in 0..input_size {
+            let wk = w_base + k * h4
+            let wt_mut = w_tmp.view_of_mut()
+            if w_dt == bonnx_core.DType.U8 {
+                for j in 0..h4 { wt_mut[j] = w_u8[wk + j].to_f32() * ws }
+            } else {
+                for j in 0..h4 { wt_mut[j] = w_i8[wk + j].to_f32() * ws }
+            }
+            let wt = w_tmp.view_of()
+            for tb in 0..sb {
+                let xk = xv[tb * input_size + k]
+                if xk == 0.0f32 { continue }
+                let gbase = tb * h4
+                f32_row_add_scaled(mut xw_mut[gbase .. gbase + h4], wt, xk, h4)
+            }
+        }
+
+        let gv = gates.view_of_mut()
+        for batch in 0..batch_size {
+            for j in 0..hidden_size {
+                let idx = if params.layout == 1i64 {
+                    ((batch * num_dir + dir) * hidden_size) + j
+                } else {
+                    ((dir * batch_size + batch) * hidden_size) + j
+                }
+                h_state[j] = if has_h0 { h0v[idx] } else { 0.0f32 }
+                c_state[j] = if has_c0 { c0v[idx] } else { 0.0f32 }
+            }
+            for step in 0..seq_len {
+                let t = if reverse { seq_len - 1u64 - step } else { step }
+                let tb = if params.layout == 1i64 { batch * seq_len + t } else { t * batch_size + batch }
+                let xw_off = tb * h4
+                for j in 0..h4 { gv[j] = xw_all[xw_off + j] }
+                for k in 0..hidden_size {
+                    let hk = h_state[k]
+                    if hk == 0.0f32 { continue }
+                    let rk = k * h4
+                    f32_row_add_scaled(mut gv, rv[rk .. rk + h4], hk, h4)
+                }
+                for j in 0..hidden_size {
+                    let i_val = gv[j]
+                    let o_val = gv[hidden_size + j]
+                    let f_val = gv[2u64 * hidden_size + j]
+                    let c_pre = gv[3u64 * hidden_size + j]
+                    if has_p {
+                        let pbase = dir * 3u64 * hidden_size
+                        let ct = c_state[j]
+                        i_val += pv[pbase + j] * ct
+                        f_val += pv[pbase + 2u64 * hidden_size + j] * ct
+                    }
+                    let i_g = rnn_act(f_name, i_val, f_a, f_b)?
+                    let f_g = rnn_act(f_name, f_val, f_a, f_b)?
+                    let c_g = rnn_act(g_name, c_pre, g_a, g_b)?
+                    let c_new = f_g * c_state[j] + i_g * c_g
+                    let o_acc = if has_p { o_val + pv[dir * 3u64 * hidden_size + hidden_size + j] * c_new } else { o_val }
+                    let o_g = rnn_act(f_name, o_acc, f_a, f_b)?
+                    let h_new = o_g * rnn_act(h_name, c_new, h_a, h_b)?
+                    c_state[j] = c_new
+                    h_state[j] = h_new
+                }
+                let ybase = recurrent_y_index(t, dir, batch, 0u64, seq_len, num_dir, batch_size, hidden_size, params.layout)
+                for j in 0..hidden_size { y_data[ybase + j] = h_state[j] }
+            }
+            let yhbase = recurrent_yh_index(dir, batch, 0u64, num_dir, batch_size, hidden_size, params.layout)
+            for j in 0..hidden_size {
+                yh_data[yhbase + j] = h_state[j]
+                yc_data[yhbase + j] = c_state[j]
+            }
+        }
+    }
+    let y_shape = if params.layout == 1i64 {
+        bonnx_core.Shape.new([batch_size, seq_len, num_dir, hidden_size])
+    } else {
+        bonnx_core.Shape.new([seq_len, num_dir, batch_size, hidden_size])
+    }
+    let yh_shape = if params.layout == 1i64 {
+        bonnx_core.Shape.new([batch_size, num_dir, hidden_size])
+    } else {
+        bonnx_core.Shape.new([num_dir, batch_size, hidden_size])
+    }
+    Option.Some((
+        bonnx_core.Tensor.f32(y_shape.clone(), y_data)?,
+        bonnx_core.Tensor.f32(yh_shape.clone(), yh_data)?,
+        bonnx_core.Tensor.f32(yh_shape, yc_data)?,
+    ))
+}

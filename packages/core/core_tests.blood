@@ -1,0 +1,135 @@
+namespace bonnx_core
+
+test "dtype round-trips through ONNX codes" {
+    assert DType.F32.to_onnx() == 1i32
+    assert DType.I64.to_onnx() == 7i32
+    assert DType.from_onnx(1) == Option.Some(DType.F32)
+    assert DType.from_onnx(7) == Option.Some(DType.I64)
+    assert DType.from_onnx(99) == Option.None
+    assert DType.U8.element_size() == 1
+    assert DType.F32.element_size() == 4
+    assert DType.I64.element_size() == 8
+    assert DType.U4.bit_width() == 4 && DType.U4.element_size() == 1
+    assert DType.F6E2M3.bit_width() == 6
+    assert DType.Complex128.element_size() == 16
+    assert DType.F8E4M3FN.is_float() && DType.U4.is_int() && DType.Complex64.is_complex()
+    assert DType.F32.is_float() && !DType.I64.is_float()
+    assert DType.I64.is_int() && !DType.F32.is_int()
+    assert DType.from_onnx(28) == Option.Some(DType.F6E3M2)
+    assert DType.F6E3M2.to_onnx() == 28i32
+}
+
+test "shape numel, axes, strides and reshape" {
+    let s = Shape.of_3(2, 3, 4)
+    assert s.rank() == 3
+    assert s.numel() == Option.Some(24)
+    assert s.dim(1) == Option.Some(3)
+    assert s.axis(2) == Option.Some(2)
+    assert s.axis(-1) == Option.Some(2)
+    assert s.axis(3) == Option.None
+    assert s.axis(-4) == Option.None
+    assert s.strides() == [12u64, 4u64, 1u64]
+    assert Shape.scalar().numel() == Option.Some(1)
+    assert Shape.of_1(0).numel() == Option.Some(0)
+    let r = s.reshape([4u64, 6u64])?
+    assert r == Shape.of_2(4, 6)
+    assert (try { let _ = s.reshape([5u64, 5u64])?; false } catch { e => e is .LengthMismatch { .. } })
+}
+
+test "tensor constructors validate lengths and expose views" {
+    let t = Tensor.f32(Shape.of_2(2, 2), [1.0f32, 2.0f32, 3.0f32, 4.0f32])?
+    assert t.dtype() == DType.F32
+    assert t.rank() == 2
+    assert t.numel() == 4
+    assert t.f32_view() == Option.Some([1.0f32, 2.0f32, 3.0f32, 4.0f32])
+    assert t.i64_view() == Option.None
+    assert t.clone().f32_view() == t.f32_view()
+    let q = Tensor.i8(Shape.of_2(1u64, 2u64), [-3i8, 7i8])?
+    assert q.dtype() == DType.I8
+    assert q.i8_view() == Option.Some([-3i8, 7i8])
+    assert q.u8_view() == Option.None
+    assert q.zeros_like().i8_view() == Option.Some([0i8, 0i8])
+    let z = t.zeros_like()
+    assert z.f32_view() == Option.Some([0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    assert (try { let _ = Tensor.f32(Shape.of_2(2, 2), [1.0f32])?; false } catch { e => e is .LengthMismatch { .. } })
+}
+
+test "FP8, E8M0 and FP4 E2M1 conversions match OCP/ONNX encodings" {
+    // E4M3FN: 0, -0, smallest subnormal 2^-9, 1.0, max 448.0, NaN 0x7f
+    assert f8e4m3fn_to_f32(0x00u8) == 0.0f32
+    assert f8e4m3fn_to_f32(0x01u8) == 0.001953125f32
+    assert f8e4m3fn_to_f32(0x38u8) == 1.0f32
+    assert f8e4m3fn_to_f32(0x7eu8) == 448.0f32
+    assert f8e4m3fn_to_f32(0xfeu8) == -448.0f32
+    assert std.f32.is_nan(f8e4m3fn_to_f32(0x7fu8))
+    assert f32_to_f8e4m3fn(1.0f32) == 0x38u8
+    assert f32_to_f8e4m3fn(-448.0f32) == 0xfeu8
+    assert f32_to_f8e4m3fn(1000.0f32) == 0x7eu8
+    assert f32_to_f8e4m3fn(0.001953125f32) == 0x01u8
+
+    // E4M3FNUZ: NaN = 0x80, 1.0 = 0x40, max = 240.0 (0x7f)
+    assert std.f32.is_nan(f8e4m3fnuz_to_f32(0x80u8))
+    assert f8e4m3fnuz_to_f32(0x40u8) == 1.0f32
+    assert f8e4m3fnuz_to_f32(0x7fu8) == 240.0f32
+
+    // E5M2: 1.0 = 0x3c, +inf = 0x7c, -inf = 0xfc, max = 57344.0 (0x7b)
+    assert f8e5m2_to_f32(0x3cu8) == 1.0f32
+    assert f8e5m2_to_f32(0x7bu8) == 57344.0f32
+    assert std.f32.is_infinite(f8e5m2_to_f32(0x7cu8))
+    assert std.f32.is_infinite(f8e5m2_to_f32(0xfcu8))
+    assert f32_to_f8e5m2(1.0f32) == 0x3cu8
+    assert f32_to_f8e5m2(57344.0f32) == 0x7bu8
+    assert f32_to_f8e5m2(100000.0f32) == 0x7cu8
+
+    // E5M2FNUZ: NaN = 0x80, 1.0 = 0x40
+    assert std.f32.is_nan(f8e5m2fnuz_to_f32(0x80u8))
+    assert f8e5m2fnuz_to_f32(0x40u8) == 1.0f32
+
+    // E8M0: 2^(u - 127), NaN = 0xff, RNE narrowing + clamping
+    assert f8e8m0_to_f32(127u8) == 1.0f32
+    assert f8e8m0_to_f32(128u8) == 2.0f32
+    assert f8e8m0_to_f32(126u8) == 0.5f32
+    assert std.f32.is_nan(f8e8m0_to_f32(0xffu8))
+    assert f32_to_f8e8m0(1.0f32) == 127u8
+    assert f32_to_f8e8m0(1.5f32) == 128u8
+    assert f32_to_f8e8m0(3.0f32) == 128u8
+    assert f32_to_f8e8m0(-1.0f32) == 0u8
+    assert f32_to_f8e8m0(std.f32.NAN) == 0xffu8
+    assert f32_to_f8e8m0(std.f32.INFINITY) == 0xfeu8
+    assert f32_to_f8e8m0(std.f32.NEG_INFINITY) == 0x00u8
+
+    // F4E2M1: exact 16-entry signed encoding, RNE narrowing + saturation + -0.0 sign
+    assert f4e2m1_to_f32(0u8) == 0.0f32
+    assert f4e2m1_to_f32(1u8) == 0.5f32
+    assert f4e2m1_to_f32(3u8) == 1.5f32
+    assert f4e2m1_to_f32(7u8) == 6.0f32
+    assert f4e2m1_to_f32(15u8) == -6.0f32
+    assert f32_to_f4e2m1(0.0f32) == 0x0u8
+    assert f32_to_f4e2m1(-0.0f32) == 0x8u8
+    assert f32_to_f4e2m1(0.25f32) == 0x0u8
+    assert f32_to_f4e2m1(0.75f32) == 0x2u8
+    assert f32_to_f4e2m1(1.25f32) == 0x2u8
+    assert f32_to_f4e2m1(1.75f32) == 0x4u8
+    assert f32_to_f4e2m1(2.5f32) == 0x4u8
+    assert f32_to_f4e2m1(5.0f32) == 0x6u8
+    assert f32_to_f4e2m1(9.0f32) == 0x7u8
+    assert f32_to_f4e2m1(-9.0f32) == 0xfu8
+
+    // Sub-byte signed integer and OCP MX FP6 widening helpers
+    assert i4_from_nibble(0x0u8) == 0i8 && i4_from_nibble(0x7u8) == 7i8
+    assert i4_from_nibble(0x8u8) == -8i8 && i4_from_nibble(0xfu8) == -1i8
+    assert i4_to_nibble(-9i8) == 0x8u8 && i4_to_nibble(9i8) == 0x7u8
+    assert i2_from_crumb(0u8) == 0i8 && i2_from_crumb(1u8) == 1i8
+    assert i2_from_crumb(2u8) == -2i8 && i2_from_crumb(3u8) == -1i8
+    assert i2_to_crumb(-5i8) == 2u8 && i2_to_crumb(5i8) == 1u8
+    assert f6e2m3_to_f32(0x00u8) == 0.0f32 && f6e2m3_to_f32(0x08u8) == 1.0f32
+    assert f6e2m3_to_f32(0x1fu8) == 7.5f32 && f6e2m3_to_f32(0x3fu8) == -7.5f32
+    assert f6e3m2_to_f32(0x00u8) == 0.0f32 && f6e3m2_to_f32(0x0cu8) == 1.0f32
+    assert f6e3m2_to_f32(0x1fu8) == 28.0f32 && f6e3m2_to_f32(0x3fu8) == -28.0f32
+    assert f32_to_f6e2m3(0.0f32) == 0x00u8 && f32_to_f6e2m3(-0.0f32) == 0x20u8
+    assert f32_to_f6e2m3(1.0f32) == 0x08u8 && f32_to_f6e2m3(10.0f32) == 0x1fu8
+    assert f32_to_f6e2m3(-10.0f32) == 0x3fu8
+    assert f32_to_f6e3m2(0.0f32) == 0x00u8 && f32_to_f6e3m2(-0.0f32) == 0x20u8
+    assert f32_to_f6e3m2(1.0f32) == 0x0cu8 && f32_to_f6e3m2(50.0f32) == 0x1fu8
+    assert f32_to_f6e3m2(-50.0f32) == 0x3fu8
+}

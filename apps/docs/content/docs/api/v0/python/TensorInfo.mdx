@@ -1,0 +1,25 @@
+---
+title: "TensorInfo"
+---
+
+Normalized graph input or output metadata following ONNX `ValueInfoProto` (`-1` marks a dynamic dimension).
+
+## Attributes
+
+<PyAttributes>
+  <PyAttribute name="name" type="str" />
+
+  <PyAttribute name="dtype" type="str" />
+
+  <PyAttribute name="onnx_dtype" type="int" />
+
+  <PyAttribute name="shape" type="List[int]" />
+
+  <PyAttribute name="kind" type="str" />
+
+  <PyAttribute name="dim_params" type="List[str]" />
+
+  <PyAttribute name="unknown_rank" type="bool" />
+
+  <PyAttribute name="doc_string" type="str" />
+</PyAttributes>

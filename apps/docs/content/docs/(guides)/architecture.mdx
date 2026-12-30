@@ -1,0 +1,60 @@
+---
+title: Architecture
+description: Package layers, execution plan, memory model, and SIMD kernels.
+---
+
+`bonnx` separates data types, model decoding, offline tools, tokenizers, kernels, runtime dispatch, and C/Wasm exports into small Blood packages.
+
+## Workspace layout
+
+<Files>
+  <Folder name="packages" defaultOpen>
+    <File name="core — Shape, 28 DTypes, Tensor storage" />
+    <File name="model — .onnx / .bonnx decoder, fold_constants" />
+    <File name="tools — encoder, checker, registry, quantizer" />
+    <File name="wordpiece — WordPiece tokenizer and Unicode tables" />
+    <File name="tokenizers — BPE, Unigram, SentencePiece .model" />
+    <File name="engine — SIMD kernels, SlotPlan, tensor_pack, value_pack" />
+    <File name="runtime — 235 ops, 7 contrib ops, Session, Compute" />
+    <File name="pipelines — MiniLm, Reranker, model resolver" />
+    <File name="cache — Cache.Memory and Cache.Kv (SST v4)" />
+    <File name="lib — libbonnx.so, bonnx.h, bonnx.wasm" />
+    <File name="embed — bonnx_embed.wasm" />
+    <File name="embed_cli — bonnx-embed native CLI" />
+    <File name="cli — bonnx native CLI" />
+    <File name="bench — kernel benchmarks" />
+  </Folder>
+  <Folder name="sdk" defaultOpen>
+    <File name="ts — @ponraaj/bonnx-sdk (bun:ffi, wasm, hub, worker, pipelines, pack)" />
+    <File name="python — bonnx stdlib ctypes SDK" />
+  </Folder>
+  <Folder name="examples">
+    <File name="cf-worker — Cloudflare Workers Free-plan example" />
+  </Folder>
+</Files>
+
+## Dependency layers
+
+```text
+bonnx_cli   bonnx_embed_cli   bonnx_lib   bonnx_embed   bonnx_bench
+    |              |              |            |             |
+    +--------------+--------------+------------+             |
+    |          bonnx_pipelines -- bonnx_tokenizers -- bonnx_wordpiece
+    |                  |
+    |             bonnx_runtime -- bonnx_engine -- bonnx_model -- pkg/proto
+    |                  |               |              |
+    |                  |               |              +-- std.compress
+    |                  |               +-- bonnx_core
+    +-- bonnx_tools ---+               +-- pkg/regex, pkg/image
+    +-- bonnx_cache -- pkg/kv
+```
+
+## Execution and memory model
+
+- **Ownership:** Functions borrow input tensors and move output tensors.
+- **`SlotPlan`:** Maps tensor names to integer slots so warm inference does not hash strings.
+- **Prepacked weights:** `MatMulInteger` uses `PackedI8`. `ConvInteger` and `QLinearConv` use `PackedConvI8`. Dead raw weights are dropped after packing.
+- **`BufferPool`:** Recycles exact-size `f32`, `i32`, and `u8` buffers across `DynamicQuantizeLinear`, `Cast(I32->F32)`, binary ops, unary ops, `Transpose`, `LayerNormalization`, `ConvInteger`, and fused ops.
+- **SIMD:** `ConvInteger` and `QLinearConv` use `std.simd.u8x32.usdot` and `std.simd.i8x32.sdot` (32 elements per instruction). `MatMulInteger` and `FusedQuantLinear` use `i16x16.madd`.
+- **Dead-branch pruning:** `Session.run_outputs` computes backward reachability from requested output names and skips unreachable nodes.
+- **Handle safety:** C and Wasm handles use generation-tagged `std.hot` boxes (`ERR_BAD_HANDLE = -8` on reuse or double-free).

@@ -1,0 +1,11 @@
+{
+  "title": "v0",
+  "description": "bonnx v0.x API reference",
+  "root": "version",
+  "pagesIndex": "index",
+  "pages": [
+    "typescript",
+    "python",
+    "c-abi"
+  ]
+}

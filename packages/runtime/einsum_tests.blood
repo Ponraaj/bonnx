@@ -1,0 +1,48 @@
+namespace bonnx_runtime
+
+test "Einsum transpose, sum, inner product, trace and ellipsis" {
+    let x = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.of_2(2u64, 3u64),
+        [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0],
+    )?
+    let t = einsum_unary_tensor(x, "ij->ji")?
+    assert t.shape == bonnx_core.Shape.of_2(3u64, 2u64)
+    assert t.f32_view() == Option.Some([1.0f32, 4.0, 2.0, 5.0, 3.0, 6.0])
+    let s = einsum_unary_tensor(x, "ij->i")?
+    assert s.f32_view() == Option.Some([6.0f32, 15.0])
+    let sq = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.of_2(3u64, 3u64),
+        [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0],
+    )?
+    let tr = einsum_unary_tensor(sq, "ii->")?
+    assert tr.shape == bonnx_core.Shape.scalar()
+    assert tr.f32_view() == Option.Some([15.0f32])
+    let a = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(3u64), [1.0f32, 2.0, 3.0])?
+    let b = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(3u64), [4.0f32, 5.0, 6.0])?
+    let dot = einsum_binary_tensor(a, b, "i,i->")?
+    assert dot.f32_view() == Option.Some([32.0f32])
+    let ba = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.new([2u64, 2u64, 3u64]),
+        [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0],
+    )?
+    let bb = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.new([2u64, 3u64, 2u64]),
+        [1.0f32, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+    )?
+    let bm = einsum_binary_tensor(ba, bb, "...ij,...jk->...ik")?
+    assert bm.shape == bonnx_core.Shape.new([2u64, 2u64, 2u64])
+    let bv = bm.f32_view() ?? []
+    assert std.f32.abs(bv[0] - 4.0f32) < 0.00001f32
+    assert std.f32.abs(bv[1] - 5.0f32) < 0.00001f32
+    assert std.f32.abs(bv[7] - 33.0f32) < 0.00001f32
+}
+
+test "Einsum handles three operands through the general plan" {
+    let a = bonnx_core.Tensor.f32(bonnx_core.Shape.of_2(2u64, 3u64), [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0])?
+    let b = bonnx_core.Tensor.f32(bonnx_core.Shape.of_2(3u64, 2u64), [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0])?
+    let c = bonnx_core.Tensor.f32(bonnx_core.Shape.of_2(2u64, 2u64), [1.0f32, 0.0, 0.0, 1.0])?
+    let y = einsum_tensors([a, b, c], "ij,jk,kl->il")?
+    assert y.shape == bonnx_core.Shape.of_2(2u64, 2u64)
+    // a @ b = [[22,28],[49,64]]
+    assert y.f32_view() == Option.Some([22.0f32, 28.0, 49.0, 64.0])
+}

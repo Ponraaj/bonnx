@@ -1,0 +1,364 @@
+---
+title: "Embedder"
+---
+
+Reusable pure-Blood embedding session (context-manager safe).
+
+Backed by a generation-tagged `std.hot` handle; calls after `close()` raise
+`BonnxError` with code `-8`.
+
+## Attributes
+
+<PyAttributes>
+  <PyAttribute name="dim" type="int" value="int(lib.bonnx_embedder_dim(handle))">
+    Output embedding vector dimension reported by the session.
+  </PyAttribute>
+</PyAttributes>
+
+## Functions
+
+<PyFunction name="__init__" type="(lib, handle) -> None" kind="constructor">
+  <PySourceCode>
+    ```python
+    def __init__(self, lib: ctypes.CDLL, handle: int) -> None:
+        self._lib = lib
+        self._handle = handle
+        self._closed = False
+        self.dim = int(lib.bonnx_embedder_dim(handle))
+    ```
+  </PySourceCode>
+
+  <div>
+    <PyParameter name="lib" type="ctypes.CDLL" />
+
+    <PyParameter name="handle" type="int" />
+  </div>
+
+  <PyFunctionReturn type="None" />
+</PyFunction>
+
+<PyFunction name="from_hub" type="(repo_id, *, revision='main', dtype='auto', model_file=None, subfolder=None, prefer_bundle=True, tokenizer_file='tokenizer.json', token=None, endpoint=None, cache_dir=None, headers=None, max_length=0, lib_path=None) -> Embedder">
+  Download an embedding model from Hugging Face Hub and open a session.
+
+  <PySourceCode>
+    ```python
+    @classmethod
+    def from_hub(
+        cls,
+        repo_id: str,
+        *,
+        revision: str = "main",
+        dtype: HubDType = "auto",
+        model_file: Optional[str] = None,
+        subfolder: Optional[str] = None,
+        prefer_bundle: bool = True,
+        tokenizer_file: str = "tokenizer.json",
+        token: Optional[str] = None,
+        endpoint: Optional[str] = None,
+        cache_dir: Optional[PathLike] = None,
+        headers: Optional[Mapping[str, str]] = None,
+        max_length: int = 0,
+        lib_path: Optional[PathLike] = None,
+    ) -> Embedder:
+        """Download an embedding model from Hugging Face Hub and open a session."""
+        hf = load_from_hub(
+            repo_id,
+            revision=revision,
+            dtype=dtype,
+            model_file=model_file,
+            subfolder=subfolder,
+            prefer_bundle=prefer_bundle,
+            include_tokenizer=True,
+            tokenizer_file=tokenizer_file,
+            token=token,
+            endpoint=endpoint,
+            cache_dir=cache_dir,
+            headers=headers,
+        )
+        if hf["is_bundle"]:
+            return cls.open(hf["model"], max_length=max_length, lib_path=lib_path)
+        if "tokenizer" not in hf:
+            raise HubError("repository does not contain tokenizer.json (required for Embedder)", repo_id)
+        return cls.open(
+            model=hf["model"],
+            tokenizer=hf["tokenizer"],
+            external=hf.get("external"),
+            max_length=max_length,
+            lib_path=lib_path,
+        )
+    ```
+  </PySourceCode>
+
+  <div>
+    <PyParameter name="repo_id" type="str" />
+
+    <PyParameter name="revision" type="str" value="'main'" />
+
+    <PyParameter name="dtype" type="HubDType" value="'auto'" />
+
+    <PyParameter name="model_file" type="Optional[str]" value="None" />
+
+    <PyParameter name="subfolder" type="Optional[str]" value="None" />
+
+    <PyParameter name="prefer_bundle" type="bool" value="True" />
+
+    <PyParameter name="tokenizer_file" type="str" value="'tokenizer.json'" />
+
+    <PyParameter name="token" type="Optional[str]" value="None" />
+
+    <PyParameter name="endpoint" type="Optional[str]" value="None" />
+
+    <PyParameter name="cache_dir" type="Optional[PathLike]" value="None" />
+
+    <PyParameter name="headers" type="Optional[Mapping[str, str]]" value="None" />
+
+    <PyParameter name="max_length" type="int" value="0" />
+
+    <PyParameter name="lib_path" type="Optional[PathLike]" value="None" />
+  </div>
+
+  <PyFunctionReturn type="bonnx.Embedder" />
+</PyFunction>
+
+<PyFunction name="open" type="(source=None, *, model=None, tokenizer=None, external=None, max_length=0, lib_path=None) -> Embedder">
+  Open an embedding session from a `.bonnx` bundle or separate model/tokenizer inputs.
+
+  `Embedder.open("minilm.bonnx")`
+  `Embedder.open(bundle_bytes)`
+  `Embedder.open(model="model.onnx", tokenizer="tokenizer.json")`
+  `Embedder.open(model="model.onnx", tokenizer="tok.json", external=("weights.bin", "weights.bin"))`
+
+  <PySourceCode>
+    ```python
+    @classmethod
+    def open(
+        cls,
+        source: Optional[BytesOrPath] = None,
+        *,
+        model: Optional[BytesOrPath] = None,
+        tokenizer: Optional[BytesOrPath] = None,
+        external: Optional[ExternalWeights] = None,
+        max_length: int = 0,
+        lib_path: Optional[PathLike] = None,
+    ) -> Embedder:
+        """Open an embedding session from a `.bonnx` bundle or separate model/tokenizer inputs.
+
+        Examples:
+            `Embedder.open("minilm.bonnx")`
+            `Embedder.open(bundle_bytes)`
+            `Embedder.open(model="model.onnx", tokenizer="tokenizer.json")`
+            `Embedder.open(model="model.onnx", tokenizer="tok.json", external=("weights.bin", "weights.bin"))`
+        """
+        _validate_open_args(source, model, tokenizer, external)
+        lib = _load_lib(lib_path)
+        if source is not None:
+            data = _read_bytes(source)
+            h = int(lib.bonnx_embedder_open_bundle(data, len(data), max_length))
+        elif external is not None:
+            assert model is not None and tokenizer is not None
+            mb = _read_bytes(model)
+            tb = _read_bytes(tokenizer)
+            nb = external[0].encode("utf-8")
+            eb = _read_bytes(external[1])
+            h = int(lib.bonnx_embedder_open_external(mb, len(mb), nb, len(nb), eb, len(eb), tb, len(tb), max_length))
+        else:
+            assert model is not None and tokenizer is not None
+            mb = _read_bytes(model)
+            tb = _read_bytes(tokenizer)
+            h = int(lib.bonnx_embedder_open(mb, len(mb), tb, len(tb), max_length))
+        if h == 0:
+            raise BonnxError(-3, "Embedder.open")
+        return cls(lib, h)
+    ```
+  </PySourceCode>
+
+  <div>
+    <PyParameter name="source" type="Optional[BytesOrPath]" value="None" />
+
+    <PyParameter name="model" type="Optional[BytesOrPath]" value="None" />
+
+    <PyParameter name="tokenizer" type="Optional[BytesOrPath]" value="None" />
+
+    <PyParameter name="external" type="Optional[ExternalWeights]" value="None" />
+
+    <PyParameter name="max_length" type="int" value="0" />
+
+    <PyParameter name="lib_path" type="Optional[PathLike]" value="None" />
+  </div>
+
+  <PyFunctionReturn type="bonnx.Embedder" />
+</PyFunction>
+
+<PyFunction name="embed" type="(text) -> List[float]">
+  Compute the embedding vector for a single UTF-8 string.
+
+  **Raises**
+
+  * `BonnxError`: With code `-8` if closed, or negative ABI code on failure.
+
+  <PySourceCode>
+    ```python
+    def embed(self, text: str) -> List[float]:
+        """Compute the embedding vector for a single UTF-8 string.
+
+        Raises:
+            BonnxError: With code `-8` if closed, or negative ABI code on failure.
+        """
+        if self._closed:
+            raise BonnxError(-8, "embedder is closed")
+        cap = self.dim if self.dim > 0 else 4096
+        raw = text.encode("utf-8")
+        out = (ctypes.c_float * cap)()
+        rc = int(self._lib.bonnx_embedder_embed_f32(self._handle, raw, len(raw), out, cap))
+        if rc < 0:
+            raise BonnxError(rc, "embed")
+        return [float(out[i]) for i in range(rc)]
+    ```
+  </PySourceCode>
+
+  <div>
+    <PyParameter name="text" type="str" />
+  </div>
+
+  <PyFunctionReturn type="typing.List[float]" />
+</PyFunction>
+
+<PyFunction name="embed_batch" type="(texts) -> List[List[float]]">
+  Compute embeddings for multiple UTF-8 strings in one ABI call.
+
+  **Raises**
+
+  * `BonnxError`: With code `-8` if closed, or negative ABI code on failure.
+
+  <PySourceCode>
+    ```python
+    def embed_batch(self, texts: Iterable[str]) -> List[List[float]]:
+        """Compute embeddings for multiple UTF-8 strings in one ABI call.
+
+        Returns:
+            List of embedding vectors aligned with input order.
+
+        Raises:
+            BonnxError: With code `-8` if closed, or negative ABI code on failure.
+        """
+        if self._closed:
+            raise BonnxError(-8, "embedder is closed")
+        items = list(texts)
+        if not items:
+            return []
+        d = self.dim if self.dim > 0 else 4096
+        blob, lengths = _pack_texts(items)
+        out = (ctypes.c_float * (len(items) * d))()
+        rc = int(self._lib.bonnx_embedder_embed_batch_f32(self._handle, blob, len(blob), lengths, len(items), out, len(out)))
+        if rc < 0:
+            raise BonnxError(rc, "embed_batch")
+        row_dim = rc // len(items)
+        return [[float(out[r * row_dim + c]) for c in range(row_dim)] for r in range(len(items))]
+    ```
+  </PySourceCode>
+
+  <div>
+    <PyParameter name="texts" type="Iterable[str]" />
+  </div>
+
+  <PyFunctionReturn type="typing.List[typing.List[float]]">
+    List of embedding vectors aligned with input order.
+  </PyFunctionReturn>
+</PyFunction>
+
+<PyFunction name="search" type="(query, corpus, k) -> List[TopKHit]">
+  Embed `query` and rank row-major `corpus` (`[n_docs * dim]`) in one ABI call.
+
+  **Raises**
+
+  * `BonnxError`: With code `-8` if closed, or negative ABI code on failure.
+
+  <PySourceCode>
+    ```python
+    def search(self, query: str, corpus: Sequence[float], k: int) -> List[TopKHit]:
+        """Embed `query` and rank row-major `corpus` (`[n_docs * dim]`) in one ABI call.
+
+        Returns:
+            List of `(row_index, cosine_score)` tuples sorted by descending similarity.
+
+        Raises:
+            BonnxError: With code `-8` if closed, or negative ABI code on failure.
+        """
+        if self._closed:
+            raise BonnxError(-8, "embedder is closed")
+        n_docs = len(corpus) // self.dim if self.dim > 0 else k
+        want = max(1, min(k, n_docs))
+        qb = query.encode("utf-8")
+        c_arr = (ctypes.c_float * len(corpus))(*corpus)
+        out_idx = (ctypes.c_uint32 * want)()
+        out_scores = (ctypes.c_float * want)()
+        rc = int(self._lib.bonnx_embedder_embed_and_search_f32(self._handle, qb, len(qb), c_arr, len(corpus), want, out_idx, want, out_scores, want))
+        if rc < 0:
+            raise BonnxError(rc, "search")
+        return [(int(out_idx[i]), float(out_scores[i])) for i in range(rc)]
+    ```
+  </PySourceCode>
+
+  <div>
+    <PyParameter name="query" type="str" />
+
+    <PyParameter name="corpus" type="Sequence[float]" />
+
+    <PyParameter name="k" type="int" />
+  </div>
+
+  <PyFunctionReturn type="typing.List[bonnx.TopKHit]">
+    List of `(row_index, cosine_score)` tuples sorted by descending similarity.
+  </PyFunctionReturn>
+</PyFunction>
+
+<PyFunction name="close" type="() -> None">
+  Release the underlying session handle. Safe to call multiple times.
+
+  <PySourceCode>
+    ```python
+    def close(self) -> None:
+        """Release the underlying session handle. Safe to call multiple times."""
+        if not self._closed:
+            self._closed = True
+            self._lib.bonnx_embedder_free(self._handle)
+    ```
+  </PySourceCode>
+
+  <PyFunctionReturn type="None" />
+</PyFunction>
+
+<PyFunction name="__enter__" type="() -> Embedder">
+  <PySourceCode>
+    ```python
+    def __enter__(self) -> Embedder:
+        return self
+    ```
+  </PySourceCode>
+
+  <PyFunctionReturn type="bonnx.Embedder" />
+</PyFunction>
+
+<PyFunction name="__exit__" type="(exc_type, exc_val, exc_tb) -> None">
+  <PySourceCode>
+    ```python
+    def __exit__(
+        self,
+        exc_type: Optional[type[BaseException]],
+        exc_val: Optional[BaseException],
+        exc_tb: Optional[TracebackType],
+    ) -> None:
+        self.close()
+    ```
+  </PySourceCode>
+
+  <div>
+    <PyParameter name="exc_type" type="Optional[type[BaseException]]" />
+
+    <PyParameter name="exc_val" type="Optional[BaseException]" />
+
+    <PyParameter name="exc_tb" type="Optional[TracebackType]" />
+  </div>
+
+  <PyFunctionReturn type="None" />
+</PyFunction>

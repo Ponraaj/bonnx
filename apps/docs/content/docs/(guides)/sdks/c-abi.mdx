@@ -1,0 +1,37 @@
+---
+title: C ABI & WebAssembly
+description: Overview, build commands, and error codes for libbonnx.so, bonnx.h, and bonnx.wasm.
+---
+
+`packages/lib` builds one pure-Blood export surface to `libbonnx.so` (with `bonnx.h`) and zero-import `bonnx.wasm`.
+`packages/embed` builds the smaller WordPiece-only `bonnx_embed.wasm`.
+
+## Build commands
+
+```sh
+blood build bonnx_lib.bonnx_version --emit cdylib --emit-header bonnx.h --lto thin --opt 3 -o libbonnx.so
+blood build bonnx_lib.bonnx_version --target wasm32-unknown-unknown --emit cdylib --lto thin --opt 3 -o bonnx.wasm
+blood build bonnx_embed.bonnx_version --target wasm32-unknown-unknown --emit cdylib --lto thin --opt 3 -o bonnx_embed.wasm
+```
+
+## Error codes
+
+| Code | Meaning |
+| --- | --- |
+| `-1` | Invalid text or UTF-8 input |
+| `-2` | Output buffer too small |
+| `-4` | Unsupported operator or dtype |
+| `-5` | Runtime or validation error |
+| `-6` | Missing requested output |
+| `-8` | Invalid, freed, or reused handle |
+
+## Shrinking Wasm with `bonnx-pack`
+
+Use `bonnx-pack` (`@ponraaj/bonnx-sdk/pack`) to shrink `bonnx.wasm` with in-process `wasmshake@0.10.4`.
+See [TypeScript & Wasm SDK](/docs/sdks/typescript) for `safe`, `aggressive`, and `--verify-shake` examples.
+
+## API reference
+
+<Cards>
+  <Card title="C ABI Reference" href="/docs/api/v0/c-abi" description="C header functions, return codes, and WebAssembly export tables." />
+</Cards>

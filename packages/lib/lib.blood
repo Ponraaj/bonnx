@@ -1,0 +1,1507 @@
+/// Pure-Blood C ABI and WebAssembly library exports for `bonnx`.
+///
+/// All functions operate purely on caller-provided buffers (no host filesystem
+/// calls required), so the exact same code builds both as a native shared
+/// library (`libbonnx.so` + `bonnx.h`) and as a callable WebAssembly module
+/// (`bonnx_lib.wasm`).
+///
+/// Error return codes (negative):
+///   -1  malformed UTF-8 or JSON input
+///   -2  caller output buffer too small
+///   -3  malformed ONNX protobuf / invalid model
+///   -4  unsupported operator or dtype
+///   -5  runtime / tensor error
+///   -6  tokenizer error
+///   -7  missing expected output tensor
+///   -8  invalid, stale, or already-freed session handle
+namespace bonnx_lib
+
+pub const ERR_BAD_TEXT: i64 = -1i64
+pub const ERR_BUF_TOO_SMALL: i64 = -2i64
+pub const ERR_BAD_MODEL: i64 = -3i64
+pub const ERR_UNSUPPORTED: i64 = -4i64
+pub const ERR_RUNTIME: i64 = -5i64
+pub const ERR_TOKENIZER: i64 = -6i64
+pub const ERR_MISSING_OUTPUT: i64 = -7i64
+pub const ERR_BAD_HANDLE: i64 = -8i64
+
+struct EmbedHandle {
+    session: bonnx_runtime.Session
+    tok: bonnx_tokenizers.Tokenizer
+    max_len: u64
+    dim: u64
+    normalize: bool
+    output_name: str
+}
+
+priv fn infer_hidden_dim(graph: bonnx_model.Graph) -> u64 {
+    let out_name = bonnx_pipelines.pick_embed_output_name(graph)
+    bonnx_pipelines.infer_embed_dim(graph, out_name)
+}
+
+priv fn dot_f32_simd(a: [f32], b: [f32]) -> f32 {
+    let n = a.len()
+    let acc = std.simd.f32x8.splat(0.0f32)
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let va = std.simd.f32x8.load_slice(a, i)
+        let vb = std.simd.f32x8.load_slice(b, i)
+        acc = std.simd.f32x8.add(acc, std.simd.f32x8.mul(va, vb))
+        i += 8u64
+    }
+    let sum = std.simd.f32x8.reduce_add(acc)
+    while i < n {
+        sum += a[i] * b[i]
+        i += 1u64
+    }
+    sum
+}
+
+struct RerankHandle {
+    runner: bonnx_pipelines.Reranker
+}
+
+@derive(std.Json)
+struct OpsetOut {
+    domain: str
+    version: i64
+}
+
+@derive(std.Json)
+struct InspectOut {
+    bytes: u64
+    ir_version: i64
+    producer_name: str
+    producer_version: str
+    opsets: Vec<OpsetOut>
+    nodes: u64
+    initializers: u64
+    value_info: u64
+    functions: u64
+}
+
+@derive(std.Json)
+struct CheckOut {
+    ok: bool
+    node_count: u64
+    implemented_nodes: u64
+    unsupported_nodes: u64
+    unknown_nodes: u64
+    errors: Vec<str>
+    warnings: Vec<str>
+}
+
+priv fn write_bytes(src: [u8], mut out: [u8]) -> i64 {
+    let n = src.len()
+    if n > out.len() { return ERR_BUF_TOO_SMALL }
+    for i in 0..n { out[i] = src[i] }
+    n.to_i64()
+}
+
+priv fn write_str(s: str, mut out: [u8]) -> i64 {
+    let raw = std.bytes.of_str(s)
+    write_bytes(raw.view_of(), mut out)
+}
+
+/// Return packed semantic version: `(major << 16) | (minor << 8) | patch`.
+/// Currently `0.1.0` -> `0x000100`.
+@export("bonnx_version")
+pub fn bonnx_version() -> u32 {
+    0x000100u32
+}
+
+/// Return the total number of ONNX v1.24 operator schemas implemented by `bonnx`.
+@export("bonnx_op_count")
+pub fn bonnx_op_count() -> u32 {
+    let a = bonnx_runtime.supported_ops().len()
+    let b = bonnx_runtime.supported_ml_ops().len()
+    let c = bonnx_runtime.supported_training_ops().len()
+    (a + b + c).to_u32()
+}
+
+/// Decode an in-memory ONNX model (plain, `.gz`, or `.zst`) and write a JSON
+/// summary into `out`. Returns bytes written, or a negative error code.
+@export("bonnx_inspect_json")
+pub fn bonnx_inspect_json(model_bytes: [u8], mut out: [u8]) -> i64 {
+    try {
+        let model = bonnx_model.Model.decode(model_bytes)?
+        let opsets: Vec<OpsetOut> = Vec.with_capacity(model.opsets.len())
+        for o in model.opsets {
+            let domain: str = if o.domain.len() == 0u64 { "ai.onnx" } else { o.domain.clone() }
+            opsets.push(OpsetOut { domain, version: o.version })
+        }
+        let payload = InspectOut {
+            bytes: model_bytes.len(),
+            ir_version: model.ir_version,
+            producer_name: model.producer_name,
+            producer_version: model.producer_version,
+            opsets,
+            nodes: model.graph.nodes.len(),
+            initializers: model.graph.initializers.len(),
+            value_info: model.graph.value_info.len(),
+            functions: model.functions.len(),
+        }
+        write_str(std.json.encode(payload), mut out)
+    } catch {
+        proto.Error { .. } => ERR_BAD_MODEL,
+        bonnx_model.Error.MissingGraph => ERR_BAD_MODEL,
+        bonnx_model.Error.UnsupportedVersion { .. } => ERR_BAD_MODEL,
+        bonnx_model.Error.InvalidModel { .. } => ERR_BAD_MODEL,
+        bonnx_model.Error.InvalidType { .. } => ERR_BAD_MODEL,
+        bonnx_model.Error.DecompressFailed { .. } => ERR_BAD_MODEL,
+    }
+}
+
+/// Validate an in-memory ONNX model (plain/`.gz`/`.zst`) or `.bonnx` bundle
+/// and write a JSON validation report into `out`.
+/// Returns bytes written, or a negative error code.
+@export("bonnx_check_json")
+pub fn bonnx_check_json(model_bytes: [u8], mut out: [u8]) -> i64 {
+    try {
+        let supported = bonnx_runtime.supported_ops()
+        let supported_ml = bonnx_runtime.supported_ml_ops()
+        let supported_preview = bonnx_runtime.supported_training_ops()
+        let supported_contrib = bonnx_runtime.supported_contrib_ops()
+        let report = if bonnx_model.is_bundle(model_bytes) {
+            let bundle = bonnx_model.Bundle.decode(model_bytes)?
+            let model = bonnx_model.Model.decode(bundle.model_bytes.view_of())?
+            let rep = bonnx_tools.validate_full_with_contrib(model, supported.view_of(), supported_ml.view_of(), supported_preview.view_of(), supported_contrib.view_of())
+            if bundle.snapshot_bytes.len() > 0u64 {
+                let snap_ok = true
+                let snap = try {
+                    bonnx_engine.decode_packed_snapshot(bundle.snapshot_bytes.view_of())?
+                } catch {
+                    e => {
+                        rep.errors.push("bundle snapshot decode failed: ${std.text.show(e)}")
+                        rep.ok = false
+                        snap_ok = false
+                        Map.new<str, bonnx_engine.PackedI8>()
+                    },
+                }
+                if snap_ok {
+                    for init in model.graph.initializers {
+                        if bonnx_tools.is_snapshot_tensor(init) && !snap.contains_str(init.name) {
+                            rep.errors.push("bundle snapshot missing stripped initializer '${init.name}'")
+                            rep.ok = false
+                        }
+                    }
+                }
+            } else {
+                for init in model.graph.initializers {
+                    if bonnx_tools.is_snapshot_tensor(init) {
+                        rep.errors.push("bundle missing snapshot section required by initializer '${init.name}'")
+                        rep.ok = false
+                    }
+                }
+            }
+            let tok_ok = try {
+                let tok_str = std.text.from_utf8_slice(bundle.tokenizer_bytes.view_of())?
+                let _ = bonnx_tokenizers.Tokenizer.from_tokenizer_json(tok_str, if bundle.meta.max_length == 0u64 { 512u64 } else { bundle.meta.max_length })?
+                true
+            } catch {
+                std.Malformed { .. } => { rep.errors.push("bundle tokenizer invalid: malformed UTF-8"); false },
+                std.json.Bad { .. } => { rep.errors.push("bundle tokenizer invalid: malformed JSON"); false },
+                bonnx_wordpiece.Error.MissingSpecialToken { token } => { rep.errors.push("bundle tokenizer missing special token '${token}'"); false },
+                bonnx_wordpiece.Error.InvalidTokenizerJson { what } => { rep.errors.push("bundle tokenizer invalid: ${what}"); false },
+            }
+            if !tok_ok { rep.ok = false }
+            rep
+        } else {
+            let model = bonnx_model.Model.decode(model_bytes)?
+            bonnx_tools.validate_full_with_contrib(model, supported.view_of(), supported_ml.view_of(), supported_preview.view_of(), supported_contrib.view_of())
+        }
+        let payload = CheckOut {
+            ok: report.ok,
+            node_count: report.node_count,
+            implemented_nodes: report.implemented_nodes,
+            unsupported_nodes: report.unsupported_nodes,
+            unknown_nodes: report.unknown_nodes,
+            errors: report.errors,
+            warnings: report.warnings,
+        }
+        write_str(std.json.encode(payload), mut out)
+    } catch {
+        proto.Error { .. } => ERR_BAD_MODEL,
+        bonnx_model.Error.MissingGraph => ERR_BAD_MODEL,
+        bonnx_model.Error.UnsupportedVersion { .. } => ERR_BAD_MODEL,
+        bonnx_model.Error.InvalidModel { .. } => ERR_BAD_MODEL,
+        bonnx_model.Error.InvalidType { .. } => ERR_BAD_MODEL,
+        bonnx_model.Error.DecompressFailed { .. } => ERR_BAD_MODEL,
+    }
+}
+
+/// Tokenize UTF-8 `text` using an in-memory HuggingFace `tokenizer.json`
+/// (auto-dispatches WordPiece, byte-level BPE, or Unigram). Writes token IDs
+/// into `out_ids` and returns the token count, or a negative error code.
+@export("bonnx_tokenize_ids")
+pub fn bonnx_tokenize_ids(
+    tok_json: [u8],
+    text: [u8],
+    max_len: u32,
+    mut out_ids: [i64],
+) -> i64 {
+    let ml: u64 = if max_len == 0u32 { 512u64 } else { max_len.to_u64() }
+    try {
+        let tok_raw = std.text.from_utf8_slice(tok_json)?
+        let text_str = std.text.from_utf8_slice(text)?
+        let tok = bonnx_tokenizers.Tokenizer.from_tokenizer_json(tok_raw, ml)?
+        let enc = tok.encode(text_str, ml)
+        let n = enc.ids.len()
+        if n > out_ids.len() { return ERR_BUF_TOO_SMALL }
+        for i in 0..n { out_ids[i] = enc.ids[i] }
+        n.to_i64()
+    } catch {
+        std.Malformed { .. } => ERR_BAD_TEXT,
+        std.json.Bad { .. } => ERR_BAD_TEXT,
+        bonnx_wordpiece.Error.MissingSpecialToken { .. } => ERR_TOKENIZER,
+        bonnx_wordpiece.Error.InvalidTokenizerJson { .. } => ERR_TOKENIZER,
+    }
+}
+
+/// Decode token `ids` back to UTF-8 text using an in-memory HuggingFace
+/// `tokenizer.json` (auto-dispatches WordPiece, byte-level BPE, or Unigram).
+/// Writes UTF-8 bytes into `out` and returns the byte count, or a negative error code.
+@export("bonnx_decode_ids")
+pub fn bonnx_decode_ids(
+    tok_json: [u8],
+    ids: [i64],
+    skip_special: u32,
+    mut out: [u8],
+) -> i64 {
+    try {
+        let tok_raw = std.text.from_utf8_slice(tok_json)?
+        let tok = bonnx_tokenizers.Tokenizer.from_tokenizer_json(tok_raw, 512u64)?
+        let decoded = tok.decode(ids, skip_special != 0u32)
+        write_str(decoded, mut out)
+    } catch {
+        std.Malformed { .. } => ERR_BAD_TEXT,
+        std.json.Bad { .. } => ERR_BAD_TEXT,
+        bonnx_wordpiece.Error.MissingSpecialToken { .. } => ERR_TOKENIZER,
+        bonnx_wordpiece.Error.InvalidTokenizerJson { .. } => ERR_TOKENIZER,
+    }
+}
+
+/// Run an in-memory transformer embedding model (`model_bytes` plain/`.gz`/`.zst`)
+/// + WordPiece `tok_json` on UTF-8 `text`, writing the L2-normalized mean-pooled
+/// vector into `out_vec`. Returns vector length, or a negative error code.
+@export("bonnx_embed_f32")
+pub fn bonnx_embed_f32(
+    model_bytes: [u8],
+    tok_json: [u8],
+    text: [u8],
+    max_len: u32,
+    mut out_vec: [f32],
+) -> i64 {
+    let ml: u64 = if max_len == 0u32 { 512u64 } else { max_len.to_u64() }
+    try {
+        let tok_raw = std.text.from_utf8_slice(tok_json)?
+        let text_str = std.text.from_utf8_slice(text)?
+        let model = bonnx_model.Model.decode(model_bytes)?
+        let tok = bonnx_tokenizers.Tokenizer.from_tokenizer_json(tok_raw, ml)?
+        let session = bonnx_runtime.Session.load(move model)?
+        let enc = tok.encode(text_str, ml)
+        let n = enc.ids.len()
+        let mask = bonnx_core.Tensor.i64(bonnx_core.Shape.of_2(1u64, n), enc.attention_mask.clone())?
+        let inputs = bonnx_pipelines.input_tensors_for_graph(move enc, session.model.graph)?
+        let outputs = provide { std.tasks.PoolTasks, bonnx_engine.Compute.Cpu, bonnx_engine.Compute.Parallel } {
+            session.run(move inputs)?
+        }
+        let out_name = bonnx_pipelines.pick_embed_output_name(session.model.graph)
+        let raw_out = outputs.lookup_str(out_name) ?? fail bonnx_engine.Error.MissingOutput { name: out_name }
+        let emb = bonnx_pipelines.pool_or_normalize(raw_out, mask, true)?
+        let vec = emb.f32_view() ?? fail bonnx_engine.Error.UnsupportedDType { dtype: emb.dtype().to_onnx() }
+        let dim = vec.len()
+        if dim > out_vec.len() { return ERR_BUF_TOO_SMALL }
+        for i in 0..dim { out_vec[i] = vec[i] }
+        dim.to_i64()
+    } catch {
+        std.Malformed { .. } => ERR_BAD_TEXT,
+        std.json.Bad { .. } => ERR_BAD_TEXT,
+        proto.Error { .. } => ERR_BAD_MODEL,
+        bonnx_model.Error.MissingGraph => ERR_BAD_MODEL,
+        bonnx_model.Error.UnsupportedVersion { .. } => ERR_BAD_MODEL,
+        bonnx_model.Error.InvalidModel { .. } => ERR_BAD_MODEL,
+        bonnx_model.Error.InvalidType { .. } => ERR_BAD_MODEL,
+        bonnx_model.Error.DecompressFailed { .. } => ERR_BAD_MODEL,
+        bonnx_wordpiece.Error.MissingSpecialToken { .. } => ERR_TOKENIZER,
+        bonnx_wordpiece.Error.InvalidTokenizerJson { .. } => ERR_TOKENIZER,
+        bonnx_engine.Error.UnsupportedOp { .. } => ERR_UNSUPPORTED,
+        bonnx_engine.Error.UnsupportedDType { .. } => ERR_UNSUPPORTED,
+        bonnx_engine.Error.UnsupportedCast { .. } => ERR_UNSUPPORTED,
+        bonnx_engine.Error.MissingOutput { .. } => ERR_MISSING_OUTPUT,
+        bonnx_engine.Error.UnsupportedLayout { .. } => ERR_RUNTIME,
+        bonnx_engine.Error.InvalidNode { .. } => ERR_RUNTIME,
+        bonnx_engine.Error.InvalidAttribute { .. } => ERR_RUNTIME,
+        bonnx_engine.Error.MissingInput { .. } => ERR_RUNTIME,
+        bonnx_engine.Error.MissingInitializer { .. } => ERR_RUNTIME,
+        bonnx_engine.Error.ExternalDataUnsupported => ERR_RUNTIME,
+        bonnx_engine.Error.IndexOutOfRange => ERR_RUNTIME,
+        bonnx_engine.Error.NonContiguous { .. } => ERR_RUNTIME,
+        bonnx_core.Error.ShapeOverflow { .. } => ERR_RUNTIME,
+        bonnx_core.Error.LengthMismatch { .. } => ERR_RUNTIME,
+        bonnx_core.Error.RankMismatch { .. } => ERR_RUNTIME,
+        bonnx_core.Error.DTypeMismatch { .. } => ERR_RUNTIME,
+        bonnx_core.Error.AxisOutOfBounds { .. } => ERR_RUNTIME,
+        bonnx_core.Error.IndexOutOfBounds { .. } => ERR_RUNTIME,
+        bonnx_core.Error.BroadcastMismatch { .. } => ERR_RUNTIME,
+        bonnx_core.Error.InvalidArgument { .. } => ERR_RUNTIME,
+        bonnx_core.Error.Unsupported { .. } => ERR_RUNTIME,
+    }
+}
+
+/// Run an in-memory cross-encoder reranker on `(query, doc)` and write the
+/// sigmoid probability to `out_score[0]`. Returns `0` on success, or negative.
+@export("bonnx_rerank_f32")
+pub fn bonnx_rerank_f32(
+    model_bytes: [u8],
+    tok_json: [u8],
+    query: [u8],
+    doc: [u8],
+    max_len: u32,
+    mut out_score: [f32],
+) -> i32 {
+    if out_score.len() < 1u64 { return ERR_BUF_TOO_SMALL.to_i32() }
+    let ml: u64 = if max_len == 0u32 { 512u64 } else { max_len.to_u64() }
+    try {
+        let tok_raw = std.text.from_utf8_slice(tok_json)?
+        let q_str = std.text.from_utf8_slice(query)?
+        let d_str = std.text.from_utf8_slice(doc)?
+        let model = bonnx_model.Model.decode(model_bytes)?
+        let tok = bonnx_tokenizers.Tokenizer.from_tokenizer_json(tok_raw, ml)?
+        let session = bonnx_runtime.Session.load(move model)?
+        let runner = bonnx_pipelines.Reranker.from_tokenizer(move tok, move session, ml)
+        let scores = provide { std.tasks.PoolTasks, bonnx_engine.Compute.Cpu, bonnx_engine.Compute.Parallel } {
+            runner.scores(q_str, [d_str])?
+        }
+        if scores.len() < 1u64 { return ERR_MISSING_OUTPUT.to_i32() }
+        out_score[0] = scores[0]
+        0
+    } catch {
+        std.Malformed { .. } => ERR_BAD_TEXT.to_i32(),
+        std.json.Bad { .. } => ERR_BAD_TEXT.to_i32(),
+        proto.Error { .. } => ERR_BAD_MODEL.to_i32(),
+        bonnx_model.Error.MissingGraph => ERR_BAD_MODEL.to_i32(),
+        bonnx_model.Error.UnsupportedVersion { .. } => ERR_BAD_MODEL.to_i32(),
+        bonnx_model.Error.InvalidModel { .. } => ERR_BAD_MODEL.to_i32(),
+        bonnx_model.Error.InvalidType { .. } => ERR_BAD_MODEL.to_i32(),
+        bonnx_model.Error.DecompressFailed { .. } => ERR_BAD_MODEL.to_i32(),
+        bonnx_wordpiece.Error.MissingSpecialToken { .. } => ERR_TOKENIZER.to_i32(),
+        bonnx_wordpiece.Error.InvalidTokenizerJson { .. } => ERR_TOKENIZER.to_i32(),
+        bonnx_engine.Error.UnsupportedOp { .. } => ERR_UNSUPPORTED.to_i32(),
+        bonnx_engine.Error.UnsupportedDType { .. } => ERR_UNSUPPORTED.to_i32(),
+        bonnx_engine.Error.UnsupportedCast { .. } => ERR_UNSUPPORTED.to_i32(),
+        bonnx_engine.Error.MissingOutput { .. } => ERR_MISSING_OUTPUT.to_i32(),
+        bonnx_engine.Error.UnsupportedLayout { .. } => ERR_RUNTIME.to_i32(),
+        bonnx_engine.Error.InvalidNode { .. } => ERR_RUNTIME.to_i32(),
+        bonnx_engine.Error.InvalidAttribute { .. } => ERR_RUNTIME.to_i32(),
+        bonnx_engine.Error.MissingInput { .. } => ERR_RUNTIME.to_i32(),
+        bonnx_engine.Error.MissingInitializer { .. } => ERR_RUNTIME.to_i32(),
+        bonnx_engine.Error.ExternalDataUnsupported => ERR_RUNTIME.to_i32(),
+        bonnx_engine.Error.IndexOutOfRange => ERR_RUNTIME.to_i32(),
+        bonnx_engine.Error.NonContiguous { .. } => ERR_RUNTIME.to_i32(),
+        bonnx_core.Error.ShapeOverflow { .. } => ERR_RUNTIME.to_i32(),
+        bonnx_core.Error.LengthMismatch { .. } => ERR_RUNTIME.to_i32(),
+        bonnx_core.Error.RankMismatch { .. } => ERR_RUNTIME.to_i32(),
+        bonnx_core.Error.DTypeMismatch { .. } => ERR_RUNTIME.to_i32(),
+        bonnx_core.Error.AxisOutOfBounds { .. } => ERR_RUNTIME.to_i32(),
+        bonnx_core.Error.IndexOutOfBounds { .. } => ERR_RUNTIME.to_i32(),
+        bonnx_core.Error.BroadcastMismatch { .. } => ERR_RUNTIME.to_i32(),
+        bonnx_core.Error.InvalidArgument { .. } => ERR_RUNTIME.to_i32(),
+        bonnx_core.Error.Unsupported { .. } => ERR_RUNTIME.to_i32(),
+    }
+}
+
+/// Open a reusable embedding session (full 235+ op `Session` + WordPiece/BPE/Unigram).
+/// Returns an opaque generation-tagged handle (`> 0`), or `0` on failure.
+/// Release with `bonnx_embedder_free`.
+@export("bonnx_embedder_open")
+pub fn bonnx_embedder_open(
+    model_bytes: [u8],
+    tok_json: [u8],
+    max_len: u32,
+) -> u64 {
+    let ml: u64 = if max_len == 0u32 { 512u64 } else { max_len.to_u64() }
+    try {
+        let tok_raw = std.text.from_utf8_slice(tok_json)?
+        let model = bonnx_model.Model.decode(model_bytes)?
+        let tok = bonnx_tokenizers.Tokenizer.from_tokenizer_json(tok_raw, ml)?
+        let session = bonnx_runtime.Session.load(move model)?
+        let output_name = bonnx_pipelines.pick_embed_output_name(session.model.graph)
+        let dim = bonnx_pipelines.infer_embed_dim(session.model.graph, output_name)
+        let state = EmbedHandle { session, tok, max_len: ml, dim, normalize: true, output_name }
+        match std.hot.try_box_new_shared(move state) {
+            .Ok(h) => h,
+            .Err(_) => 0u64,
+        }
+    } catch {
+        std.Malformed { .. } => 0u64,
+        std.json.Bad { .. } => 0u64,
+        proto.Error { .. } => 0u64,
+        bonnx_model.Error.MissingGraph => 0u64,
+        bonnx_model.Error.UnsupportedVersion { .. } => 0u64,
+        bonnx_model.Error.InvalidModel { .. } => 0u64,
+        bonnx_model.Error.InvalidType { .. } => 0u64,
+        bonnx_model.Error.DecompressFailed { .. } => 0u64,
+        bonnx_wordpiece.Error.MissingSpecialToken { .. } => 0u64,
+        bonnx_wordpiece.Error.InvalidTokenizerJson { .. } => 0u64,
+        bonnx_engine.Error.UnsupportedOp { .. } => 0u64,
+        bonnx_engine.Error.UnsupportedDType { .. } => 0u64,
+        bonnx_engine.Error.UnsupportedCast { .. } => 0u64,
+        bonnx_engine.Error.MissingOutput { .. } => 0u64,
+        bonnx_engine.Error.UnsupportedLayout { .. } => 0u64,
+        bonnx_engine.Error.InvalidNode { .. } => 0u64,
+        bonnx_engine.Error.InvalidAttribute { .. } => 0u64,
+        bonnx_engine.Error.MissingInput { .. } => 0u64,
+        bonnx_engine.Error.MissingInitializer { .. } => 0u64,
+        bonnx_engine.Error.ExternalDataUnsupported => 0u64,
+        bonnx_engine.Error.IndexOutOfRange => 0u64,
+        bonnx_engine.Error.NonContiguous { .. } => 0u64,
+        bonnx_core.Error.ShapeOverflow { .. } => 0u64,
+        bonnx_core.Error.LengthMismatch { .. } => 0u64,
+        bonnx_core.Error.RankMismatch { .. } => 0u64,
+        bonnx_core.Error.DTypeMismatch { .. } => 0u64,
+        bonnx_core.Error.AxisOutOfBounds { .. } => 0u64,
+        bonnx_core.Error.IndexOutOfBounds { .. } => 0u64,
+        bonnx_core.Error.BroadcastMismatch { .. } => 0u64,
+        bonnx_core.Error.InvalidArgument { .. } => 0u64,
+        bonnx_core.Error.Unsupported { .. } => 0u64,
+    }
+}
+
+/// Embed UTF-8 `text` using a previously opened `bonnx_embedder_open` handle,
+/// writing the L2-normalized mean-pooled vector into `out_vec`. Returns vector
+/// length, or a negative error code.
+@export("bonnx_embedder_embed_f32")
+pub fn bonnx_embedder_embed_f32(
+    handle: u64,
+    text: [u8],
+    mut out_vec: [f32],
+) -> i64 {
+    std.hot.try_with_box<EmbedHandle, i64>(handle) { state =>
+        try {
+            let text_str = std.text.from_utf8_slice(text)?
+            let enc = state.tok.encode(text_str, state.max_len)
+            let n = enc.ids.len()
+            let mask = bonnx_core.Tensor.i64(bonnx_core.Shape.of_2(1u64, n), enc.attention_mask.clone())?
+            let inputs = bonnx_pipelines.input_tensors_for_graph(move enc, state.session.model.graph)?
+            let outputs = provide { std.tasks.PoolTasks, bonnx_engine.Compute.Cpu, bonnx_engine.Compute.Parallel } {
+                state.session.run(move inputs)?
+            }
+            let raw_out = outputs.lookup_str(state.output_name) ?? fail bonnx_engine.Error.MissingOutput { name: state.output_name.clone() }
+            let emb = bonnx_pipelines.pool_or_normalize(raw_out, mask, state.normalize)?
+            let vec = emb.f32_view() ?? fail bonnx_engine.Error.UnsupportedDType { dtype: emb.dtype().to_onnx() }
+            let dim = vec.len()
+            if dim > out_vec.len() { return ERR_BUF_TOO_SMALL }
+            for i in 0..dim { out_vec[i] = vec[i] }
+            dim.to_i64()
+        } catch {
+            std.Malformed { .. } => ERR_BAD_TEXT,
+            bonnx_engine.Error.UnsupportedOp { .. } => ERR_UNSUPPORTED,
+            bonnx_engine.Error.UnsupportedDType { .. } => ERR_UNSUPPORTED,
+            bonnx_engine.Error.UnsupportedCast { .. } => ERR_UNSUPPORTED,
+            bonnx_engine.Error.MissingOutput { .. } => ERR_MISSING_OUTPUT,
+            bonnx_engine.Error.UnsupportedLayout { .. } => ERR_RUNTIME,
+            bonnx_engine.Error.InvalidNode { .. } => ERR_RUNTIME,
+            bonnx_engine.Error.InvalidAttribute { .. } => ERR_RUNTIME,
+            bonnx_engine.Error.MissingInput { .. } => ERR_RUNTIME,
+            bonnx_engine.Error.MissingInitializer { .. } => ERR_RUNTIME,
+            bonnx_engine.Error.ExternalDataUnsupported => ERR_RUNTIME,
+            bonnx_engine.Error.IndexOutOfRange => ERR_RUNTIME,
+            bonnx_engine.Error.NonContiguous { .. } => ERR_RUNTIME,
+            bonnx_core.Error.ShapeOverflow { .. } => ERR_RUNTIME,
+            bonnx_core.Error.LengthMismatch { .. } => ERR_RUNTIME,
+            bonnx_core.Error.RankMismatch { .. } => ERR_RUNTIME,
+            bonnx_core.Error.DTypeMismatch { .. } => ERR_RUNTIME,
+            bonnx_core.Error.AxisOutOfBounds { .. } => ERR_RUNTIME,
+            bonnx_core.Error.IndexOutOfBounds { .. } => ERR_RUNTIME,
+            bonnx_core.Error.BroadcastMismatch { .. } => ERR_RUNTIME,
+            bonnx_core.Error.InvalidArgument { .. } => ERR_RUNTIME,
+            bonnx_core.Error.Unsupported { .. } => ERR_RUNTIME,
+        }
+    } ?? ERR_BAD_HANDLE
+}
+
+/// Destroy a handle returned by `bonnx_embedder_open`. Returns `0` on success
+/// or `ERR_BAD_HANDLE` (`-8`) if invalid or already freed.
+@export("bonnx_embedder_free")
+pub fn bonnx_embedder_free(handle: u64) -> i32 {
+    if std.hot.try_box_drop<EmbedHandle>(handle) { 0 } else { ERR_BAD_HANDLE.to_i32() }
+}
+
+/// Open a reusable cross-encoder reranker session. Returns an opaque handle
+/// (`> 0`), or `0` on failure. Release with `bonnx_reranker_free`.
+@export("bonnx_reranker_open")
+pub fn bonnx_reranker_open(
+    model_bytes: [u8],
+    tok_json: [u8],
+    max_len: u32,
+) -> u64 {
+    let ml: u64 = if max_len == 0u32 { 512u64 } else { max_len.to_u64() }
+    try {
+        let tok_raw = std.text.from_utf8_slice(tok_json)?
+        let model = bonnx_model.Model.decode(model_bytes)?
+        let tok = bonnx_tokenizers.Tokenizer.from_tokenizer_json(tok_raw, ml)?
+        let session = bonnx_runtime.Session.load(move model)?
+        let runner = bonnx_pipelines.Reranker.from_tokenizer(move tok, move session, ml)
+        let state = RerankHandle { runner }
+        match std.hot.try_box_new_shared(move state) {
+            .Ok(h) => h,
+            .Err(_) => 0u64,
+        }
+    } catch {
+        std.Malformed { .. } => 0u64,
+        std.json.Bad { .. } => 0u64,
+        proto.Error { .. } => 0u64,
+        bonnx_model.Error.MissingGraph => 0u64,
+        bonnx_model.Error.UnsupportedVersion { .. } => 0u64,
+        bonnx_model.Error.InvalidModel { .. } => 0u64,
+        bonnx_model.Error.InvalidType { .. } => 0u64,
+        bonnx_model.Error.DecompressFailed { .. } => 0u64,
+        bonnx_wordpiece.Error.MissingSpecialToken { .. } => 0u64,
+        bonnx_wordpiece.Error.InvalidTokenizerJson { .. } => 0u64,
+        bonnx_engine.Error.UnsupportedOp { .. } => 0u64,
+        bonnx_engine.Error.UnsupportedDType { .. } => 0u64,
+        bonnx_engine.Error.UnsupportedCast { .. } => 0u64,
+        bonnx_engine.Error.MissingOutput { .. } => 0u64,
+        bonnx_engine.Error.UnsupportedLayout { .. } => 0u64,
+        bonnx_engine.Error.InvalidNode { .. } => 0u64,
+        bonnx_engine.Error.InvalidAttribute { .. } => 0u64,
+        bonnx_engine.Error.MissingInput { .. } => 0u64,
+        bonnx_engine.Error.MissingInitializer { .. } => 0u64,
+        bonnx_engine.Error.ExternalDataUnsupported => 0u64,
+        bonnx_engine.Error.IndexOutOfRange => 0u64,
+        bonnx_engine.Error.NonContiguous { .. } => 0u64,
+        bonnx_core.Error.ShapeOverflow { .. } => 0u64,
+        bonnx_core.Error.LengthMismatch { .. } => 0u64,
+        bonnx_core.Error.RankMismatch { .. } => 0u64,
+        bonnx_core.Error.DTypeMismatch { .. } => 0u64,
+        bonnx_core.Error.AxisOutOfBounds { .. } => 0u64,
+        bonnx_core.Error.IndexOutOfBounds { .. } => 0u64,
+        bonnx_core.Error.BroadcastMismatch { .. } => 0u64,
+        bonnx_core.Error.InvalidArgument { .. } => 0u64,
+        bonnx_core.Error.Unsupported { .. } => 0u64,
+    }
+}
+
+/// Score `(query, doc)` using a previously opened `bonnx_reranker_open` handle.
+/// Returns `0` on success, or a negative error code.
+@export("bonnx_reranker_score_f32")
+pub fn bonnx_reranker_score_f32(
+    handle: u64,
+    query: [u8],
+    doc: [u8],
+    mut out_score: [f32],
+) -> i32 {
+    if out_score.len() < 1u64 { return ERR_BUF_TOO_SMALL.to_i32() }
+    std.hot.try_with_box<RerankHandle, i32>(handle) { state =>
+        try {
+            let q_str = std.text.from_utf8_slice(query)?
+            let d_str = std.text.from_utf8_slice(doc)?
+            let score = provide { std.tasks.PoolTasks, bonnx_engine.Compute.Cpu, bonnx_engine.Compute.Parallel } {
+                state.runner.score(q_str, d_str)?
+            }
+            out_score[0] = score
+            0
+        } catch {
+            std.Malformed { .. } => ERR_BAD_TEXT.to_i32(),
+            bonnx_engine.Error.UnsupportedOp { .. } => ERR_UNSUPPORTED.to_i32(),
+            bonnx_engine.Error.UnsupportedDType { .. } => ERR_UNSUPPORTED.to_i32(),
+            bonnx_engine.Error.UnsupportedCast { .. } => ERR_UNSUPPORTED.to_i32(),
+            bonnx_engine.Error.MissingOutput { .. } => ERR_MISSING_OUTPUT.to_i32(),
+            bonnx_engine.Error.UnsupportedLayout { .. } => ERR_RUNTIME.to_i32(),
+            bonnx_engine.Error.InvalidNode { .. } => ERR_RUNTIME.to_i32(),
+            bonnx_engine.Error.InvalidAttribute { .. } => ERR_RUNTIME.to_i32(),
+            bonnx_engine.Error.MissingInput { .. } => ERR_RUNTIME.to_i32(),
+            bonnx_engine.Error.MissingInitializer { .. } => ERR_RUNTIME.to_i32(),
+            bonnx_engine.Error.ExternalDataUnsupported => ERR_RUNTIME.to_i32(),
+            bonnx_engine.Error.IndexOutOfRange => ERR_RUNTIME.to_i32(),
+            bonnx_engine.Error.NonContiguous { .. } => ERR_RUNTIME.to_i32(),
+            bonnx_core.Error.ShapeOverflow { .. } => ERR_RUNTIME.to_i32(),
+            bonnx_core.Error.LengthMismatch { .. } => ERR_RUNTIME.to_i32(),
+            bonnx_core.Error.RankMismatch { .. } => ERR_RUNTIME.to_i32(),
+            bonnx_core.Error.DTypeMismatch { .. } => ERR_RUNTIME.to_i32(),
+            bonnx_core.Error.AxisOutOfBounds { .. } => ERR_RUNTIME.to_i32(),
+            bonnx_core.Error.IndexOutOfBounds { .. } => ERR_RUNTIME.to_i32(),
+            bonnx_core.Error.BroadcastMismatch { .. } => ERR_RUNTIME.to_i32(),
+            bonnx_core.Error.InvalidArgument { .. } => ERR_RUNTIME.to_i32(),
+            bonnx_core.Error.Unsupported { .. } => ERR_RUNTIME.to_i32(),
+        }
+    } ?? ERR_BAD_HANDLE.to_i32()
+}
+
+/// Destroy a handle returned by `bonnx_reranker_open`. Returns `0` on success
+/// or `ERR_BAD_HANDLE` (`-8`) if invalid or already freed.
+@export("bonnx_reranker_free")
+pub fn bonnx_reranker_free(handle: u64) -> i32 {
+    if std.hot.try_box_drop<RerankHandle>(handle) { 0 } else { ERR_BAD_HANDLE.to_i32() }
+}
+
+/// Read metadata JSON from a `.bonnx` bundle without decoding the model or
+/// weight snapshot. Returns bytes written, or a negative error code.
+@export("bonnx_bundle_meta_json")
+pub fn bonnx_bundle_meta_json(bundle_bytes: [u8], mut out: [u8]) -> i64 {
+    try {
+        let meta = bonnx_model.Bundle.peek_meta_json(bundle_bytes)?
+        write_str(meta, mut out)
+    } catch {
+        bonnx_model.Error.MissingGraph => ERR_BAD_MODEL,
+        bonnx_model.Error.UnsupportedVersion { .. } => ERR_BAD_MODEL,
+        bonnx_model.Error.InvalidModel { .. } => ERR_BAD_MODEL,
+        bonnx_model.Error.InvalidType { .. } => ERR_BAD_MODEL,
+        bonnx_model.Error.DecompressFailed { .. } => ERR_BAD_MODEL,
+    }
+}
+
+/// Open a reusable embedding session from a `.bonnx` bundle (skips
+/// `fold_constants()` and `pack_i8_weights()` when pre-packed snapshot is
+/// embedded). Pass `max_len_override = 0` to keep the bundle's `max_length`.
+@export("bonnx_embedder_open_bundle")
+pub fn bonnx_embedder_open_bundle(bundle_bytes: [u8], max_len_override: u32) -> u64 {
+    try {
+        let bundle = bonnx_model.Bundle.decode(bundle_bytes)?
+        if bundle.tokenizer_bytes.len() == 0u64 { return 0u64 }
+        let ml: u64 = if max_len_override > 0u32 { max_len_override.to_u64() }
+            else if bundle.meta.max_length > 0u64 { bundle.meta.max_length }
+            else { 512u64 }
+        let tok_raw = std.text.from_utf8_slice(bundle.tokenizer_bytes.view_of())?
+        let tok = bonnx_tokenizers.Tokenizer.from_tokenizer_json(tok_raw, ml)?
+        let model = bonnx_model.Model.decode(bundle.model_bytes.view_of())?
+        let prepacked = bonnx_engine.decode_packed_snapshot(bundle.snapshot_bytes.view_of())?
+        let session = bonnx_runtime.Session.load_prepacked(move model, move prepacked, bundle.model_folded)?
+        let output_name: str = if bundle.meta.output_name.len() > 0u64 {
+            bundle.meta.output_name.clone()
+        } else {
+            bonnx_pipelines.pick_embed_output_name(session.model.graph)
+        }
+        let dim: u64 = if bundle.meta.dim > 0u64 { bundle.meta.dim } else { bonnx_pipelines.infer_embed_dim(session.model.graph, output_name) }
+        let state = EmbedHandle { session, tok, max_len: ml, dim, normalize: bundle.meta.normalize, output_name }
+        match std.hot.try_box_new_shared(move state) {
+            .Ok(h) => h,
+            .Err(_) => 0u64,
+        }
+    } catch {
+        std.Malformed { .. } => 0u64,
+        std.json.Bad { .. } => 0u64,
+        proto.Error { .. } => 0u64,
+        bonnx_model.Error.MissingGraph => 0u64,
+        bonnx_model.Error.UnsupportedVersion { .. } => 0u64,
+        bonnx_model.Error.InvalidModel { .. } => 0u64,
+        bonnx_model.Error.InvalidType { .. } => 0u64,
+        bonnx_model.Error.DecompressFailed { .. } => 0u64,
+        bonnx_wordpiece.Error.MissingSpecialToken { .. } => 0u64,
+        bonnx_wordpiece.Error.InvalidTokenizerJson { .. } => 0u64,
+        bonnx_engine.Error.UnsupportedOp { .. } => 0u64,
+        bonnx_engine.Error.UnsupportedDType { .. } => 0u64,
+        bonnx_engine.Error.UnsupportedCast { .. } => 0u64,
+        bonnx_engine.Error.MissingOutput { .. } => 0u64,
+        bonnx_engine.Error.UnsupportedLayout { .. } => 0u64,
+        bonnx_engine.Error.InvalidNode { .. } => 0u64,
+        bonnx_engine.Error.InvalidAttribute { .. } => 0u64,
+        bonnx_engine.Error.MissingInput { .. } => 0u64,
+        bonnx_engine.Error.MissingInitializer { .. } => 0u64,
+        bonnx_engine.Error.ExternalDataUnsupported => 0u64,
+        bonnx_engine.Error.IndexOutOfRange => 0u64,
+        bonnx_engine.Error.NonContiguous { .. } => 0u64,
+        bonnx_core.Error.ShapeOverflow { .. } => 0u64,
+        bonnx_core.Error.LengthMismatch { .. } => 0u64,
+        bonnx_core.Error.RankMismatch { .. } => 0u64,
+        bonnx_core.Error.DTypeMismatch { .. } => 0u64,
+        bonnx_core.Error.AxisOutOfBounds { .. } => 0u64,
+        bonnx_core.Error.IndexOutOfBounds { .. } => 0u64,
+        bonnx_core.Error.BroadcastMismatch { .. } => 0u64,
+        bonnx_core.Error.InvalidArgument { .. } => 0u64,
+        bonnx_core.Error.Unsupported { .. } => 0u64,
+    }
+}
+
+/// Open a reusable embedding session from an ONNX model plus a single external
+/// data blob (for example `model.onnx` + `weights.data`).
+@export("bonnx_embedder_open_external")
+pub fn bonnx_embedder_open_external(
+    model_bytes: [u8],
+    ext_name: [u8],
+    ext_bytes: [u8],
+    tok_json: [u8],
+    max_len: u32,
+) -> u64 {
+    let ml: u64 = if max_len == 0u32 { 512u64 } else { max_len.to_u64() }
+    try {
+        let tok_raw = std.text.from_utf8_slice(tok_json)?
+        let ename = std.text.from_utf8_slice(ext_name)?
+        let model = bonnx_model.Model.decode(model_bytes)?
+        let tok = bonnx_tokenizers.Tokenizer.from_tokenizer_json(tok_raw, ml)?
+        let blobs: Map<str, Vec<u8>> = Map.new<str, Vec<u8>>()
+        blobs.insert(ename, ext_bytes.to_vec())
+        let session = bonnx_runtime.Session.load_external(move model, blobs)?
+        let output_name = bonnx_pipelines.pick_embed_output_name(session.model.graph)
+        let dim = bonnx_pipelines.infer_embed_dim(session.model.graph, output_name)
+        let state = EmbedHandle { session, tok, max_len: ml, dim, normalize: true, output_name }
+        match std.hot.try_box_new_shared(move state) {
+            .Ok(h) => h,
+            .Err(_) => 0u64,
+        }
+    } catch {
+        std.Malformed { .. } => 0u64,
+        std.json.Bad { .. } => 0u64,
+        proto.Error { .. } => 0u64,
+        bonnx_model.Error.MissingGraph => 0u64,
+        bonnx_model.Error.UnsupportedVersion { .. } => 0u64,
+        bonnx_model.Error.InvalidModel { .. } => 0u64,
+        bonnx_model.Error.InvalidType { .. } => 0u64,
+        bonnx_model.Error.DecompressFailed { .. } => 0u64,
+        bonnx_wordpiece.Error.MissingSpecialToken { .. } => 0u64,
+        bonnx_wordpiece.Error.InvalidTokenizerJson { .. } => 0u64,
+        bonnx_engine.Error.UnsupportedOp { .. } => 0u64,
+        bonnx_engine.Error.UnsupportedDType { .. } => 0u64,
+        bonnx_engine.Error.UnsupportedCast { .. } => 0u64,
+        bonnx_engine.Error.MissingOutput { .. } => 0u64,
+        bonnx_engine.Error.UnsupportedLayout { .. } => 0u64,
+        bonnx_engine.Error.InvalidNode { .. } => 0u64,
+        bonnx_engine.Error.InvalidAttribute { .. } => 0u64,
+        bonnx_engine.Error.MissingInput { .. } => 0u64,
+        bonnx_engine.Error.MissingInitializer { .. } => 0u64,
+        bonnx_engine.Error.ExternalDataUnsupported => 0u64,
+        bonnx_engine.Error.IndexOutOfRange => 0u64,
+        bonnx_engine.Error.NonContiguous { .. } => 0u64,
+        bonnx_core.Error.ShapeOverflow { .. } => 0u64,
+        bonnx_core.Error.LengthMismatch { .. } => 0u64,
+        bonnx_core.Error.RankMismatch { .. } => 0u64,
+        bonnx_core.Error.DTypeMismatch { .. } => 0u64,
+        bonnx_core.Error.AxisOutOfBounds { .. } => 0u64,
+        bonnx_core.Error.IndexOutOfBounds { .. } => 0u64,
+        bonnx_core.Error.BroadcastMismatch { .. } => 0u64,
+        bonnx_core.Error.InvalidArgument { .. } => 0u64,
+        bonnx_core.Error.Unsupported { .. } => 0u64,
+    }
+}
+
+/// Return the embedding dimension (`hidden_size`) for a session handle, or
+/// `0` if dynamic/unknown, or `ERR_BAD_HANDLE` (`-8`) if invalid.
+@export("bonnx_embedder_dim")
+pub fn bonnx_embedder_dim(handle: u64) -> i64 {
+    std.hot.try_with_box<EmbedHandle, i64>(handle) { state =>
+        state.dim.to_i64()
+    } ?? ERR_BAD_HANDLE
+}
+
+/// Embed a batch of UTF-8 texts in one call. Texts are concatenated inside
+/// `texts_blob` with byte lengths in `lengths`. Writes `lengths.len() * dim`
+/// floats row-major into `out_vecs` and returns total floats written, or a
+/// negative error code.
+@export("bonnx_embedder_embed_batch_f32")
+pub fn bonnx_embedder_embed_batch_f32(
+    handle: u64,
+    texts_blob: [u8],
+    lengths: [u32],
+    mut out_vecs: [f32],
+) -> i64 {
+    std.hot.try_with_box<EmbedHandle, i64>(handle) { state =>
+        try {
+            let off: u64 = 0u64
+            let written: u64 = 0u64
+            provide { std.tasks.PoolTasks, bonnx_engine.Compute.Cpu, bonnx_engine.Compute.Parallel } {
+                for len_u in lengths {
+                    let len = len_u.to_u64()
+                    if len > texts_blob.len() - off { return ERR_BAD_TEXT }
+                    let text_str = std.text.from_utf8_slice(texts_blob[off..off + len])?
+                    off += len
+                    let enc = state.tok.encode(text_str, state.max_len)
+                    let n = enc.ids.len()
+                    let mask = bonnx_core.Tensor.i64(bonnx_core.Shape.of_2(1u64, n), enc.attention_mask.clone())?
+                    let inputs = bonnx_pipelines.input_tensors_for_graph(move enc, state.session.model.graph)?
+                    let outputs = state.session.run(move inputs)?
+                    let raw_out = outputs.lookup_str(state.output_name) ?? fail bonnx_engine.Error.MissingOutput { name: state.output_name.clone() }
+                    let emb = bonnx_pipelines.pool_or_normalize(raw_out, mask, state.normalize)?
+                    let vec = emb.f32_view() ?? fail bonnx_engine.Error.UnsupportedDType { dtype: emb.dtype().to_onnx() }
+                    let dim = vec.len()
+                    if dim > out_vecs.len() - written { return ERR_BUF_TOO_SMALL }
+                    for i in 0..dim { out_vecs[written + i] = vec[i] }
+                    written += dim
+                }
+            }
+            written.to_i64()
+        } catch {
+            std.Malformed { .. } => ERR_BAD_TEXT,
+            bonnx_engine.Error.UnsupportedOp { .. } => ERR_UNSUPPORTED,
+            bonnx_engine.Error.UnsupportedDType { .. } => ERR_UNSUPPORTED,
+            bonnx_engine.Error.UnsupportedCast { .. } => ERR_UNSUPPORTED,
+            bonnx_engine.Error.MissingOutput { .. } => ERR_MISSING_OUTPUT,
+            bonnx_engine.Error.UnsupportedLayout { .. } => ERR_RUNTIME,
+            bonnx_engine.Error.InvalidNode { .. } => ERR_RUNTIME,
+            bonnx_engine.Error.InvalidAttribute { .. } => ERR_RUNTIME,
+            bonnx_engine.Error.MissingInput { .. } => ERR_RUNTIME,
+            bonnx_engine.Error.MissingInitializer { .. } => ERR_RUNTIME,
+            bonnx_engine.Error.ExternalDataUnsupported => ERR_RUNTIME,
+            bonnx_engine.Error.IndexOutOfRange => ERR_RUNTIME,
+            bonnx_engine.Error.NonContiguous { .. } => ERR_RUNTIME,
+            bonnx_core.Error.ShapeOverflow { .. } => ERR_RUNTIME,
+            bonnx_core.Error.LengthMismatch { .. } => ERR_RUNTIME,
+            bonnx_core.Error.RankMismatch { .. } => ERR_RUNTIME,
+            bonnx_core.Error.DTypeMismatch { .. } => ERR_RUNTIME,
+            bonnx_core.Error.AxisOutOfBounds { .. } => ERR_RUNTIME,
+            bonnx_core.Error.IndexOutOfBounds { .. } => ERR_RUNTIME,
+            bonnx_core.Error.BroadcastMismatch { .. } => ERR_RUNTIME,
+            bonnx_core.Error.InvalidArgument { .. } => ERR_RUNTIME,
+            bonnx_core.Error.Unsupported { .. } => ERR_RUNTIME,
+        }
+    } ?? ERR_BAD_HANDLE
+}
+
+/// Open a reusable reranker session from a `.bonnx` bundle.
+@export("bonnx_reranker_open_bundle")
+pub fn bonnx_reranker_open_bundle(bundle_bytes: [u8], max_len_override: u32) -> u64 {
+    try {
+        let bundle = bonnx_model.Bundle.decode(bundle_bytes)?
+        if bundle.tokenizer_bytes.len() == 0u64 { return 0u64 }
+        let ml: u64 = if max_len_override > 0u32 { max_len_override.to_u64() }
+            else if bundle.meta.max_length > 0u64 { bundle.meta.max_length }
+            else { 512u64 }
+        let tok_raw = std.text.from_utf8_slice(bundle.tokenizer_bytes.view_of())?
+        let tok = bonnx_tokenizers.Tokenizer.from_tokenizer_json(tok_raw, ml)?
+        let model = bonnx_model.Model.decode(bundle.model_bytes.view_of())?
+        let prepacked = bonnx_engine.decode_packed_snapshot(bundle.snapshot_bytes.view_of())?
+        let session = bonnx_runtime.Session.load_prepacked(move model, move prepacked, bundle.model_folded)?
+        let runner = bonnx_pipelines.Reranker.from_tokenizer(move tok, move session, ml)
+        let state = RerankHandle { runner }
+        match std.hot.try_box_new_shared(move state) {
+            .Ok(h) => h,
+            .Err(_) => 0u64,
+        }
+    } catch {
+        std.Malformed { .. } => 0u64,
+        std.json.Bad { .. } => 0u64,
+        proto.Error { .. } => 0u64,
+        bonnx_model.Error.MissingGraph => 0u64,
+        bonnx_model.Error.UnsupportedVersion { .. } => 0u64,
+        bonnx_model.Error.InvalidModel { .. } => 0u64,
+        bonnx_model.Error.InvalidType { .. } => 0u64,
+        bonnx_model.Error.DecompressFailed { .. } => 0u64,
+        bonnx_wordpiece.Error.MissingSpecialToken { .. } => 0u64,
+        bonnx_wordpiece.Error.InvalidTokenizerJson { .. } => 0u64,
+        bonnx_engine.Error.UnsupportedOp { .. } => 0u64,
+        bonnx_engine.Error.UnsupportedDType { .. } => 0u64,
+        bonnx_engine.Error.UnsupportedCast { .. } => 0u64,
+        bonnx_engine.Error.MissingOutput { .. } => 0u64,
+        bonnx_engine.Error.UnsupportedLayout { .. } => 0u64,
+        bonnx_engine.Error.InvalidNode { .. } => 0u64,
+        bonnx_engine.Error.InvalidAttribute { .. } => 0u64,
+        bonnx_engine.Error.MissingInput { .. } => 0u64,
+        bonnx_engine.Error.MissingInitializer { .. } => 0u64,
+        bonnx_engine.Error.ExternalDataUnsupported => 0u64,
+        bonnx_engine.Error.IndexOutOfRange => 0u64,
+        bonnx_engine.Error.NonContiguous { .. } => 0u64,
+        bonnx_core.Error.ShapeOverflow { .. } => 0u64,
+        bonnx_core.Error.LengthMismatch { .. } => 0u64,
+        bonnx_core.Error.RankMismatch { .. } => 0u64,
+        bonnx_core.Error.DTypeMismatch { .. } => 0u64,
+        bonnx_core.Error.AxisOutOfBounds { .. } => 0u64,
+        bonnx_core.Error.IndexOutOfBounds { .. } => 0u64,
+        bonnx_core.Error.BroadcastMismatch { .. } => 0u64,
+        bonnx_core.Error.InvalidArgument { .. } => 0u64,
+        bonnx_core.Error.Unsupported { .. } => 0u64,
+    }
+}
+
+/// Open a reusable reranker session from an ONNX model plus one external blob.
+@export("bonnx_reranker_open_external")
+pub fn bonnx_reranker_open_external(
+    model_bytes: [u8],
+    ext_name: [u8],
+    ext_bytes: [u8],
+    tok_json: [u8],
+    max_len: u32,
+) -> u64 {
+    let ml: u64 = if max_len == 0u32 { 512u64 } else { max_len.to_u64() }
+    try {
+        let tok_raw = std.text.from_utf8_slice(tok_json)?
+        let ename = std.text.from_utf8_slice(ext_name)?
+        let model = bonnx_model.Model.decode(model_bytes)?
+        let tok = bonnx_tokenizers.Tokenizer.from_tokenizer_json(tok_raw, ml)?
+        let blobs: Map<str, Vec<u8>> = Map.new<str, Vec<u8>>()
+        blobs.insert(ename, ext_bytes.to_vec())
+        let session = bonnx_runtime.Session.load_external(move model, blobs)?
+        let runner = bonnx_pipelines.Reranker.from_tokenizer(move tok, move session, ml)
+        let state = RerankHandle { runner }
+        match std.hot.try_box_new_shared(move state) {
+            .Ok(h) => h,
+            .Err(_) => 0u64,
+        }
+    } catch {
+        std.Malformed { .. } => 0u64,
+        std.json.Bad { .. } => 0u64,
+        proto.Error { .. } => 0u64,
+        bonnx_model.Error.MissingGraph => 0u64,
+        bonnx_model.Error.UnsupportedVersion { .. } => 0u64,
+        bonnx_model.Error.InvalidModel { .. } => 0u64,
+        bonnx_model.Error.InvalidType { .. } => 0u64,
+        bonnx_model.Error.DecompressFailed { .. } => 0u64,
+        bonnx_wordpiece.Error.MissingSpecialToken { .. } => 0u64,
+        bonnx_wordpiece.Error.InvalidTokenizerJson { .. } => 0u64,
+        bonnx_engine.Error.UnsupportedOp { .. } => 0u64,
+        bonnx_engine.Error.UnsupportedDType { .. } => 0u64,
+        bonnx_engine.Error.UnsupportedCast { .. } => 0u64,
+        bonnx_engine.Error.MissingOutput { .. } => 0u64,
+        bonnx_engine.Error.UnsupportedLayout { .. } => 0u64,
+        bonnx_engine.Error.InvalidNode { .. } => 0u64,
+        bonnx_engine.Error.InvalidAttribute { .. } => 0u64,
+        bonnx_engine.Error.MissingInput { .. } => 0u64,
+        bonnx_engine.Error.MissingInitializer { .. } => 0u64,
+        bonnx_engine.Error.ExternalDataUnsupported => 0u64,
+        bonnx_engine.Error.IndexOutOfRange => 0u64,
+        bonnx_engine.Error.NonContiguous { .. } => 0u64,
+        bonnx_core.Error.ShapeOverflow { .. } => 0u64,
+        bonnx_core.Error.LengthMismatch { .. } => 0u64,
+        bonnx_core.Error.RankMismatch { .. } => 0u64,
+        bonnx_core.Error.DTypeMismatch { .. } => 0u64,
+        bonnx_core.Error.AxisOutOfBounds { .. } => 0u64,
+        bonnx_core.Error.IndexOutOfBounds { .. } => 0u64,
+        bonnx_core.Error.BroadcastMismatch { .. } => 0u64,
+        bonnx_core.Error.InvalidArgument { .. } => 0u64,
+        bonnx_core.Error.Unsupported { .. } => 0u64,
+    }
+}
+
+/// Score a batch of `(query, doc)` pairs in one call. Documents are concatenated
+/// inside `docs_blob` with byte lengths in `lengths`. Returns scores written.
+@export("bonnx_reranker_score_batch_f32")
+pub fn bonnx_reranker_score_batch_f32(
+    handle: u64,
+    query: [u8],
+    docs_blob: [u8],
+    lengths: [u32],
+    mut out_scores: [f32],
+) -> i64 {
+    if lengths.len() > out_scores.len() { return ERR_BUF_TOO_SMALL }
+    std.hot.try_with_box<RerankHandle, i64>(handle) { state =>
+        try {
+            let q_str = std.text.from_utf8_slice(query)?
+            let off: u64 = 0u64
+            provide { std.tasks.PoolTasks, bonnx_engine.Compute.Cpu, bonnx_engine.Compute.Parallel } {
+                for di in 0..lengths.len() {
+                    let len = lengths[di].to_u64()
+                    if len > docs_blob.len() - off { return ERR_BAD_TEXT }
+                    let d_str = std.text.from_utf8_slice(docs_blob[off..off + len])?
+                    off += len
+                    out_scores[di] = state.runner.score(q_str, d_str)?
+                }
+            }
+            lengths.len().to_i64()
+        } catch {
+            std.Malformed { .. } => ERR_BAD_TEXT,
+            bonnx_engine.Error.UnsupportedOp { .. } => ERR_UNSUPPORTED,
+            bonnx_engine.Error.UnsupportedDType { .. } => ERR_UNSUPPORTED,
+            bonnx_engine.Error.UnsupportedCast { .. } => ERR_UNSUPPORTED,
+            bonnx_engine.Error.MissingOutput { .. } => ERR_MISSING_OUTPUT,
+            bonnx_engine.Error.UnsupportedLayout { .. } => ERR_RUNTIME,
+            bonnx_engine.Error.InvalidNode { .. } => ERR_RUNTIME,
+            bonnx_engine.Error.InvalidAttribute { .. } => ERR_RUNTIME,
+            bonnx_engine.Error.MissingInput { .. } => ERR_RUNTIME,
+            bonnx_engine.Error.MissingInitializer { .. } => ERR_RUNTIME,
+            bonnx_engine.Error.ExternalDataUnsupported => ERR_RUNTIME,
+            bonnx_engine.Error.IndexOutOfRange => ERR_RUNTIME,
+            bonnx_engine.Error.NonContiguous { .. } => ERR_RUNTIME,
+            bonnx_core.Error.ShapeOverflow { .. } => ERR_RUNTIME,
+            bonnx_core.Error.LengthMismatch { .. } => ERR_RUNTIME,
+            bonnx_core.Error.RankMismatch { .. } => ERR_RUNTIME,
+            bonnx_core.Error.DTypeMismatch { .. } => ERR_RUNTIME,
+            bonnx_core.Error.AxisOutOfBounds { .. } => ERR_RUNTIME,
+            bonnx_core.Error.IndexOutOfBounds { .. } => ERR_RUNTIME,
+            bonnx_core.Error.BroadcastMismatch { .. } => ERR_RUNTIME,
+            bonnx_core.Error.InvalidArgument { .. } => ERR_RUNTIME,
+            bonnx_core.Error.Unsupported { .. } => ERR_RUNTIME,
+        }
+    } ?? ERR_BAD_HANDLE
+}
+
+priv fn cosine_topk_impl(
+    query: [f32],
+    corpus: [f32],
+    dim: u32,
+    k: u32,
+    mut out_indices: [u32],
+    mut out_scores: [f32],
+) -> i64 {
+    let d = dim.to_u64()
+    if d == 0u64 || query.len() != d || corpus.len() % d != 0u64 { return ERR_RUNTIME }
+    let n_docs = corpus.len() / d
+    let want = k.to_u64()
+    if want > n_docs { want = n_docs }
+    if want > out_indices.len() || want > out_scores.len() { return ERR_BUF_TOO_SMALL }
+    if want == 0u64 { return 0i64 }
+    let q_norm = std.f32.sqrt(dot_f32_simd(query, query))
+    let q_inv: f32 = if q_norm > 0.0f32 { 1.0f32 / q_norm } else { 0.0f32 }
+    let filled: u64 = 0u64
+    for i in 0..n_docs {
+        let row = corpus[i * d..(i + 1u64) * d]
+        let dot = dot_f32_simd(query, row)
+        let r_norm = std.f32.sqrt(dot_f32_simd(row, row))
+        let score: f32 = if q_inv > 0.0f32 && r_norm > 0.0f32 { dot * q_inv / r_norm } else { 0.0f32 }
+        if filled < want {
+            let pos = filled
+            while pos > 0u64 && score > out_scores[pos - 1u64] {
+                out_scores[pos] = out_scores[pos - 1u64]
+                out_indices[pos] = out_indices[pos - 1u64]
+                pos -= 1u64
+            }
+            out_scores[pos] = score
+            out_indices[pos] = i.to_u32()
+            filled += 1u64
+        } else if score > out_scores[want - 1u64] {
+            let pos = want - 1u64
+            while pos > 0u64 && score > out_scores[pos - 1u64] {
+                out_scores[pos] = out_scores[pos - 1u64]
+                out_indices[pos] = out_indices[pos - 1u64]
+                pos -= 1u64
+            }
+            out_scores[pos] = score
+            out_indices[pos] = i.to_u32()
+        }
+    }
+    want.to_i64()
+}
+
+/// Compute SIMD cosine similarity between `query` (`[dim]`) and row-major
+/// `corpus` (`[n_docs * dim]`), returning the top-`k` document indices and
+/// scores in descending order.
+@export("bonnx_cosine_topk_f32")
+pub fn bonnx_cosine_topk_f32(
+    query: [f32],
+    corpus: [f32],
+    dim: u32,
+    k: u32,
+    mut out_indices: [u32],
+    mut out_scores: [f32],
+) -> i64 {
+    cosine_topk_impl(query, corpus, dim, k, mut out_indices, mut out_scores)
+}
+
+/// Embed `query_text` using `handle` and rank row-major `corpus` (`[n_docs * dim]`)
+/// by SIMD cosine similarity in ONE boundary crossing (never copies the query
+/// embedding back to the host). Returns top-`k` hit count, or negative error.
+@export("bonnx_embedder_embed_and_search_f32")
+pub fn bonnx_embedder_embed_and_search_f32(
+    handle: u64,
+    query_text: [u8],
+    corpus: [f32],
+    k: u32,
+    mut out_indices: [u32],
+    mut out_scores: [f32],
+) -> i64 {
+    let q_res: Result<Vec<f32>, i64> = std.hot.try_with_box<EmbedHandle, Result<Vec<f32>, i64>>(handle) { state =>
+        try {
+            let text_str = std.text.from_utf8_slice(query_text)?
+            let enc = state.tok.encode(text_str, state.max_len)
+            let n = enc.ids.len()
+            let mask = bonnx_core.Tensor.i64(bonnx_core.Shape.of_2(1u64, n), enc.attention_mask.clone())?
+            let inputs = bonnx_pipelines.input_tensors_for_graph(move enc, state.session.model.graph)?
+            let outputs = provide { std.tasks.PoolTasks, bonnx_engine.Compute.Cpu, bonnx_engine.Compute.Parallel } {
+                state.session.run(move inputs)?
+            }
+            let raw_out = outputs.lookup_str(state.output_name) ?? fail bonnx_engine.Error.MissingOutput { name: state.output_name.clone() }
+            let emb = bonnx_pipelines.pool_or_normalize(raw_out, mask, state.normalize)?
+            let qv = emb.f32_view() ?? fail bonnx_engine.Error.UnsupportedDType { dtype: emb.dtype().to_onnx() }
+            Result.Ok(qv.to_vec())
+        } catch {
+            std.Malformed { .. } => Result.Err(ERR_BAD_TEXT),
+            bonnx_engine.Error.UnsupportedOp { .. } => Result.Err(ERR_UNSUPPORTED),
+            bonnx_engine.Error.UnsupportedDType { .. } => Result.Err(ERR_UNSUPPORTED),
+            bonnx_engine.Error.UnsupportedCast { .. } => Result.Err(ERR_UNSUPPORTED),
+            bonnx_engine.Error.MissingOutput { .. } => Result.Err(ERR_MISSING_OUTPUT),
+            bonnx_engine.Error.UnsupportedLayout { .. } => Result.Err(ERR_RUNTIME),
+            bonnx_engine.Error.InvalidNode { .. } => Result.Err(ERR_RUNTIME),
+            bonnx_engine.Error.InvalidAttribute { .. } => Result.Err(ERR_RUNTIME),
+            bonnx_engine.Error.MissingInput { .. } => Result.Err(ERR_RUNTIME),
+            bonnx_engine.Error.MissingInitializer { .. } => Result.Err(ERR_RUNTIME),
+            bonnx_engine.Error.ExternalDataUnsupported => Result.Err(ERR_RUNTIME),
+            bonnx_engine.Error.IndexOutOfRange => Result.Err(ERR_RUNTIME),
+            bonnx_engine.Error.NonContiguous { .. } => Result.Err(ERR_RUNTIME),
+            bonnx_core.Error.ShapeOverflow { .. } => Result.Err(ERR_RUNTIME),
+            bonnx_core.Error.LengthMismatch { .. } => Result.Err(ERR_RUNTIME),
+            bonnx_core.Error.RankMismatch { .. } => Result.Err(ERR_RUNTIME),
+            bonnx_core.Error.DTypeMismatch { .. } => Result.Err(ERR_RUNTIME),
+            bonnx_core.Error.AxisOutOfBounds { .. } => Result.Err(ERR_RUNTIME),
+            bonnx_core.Error.IndexOutOfBounds { .. } => Result.Err(ERR_RUNTIME),
+            bonnx_core.Error.BroadcastMismatch { .. } => Result.Err(ERR_RUNTIME),
+            bonnx_core.Error.InvalidArgument { .. } => Result.Err(ERR_RUNTIME),
+            bonnx_core.Error.Unsupported { .. } => Result.Err(ERR_RUNTIME),
+        }
+    } ?? Result.Err(ERR_BAD_HANDLE)
+    match q_res {
+        .Ok(qv) => cosine_topk_impl(qv.view_of(), corpus, qv.len().to_u32(), k, mut out_indices, mut out_scores),
+        .Err(code) => code,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Generic model session API (works for ANY ONNX model: vision, audio,
+// generative, tabular/ML, embedders, rerankers — arbitrary named tensors).
+// ---------------------------------------------------------------------------
+
+struct ModelHandle {
+    session: bonnx_runtime.Session
+    last_output: Vec<u8>
+    parallel: bool
+}
+
+@derive(std.Json)
+struct SessionOptionsJson {
+    parallel: Option<bool> = .None
+}
+
+/// Open any ONNX model (`.onnx`, `.onnx.gz`, or `.onnx.zst`) for generic tensor inference.
+/// Returns a non-zero opaque handle, or `0` on failure.
+@export("bonnx_session_open")
+pub fn bonnx_session_open(model_bytes: [u8]) -> u64 {
+    try {
+        let model = bonnx_model.Model.decode(model_bytes)?
+        let session = bonnx_runtime.Session.load(move model)?
+        let state = ModelHandle { session, last_output: Vec.new<u8>(), parallel: true }
+        match std.hot.try_box_new_shared(move state) { .Ok(h) => h, .Err(_) => 0u64 }
+    } catch {
+        proto.Error { .. } => 0u64,
+        bonnx_model.Error.MissingGraph => 0u64,
+        bonnx_model.Error.UnsupportedVersion { .. } => 0u64,
+        bonnx_model.Error.InvalidModel { .. } => 0u64,
+        bonnx_model.Error.InvalidType { .. } => 0u64,
+        bonnx_model.Error.DecompressFailed { .. } => 0u64,
+        bonnx_engine.Error.UnsupportedOp { .. } => 0u64,
+        bonnx_engine.Error.UnsupportedDType { .. } => 0u64,
+        bonnx_engine.Error.UnsupportedCast { .. } => 0u64,
+        bonnx_engine.Error.MissingOutput { .. } => 0u64,
+        bonnx_engine.Error.UnsupportedLayout { .. } => 0u64,
+        bonnx_engine.Error.InvalidNode { .. } => 0u64,
+        bonnx_engine.Error.InvalidAttribute { .. } => 0u64,
+        bonnx_engine.Error.MissingInput { .. } => 0u64,
+        bonnx_engine.Error.MissingInitializer { .. } => 0u64,
+        bonnx_engine.Error.ExternalDataUnsupported => 0u64,
+        bonnx_engine.Error.IndexOutOfRange => 0u64,
+        bonnx_engine.Error.NonContiguous { .. } => 0u64,
+        bonnx_core.Error.ShapeOverflow { .. } => 0u64,
+        bonnx_core.Error.LengthMismatch { .. } => 0u64,
+        bonnx_core.Error.RankMismatch { .. } => 0u64,
+        bonnx_core.Error.DTypeMismatch { .. } => 0u64,
+        bonnx_core.Error.AxisOutOfBounds { .. } => 0u64,
+        bonnx_core.Error.IndexOutOfBounds { .. } => 0u64,
+        bonnx_core.Error.BroadcastMismatch { .. } => 0u64,
+        bonnx_core.Error.InvalidArgument { .. } => 0u64,
+        bonnx_core.Error.Unsupported { .. } => 0u64,
+    }
+}
+
+/// Open a `.bonnx` bundle for generic tensor inference (uses pre-packed weight
+/// snapshot when present; does not require or run a tokenizer).
+@export("bonnx_session_open_bundle")
+pub fn bonnx_session_open_bundle(bundle_bytes: [u8]) -> u64 {
+    try {
+        let bundle = bonnx_model.Bundle.decode(bundle_bytes)?
+        let model = bonnx_model.Model.decode(bundle.model_bytes.view_of())?
+        let prepacked = bonnx_engine.decode_packed_snapshot(bundle.snapshot_bytes.view_of())?
+        let session = bonnx_runtime.Session.load_prepacked(move model, move prepacked, bundle.model_folded)?
+        let state = ModelHandle { session, last_output: Vec.new<u8>(), parallel: true }
+        match std.hot.try_box_new_shared(move state) { .Ok(h) => h, .Err(_) => 0u64 }
+    } catch {
+        proto.Error { .. } => 0u64,
+        bonnx_model.Error.MissingGraph => 0u64,
+        bonnx_model.Error.UnsupportedVersion { .. } => 0u64,
+        bonnx_model.Error.InvalidModel { .. } => 0u64,
+        bonnx_model.Error.InvalidType { .. } => 0u64,
+        bonnx_model.Error.DecompressFailed { .. } => 0u64,
+        bonnx_engine.Error.UnsupportedOp { .. } => 0u64,
+        bonnx_engine.Error.UnsupportedDType { .. } => 0u64,
+        bonnx_engine.Error.UnsupportedCast { .. } => 0u64,
+        bonnx_engine.Error.MissingOutput { .. } => 0u64,
+        bonnx_engine.Error.UnsupportedLayout { .. } => 0u64,
+        bonnx_engine.Error.InvalidNode { .. } => 0u64,
+        bonnx_engine.Error.InvalidAttribute { .. } => 0u64,
+        bonnx_engine.Error.MissingInput { .. } => 0u64,
+        bonnx_engine.Error.MissingInitializer { .. } => 0u64,
+        bonnx_engine.Error.ExternalDataUnsupported => 0u64,
+        bonnx_engine.Error.IndexOutOfRange => 0u64,
+        bonnx_engine.Error.NonContiguous { .. } => 0u64,
+        bonnx_core.Error.ShapeOverflow { .. } => 0u64,
+        bonnx_core.Error.LengthMismatch { .. } => 0u64,
+        bonnx_core.Error.RankMismatch { .. } => 0u64,
+        bonnx_core.Error.DTypeMismatch { .. } => 0u64,
+        bonnx_core.Error.AxisOutOfBounds { .. } => 0u64,
+        bonnx_core.Error.IndexOutOfBounds { .. } => 0u64,
+        bonnx_core.Error.BroadcastMismatch { .. } => 0u64,
+        bonnx_core.Error.InvalidArgument { .. } => 0u64,
+        bonnx_core.Error.Unsupported { .. } => 0u64,
+    }
+}
+
+/// Open any ONNX model whose initializers live in one external data blob.
+@export("bonnx_session_open_external")
+pub fn bonnx_session_open_external(
+    model_bytes: [u8],
+    blob_name: [u8],
+    blob_bytes: [u8],
+) -> u64 {
+    try {
+        let model = bonnx_model.Model.decode(model_bytes)?
+        let bname = std.text.from_utf8_slice(blob_name)?
+        let blobs: Map<str, Vec<u8>> = Map.new<str, Vec<u8>>()
+        blobs.insert(bname, blob_bytes.to_vec())
+        let session = bonnx_runtime.Session.load_external(move model, blobs)?
+        let state = ModelHandle { session, last_output: Vec.new<u8>(), parallel: true }
+        match std.hot.try_box_new_shared(move state) { .Ok(h) => h, .Err(_) => 0u64 }
+    } catch {
+        std.Malformed { .. } => 0u64,
+        proto.Error { .. } => 0u64,
+        bonnx_model.Error.MissingGraph => 0u64,
+        bonnx_model.Error.UnsupportedVersion { .. } => 0u64,
+        bonnx_model.Error.InvalidModel { .. } => 0u64,
+        bonnx_model.Error.InvalidType { .. } => 0u64,
+        bonnx_model.Error.DecompressFailed { .. } => 0u64,
+        bonnx_engine.Error.UnsupportedOp { .. } => 0u64,
+        bonnx_engine.Error.UnsupportedDType { .. } => 0u64,
+        bonnx_engine.Error.UnsupportedCast { .. } => 0u64,
+        bonnx_engine.Error.MissingOutput { .. } => 0u64,
+        bonnx_engine.Error.UnsupportedLayout { .. } => 0u64,
+        bonnx_engine.Error.InvalidNode { .. } => 0u64,
+        bonnx_engine.Error.InvalidAttribute { .. } => 0u64,
+        bonnx_engine.Error.MissingInput { .. } => 0u64,
+        bonnx_engine.Error.MissingInitializer { .. } => 0u64,
+        bonnx_engine.Error.ExternalDataUnsupported => 0u64,
+        bonnx_engine.Error.IndexOutOfRange => 0u64,
+        bonnx_engine.Error.NonContiguous { .. } => 0u64,
+        bonnx_core.Error.ShapeOverflow { .. } => 0u64,
+        bonnx_core.Error.LengthMismatch { .. } => 0u64,
+        bonnx_core.Error.RankMismatch { .. } => 0u64,
+        bonnx_core.Error.DTypeMismatch { .. } => 0u64,
+        bonnx_core.Error.AxisOutOfBounds { .. } => 0u64,
+        bonnx_core.Error.IndexOutOfBounds { .. } => 0u64,
+        bonnx_core.Error.BroadcastMismatch { .. } => 0u64,
+        bonnx_core.Error.InvalidArgument { .. } => 0u64,
+        bonnx_core.Error.Unsupported { .. } => 0u64,
+    }
+}
+
+/// Open any ONNX model whose initializers live across multiple external data blobs
+/// packed as (`u32 count`, repeat `u32 name_len, name, u64 data_len, raw`).
+@export("bonnx_session_open_external_pack")
+pub fn bonnx_session_open_external_pack(
+    model_bytes: [u8],
+    pack_bytes: [u8],
+) -> u64 {
+    try {
+        let model = bonnx_model.Model.decode(model_bytes)?
+        let blobs = bonnx_engine.decode_external_pack(pack_bytes)?
+        let session = bonnx_runtime.Session.load_external(move model, blobs)?
+        let state = ModelHandle { session, last_output: Vec.new<u8>(), parallel: true }
+        match std.hot.try_box_new_shared(move state) { .Ok(h) => h, .Err(_) => 0u64 }
+    } catch {
+        proto.Error { .. } => 0u64,
+        bonnx_model.Error.MissingGraph => 0u64,
+        bonnx_model.Error.UnsupportedVersion { .. } => 0u64,
+        bonnx_model.Error.InvalidModel { .. } => 0u64,
+        bonnx_model.Error.InvalidType { .. } => 0u64,
+        bonnx_model.Error.DecompressFailed { .. } => 0u64,
+        bonnx_engine.Error.UnsupportedOp { .. } => 0u64,
+        bonnx_engine.Error.UnsupportedDType { .. } => 0u64,
+        bonnx_engine.Error.UnsupportedCast { .. } => 0u64,
+        bonnx_engine.Error.MissingOutput { .. } => 0u64,
+        bonnx_engine.Error.UnsupportedLayout { .. } => 0u64,
+        bonnx_engine.Error.InvalidNode { .. } => 0u64,
+        bonnx_engine.Error.InvalidAttribute { .. } => 0u64,
+        bonnx_engine.Error.MissingInput { .. } => 0u64,
+        bonnx_engine.Error.MissingInitializer { .. } => 0u64,
+        bonnx_engine.Error.ExternalDataUnsupported => 0u64,
+        bonnx_engine.Error.IndexOutOfRange => 0u64,
+        bonnx_engine.Error.NonContiguous { .. } => 0u64,
+        bonnx_core.Error.ShapeOverflow { .. } => 0u64,
+        bonnx_core.Error.LengthMismatch { .. } => 0u64,
+        bonnx_core.Error.RankMismatch { .. } => 0u64,
+        bonnx_core.Error.DTypeMismatch { .. } => 0u64,
+        bonnx_core.Error.AxisOutOfBounds { .. } => 0u64,
+        bonnx_core.Error.IndexOutOfBounds { .. } => 0u64,
+        bonnx_core.Error.BroadcastMismatch { .. } => 0u64,
+        bonnx_core.Error.InvalidArgument { .. } => 0u64,
+        bonnx_core.Error.Unsupported { .. } => 0u64,
+    }
+}
+
+/// Update runtime session options from a JSON object (`{"parallel": true|false}`).
+@export("bonnx_session_set_options")
+pub fn bonnx_session_set_options(handle: u64, opts_json: [u8]) -> i64 {
+    let parsed = try {
+        let text = std.text.from_utf8_slice(opts_json)?
+        std.json.decode<SessionOptionsJson>(text)?
+    } catch {
+        std.Malformed { .. } => return ERR_BAD_TEXT,
+        std.json.Bad { .. } => return ERR_BAD_TEXT,
+    }
+    std.hot.try_with_box_mut<ModelHandle, i64>(handle) { mut state =>
+        if parsed.parallel is .Some(p) { state.parallel = p }
+        0i64
+    } ?? ERR_BAD_HANDLE
+}
+
+/// Write JSON metadata describing the loaded ONNX `ModelProto`
+/// (IR version, producer, domain, model version, doc_string, graph name,
+/// opset imports, and custom metadata properties).
+@export("bonnx_session_metadata_json")
+pub fn bonnx_session_metadata_json(handle: u64, mut out: [u8]) -> i64 {
+    let js_opt = std.hot.try_with_box<ModelHandle, str>(handle) { state =>
+        bonnx_engine.model_metadata_to_json(state.session.model.clone())
+    }
+    match js_opt {
+        .Some(js) => write_str(js, mut out),
+        .None => ERR_BAD_HANDLE,
+    }
+}
+
+/// Write JSON metadata describing the model's declared inputs.
+@export("bonnx_session_inputs_json")
+pub fn bonnx_session_inputs_json(handle: u64, mut out: [u8]) -> i64 {
+    let js_opt = std.hot.try_with_box<ModelHandle, str>(handle) { state =>
+        bonnx_engine.value_infos_to_json(state.session.model.graph.inputs.view_of())
+    }
+    match js_opt {
+        .Some(js) => write_str(js, mut out),
+        .None => ERR_BAD_HANDLE,
+    }
+}
+
+/// Write JSON metadata describing the model's declared outputs.
+@export("bonnx_session_outputs_json")
+pub fn bonnx_session_outputs_json(handle: u64, mut out: [u8]) -> i64 {
+    let js_opt = std.hot.try_with_box<ModelHandle, str>(handle) { state =>
+        bonnx_engine.value_infos_to_json(state.session.model.graph.outputs.view_of())
+    }
+    match js_opt {
+        .Some(js) => write_str(js, mut out),
+        .None => ERR_BAD_HANDLE,
+    }
+}
+
+/// Execute any ONNX model on a packed little-endian tensor map (`req_bytes`).
+/// Stores the packed output tensor map on `handle` and returns its exact byte
+/// length (or a negative error code). Call `bonnx_session_read_output` to copy it.
+@export("bonnx_session_run")
+pub fn bonnx_session_run(handle: u64, req_bytes: [u8]) -> i64 {
+    bonnx_session_run_outputs(handle, req_bytes, [])
+}
+
+/// Execute any ONNX model on a packed tensor map (`req_bytes`), returning only
+/// the requested outputs encoded in `out_names_bytes` (`u32 count`, repeat `u32 len, utf8`;
+/// empty = all declared graph outputs).
+@export("bonnx_session_run_outputs")
+pub fn bonnx_session_run_outputs(
+    handle: u64,
+    req_bytes: [u8],
+    out_names_bytes: [u8],
+) -> i64 {
+    std.hot.try_with_box_mut<ModelHandle, i64>(handle) { mut state =>
+        try {
+            let inputs = bonnx_engine.decode_tensor_pack(req_bytes)?
+            let out_names = bonnx_engine.decode_name_list(out_names_bytes)?
+            let outputs = if state.parallel {
+                provide { std.tasks.PoolTasks, bonnx_engine.Compute.Cpu, bonnx_engine.Compute.Parallel } {
+                    state.session.run_outputs(move inputs, out_names.view_of())?
+                }
+            } else {
+                provide { bonnx_engine.Compute.Cpu } {
+                    state.session.run_outputs(move inputs, out_names.view_of())?
+                }
+            }
+            let packed = bonnx_engine.encode_tensor_pack(outputs)?
+            let n = packed.len().to_i64()
+            state.last_output = packed
+            n
+        } catch {
+            bonnx_engine.Error.UnsupportedOp { .. } => ERR_UNSUPPORTED,
+            bonnx_engine.Error.UnsupportedDType { .. } => ERR_UNSUPPORTED,
+            bonnx_engine.Error.UnsupportedCast { .. } => ERR_UNSUPPORTED,
+            bonnx_engine.Error.MissingOutput { .. } => ERR_MISSING_OUTPUT,
+            bonnx_engine.Error.UnsupportedLayout { .. } => ERR_RUNTIME,
+            bonnx_engine.Error.InvalidNode { .. } => ERR_RUNTIME,
+            bonnx_engine.Error.InvalidAttribute { .. } => ERR_RUNTIME,
+            bonnx_engine.Error.MissingInput { .. } => ERR_RUNTIME,
+            bonnx_engine.Error.MissingInitializer { .. } => ERR_RUNTIME,
+            bonnx_engine.Error.ExternalDataUnsupported => ERR_RUNTIME,
+            bonnx_engine.Error.IndexOutOfRange => ERR_RUNTIME,
+            bonnx_engine.Error.NonContiguous { .. } => ERR_RUNTIME,
+            bonnx_core.Error.ShapeOverflow { .. } => ERR_RUNTIME,
+            bonnx_core.Error.LengthMismatch { .. } => ERR_RUNTIME,
+            bonnx_core.Error.RankMismatch { .. } => ERR_RUNTIME,
+            bonnx_core.Error.DTypeMismatch { .. } => ERR_RUNTIME,
+            bonnx_core.Error.AxisOutOfBounds { .. } => ERR_RUNTIME,
+            bonnx_core.Error.IndexOutOfBounds { .. } => ERR_RUNTIME,
+            bonnx_core.Error.BroadcastMismatch { .. } => ERR_RUNTIME,
+            bonnx_core.Error.InvalidArgument { .. } => ERR_RUNTIME,
+            bonnx_core.Error.Unsupported { .. } => ERR_RUNTIME,
+        }
+    } ?? ERR_BAD_HANDLE
+}
+
+/// Execute any ONNX model on a tagged `value_pack` buffer supporting dense
+/// tensors, string tensors, `Sequence`, `Optional`, and `Map` containers.
+/// Read the encoded output bytes with `bonnx_session_read_output`.
+@export("bonnx_session_run_values")
+pub fn bonnx_session_run_values(handle: u64, req_bytes: [u8]) -> i64 {
+    std.hot.try_with_box_mut<ModelHandle, i64>(handle) { mut state =>
+        try {
+            let inputs = bonnx_engine.decode_value_pack(req_bytes)?
+            let outputs = if state.parallel {
+                provide { std.tasks.PoolTasks, bonnx_engine.Compute.Cpu, bonnx_engine.Compute.Parallel } {
+                    state.session.run_values(move inputs)?
+                }
+            } else {
+                provide { bonnx_engine.Compute.Cpu } {
+                    state.session.run_values(move inputs)?
+                }
+            }
+            let packed = bonnx_engine.encode_value_pack(outputs)
+            let n = packed.len().to_i64()
+            state.last_output = packed
+            n
+        } catch {
+            bonnx_engine.Error.UnsupportedOp { .. } => ERR_UNSUPPORTED,
+            bonnx_engine.Error.UnsupportedDType { .. } => ERR_UNSUPPORTED,
+            bonnx_engine.Error.UnsupportedCast { .. } => ERR_UNSUPPORTED,
+            bonnx_engine.Error.MissingOutput { .. } => ERR_MISSING_OUTPUT,
+            bonnx_engine.Error.UnsupportedLayout { .. } => ERR_RUNTIME,
+            bonnx_engine.Error.InvalidNode { .. } => ERR_RUNTIME,
+            bonnx_engine.Error.InvalidAttribute { .. } => ERR_RUNTIME,
+            bonnx_engine.Error.MissingInput { .. } => ERR_RUNTIME,
+            bonnx_engine.Error.MissingInitializer { .. } => ERR_RUNTIME,
+            bonnx_engine.Error.ExternalDataUnsupported => ERR_RUNTIME,
+            bonnx_engine.Error.IndexOutOfRange => ERR_RUNTIME,
+            bonnx_engine.Error.NonContiguous { .. } => ERR_RUNTIME,
+            bonnx_core.Error.ShapeOverflow { .. } => ERR_RUNTIME,
+            bonnx_core.Error.LengthMismatch { .. } => ERR_RUNTIME,
+            bonnx_core.Error.RankMismatch { .. } => ERR_RUNTIME,
+            bonnx_core.Error.DTypeMismatch { .. } => ERR_RUNTIME,
+            bonnx_core.Error.AxisOutOfBounds { .. } => ERR_RUNTIME,
+            bonnx_core.Error.IndexOutOfBounds { .. } => ERR_RUNTIME,
+            bonnx_core.Error.BroadcastMismatch { .. } => ERR_RUNTIME,
+            bonnx_core.Error.InvalidArgument { .. } => ERR_RUNTIME,
+            bonnx_core.Error.Unsupported { .. } => ERR_RUNTIME,
+        }
+    } ?? ERR_BAD_HANDLE
+}
+
+/// Move and copy the packed outputs produced by the last `bonnx_session_run*` call into `out_bytes`.
+@export("bonnx_session_read_output")
+pub fn bonnx_session_read_output(handle: u64, mut out_bytes: [u8]) -> i64 {
+    let out_cap = out_bytes.len()
+    let data_opt = std.hot.try_with_box_mut<ModelHandle, Option<Vec<u8>>>(handle) { mut state =>
+        if out_cap < state.last_output.len() {
+            Option.None
+        } else {
+            Option.Some(std.mem.take(mut state.last_output))
+        }
+    }
+    match data_opt {
+        .Some(.Some(data)) => write_bytes(data.view_of(), mut out_bytes),
+        .Some(.None) => ERR_BUF_TOO_SMALL,
+        .None => ERR_BAD_HANDLE,
+    }
+}
+
+/// Free a handle returned by `bonnx_session_open*`.
+@export("bonnx_session_free")
+pub fn bonnx_session_free(handle: u64) -> i32 {
+    if std.hot.try_box_drop<ModelHandle>(handle) { 0i32 } else { ERR_BAD_HANDLE.to_i32() }
+}

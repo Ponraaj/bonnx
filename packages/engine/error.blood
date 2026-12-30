@@ -1,0 +1,18 @@
+namespace bonnx_engine
+
+/// Runtime failures not already represented by `bonnx_core.Error`.
+@derive(Eq, Show)
+pub enum Error {
+    UnsupportedDType { dtype: i32 }
+    ExternalDataUnsupported
+    UnsupportedLayout { what: str }
+    UnsupportedOp { op: str }
+    MissingInput { name: str }
+    MissingInitializer { name: str }
+    MissingOutput { name: str }
+    InvalidAttribute { name: str }
+    InvalidNode { what: str }
+    UnsupportedCast { from: bonnx_core.DType, to: bonnx_core.DType }
+    IndexOutOfRange
+    NonContiguous { op: str }
+}

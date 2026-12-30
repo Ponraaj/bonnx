@@ -1,0 +1,111 @@
+namespace bonnx_pipelines
+
+test "input tensors preserve ids, types and attention mask" {
+    let enc = bonnx_wordpiece.Encoding {
+        ids: [101i64, 40i64, 102i64],
+        type_ids: [0i64, 0i64, 0i64],
+        attention_mask: [1i64, 1i64, 1i64],
+        tokens: ["[CLS]", "hello", "[SEP]"],
+    }
+    let inputs = input_tensors(enc)?
+    assert inputs.len() == 3u64
+    let ids = inputs.get_str("input_ids")?
+    assert ids.shape == bonnx_core.Shape.of_2(1u64, 3u64)
+    assert ids.i64_view() == Option.Some([101i64, 40i64, 102i64])
+    let mask = inputs.get_str("attention_mask")?
+    assert mask.i64_view() == Option.Some([1i64, 1i64, 1i64])
+}
+
+test "mean pooling honors the mask and normalization" {
+    let hidden = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.of_3(1u64, 2u64, 2u64),
+        [1.0f32, 2.0f32, 3.0f32, 4.0f32],
+    )?
+    let mask = bonnx_core.Tensor.i64(bonnx_core.Shape.of_2(1u64, 2u64), [1i64, 0i64])?
+    let pooled = mean_pool_normalize(hidden, mask, false)?
+    assert pooled.shape == bonnx_core.Shape.of_2(1u64, 2u64)
+    assert pooled.f32_view() == Option.Some([1.0f32, 2.0f32])
+    let both_mask = bonnx_core.Tensor.i64(bonnx_core.Shape.of_2(1u64, 2u64), [1i64, 1i64])?
+    let mean = mean_pool_normalize(hidden, both_mask, false)?
+    assert mean.f32_view() == Option.Some([2.0f32, 3.0f32])
+    let normed = mean_pool_normalize(hidden, both_mask, true)?
+    let v = normed.f32_view() ?? []
+    let norm_sq = v[0] * v[0] + v[1] * v[1]
+    assert std.f32.abs(norm_sq - 1.0f32) < 0.00001f32
+}
+
+test "model config parses huggingface config.json metadata" {
+    let json = """
+    {
+      "model_type": "bert",
+      "hidden_size": 384,
+      "num_hidden_layers": 6,
+      "num_attention_heads": 12,
+      "intermediate_size": 1536,
+      "max_position_embeddings": 512,
+      "vocab_size": 30522,
+      "pad_token_id": 0,
+      "id2label": {"0": "negative", "1": "positive"},
+      "label2id": {"negative": 0, "positive": 1}
+    }
+    """
+    let cfg = ModelConfig.from_json(json)?
+    assert cfg.model_type == Option.Some("bert")
+    assert cfg.hidden_size == Option.Some(384u64)
+    assert cfg.num_hidden_layers == Option.Some(6u64)
+    assert cfg.num_attention_heads == Option.Some(12u64)
+    assert cfg.intermediate_size == Option.Some(1536u64)
+    assert cfg.max_position_embeddings == Option.Some(512u64)
+    assert cfg.vocab_size == Option.Some(30522u64)
+    assert cfg.pad_token_id == Option.Some(0i64)
+    assert cfg.id2label.lookup(1i64) == Option.Some("positive")
+    assert cfg.label2id.lookup_str("negative") == Option.Some(0i64)
+}
+
+test "model output/input selection works for non-MiniLM graph signatures" {
+    let g_pooled = bonnx_model.Graph {
+        name: "sentence_embed",
+        inputs: [bonnx_model.ValueInfo { name: "input_ids" }],
+        outputs: [
+            bonnx_model.ValueInfo {
+                name: "sentence_embedding",
+                shape: bonnx_model.TensorShape {
+                    dims: [
+                        bonnx_model.Dim { value: Option.Some(1i64) },
+                        bonnx_model.Dim { value: Option.Some(768i64) },
+                    ],
+                },
+            },
+        ],
+    }
+    let out_name = pick_embed_output_name(g_pooled)
+    assert out_name == "sentence_embedding"
+    assert infer_embed_dim(g_pooled, out_name) == 768u64
+
+    let g_custom = bonnx_model.Graph {
+        name: "custom_rerank",
+        inputs: [
+            bonnx_model.ValueInfo { name: "input_ids" },
+            bonnx_model.ValueInfo { name: "attention_mask" },
+        ],
+        outputs: [bonnx_model.ValueInfo { name: "relevance_score" }],
+    }
+    assert pick_score_output_name(g_custom) == "relevance_score"
+
+    let enc = bonnx_wordpiece.Encoding {
+        ids: [1i64, 2i64],
+        type_ids: [0i64, 0i64],
+        attention_mask: [1i64, 1i64],
+        tokens: ["a", "b"],
+    }
+    let only_ids = input_tensors_for_graph(enc, g_pooled)?
+    assert only_ids.len() == 1u64
+    assert only_ids.contains_str("input_ids")
+
+    let pooled_t = bonnx_core.Tensor.f32(bonnx_core.Shape.of_2(1u64, 2u64), [3.0f32, 4.0f32])?
+    let mask = bonnx_core.Tensor.i64(bonnx_core.Shape.of_2(1u64, 2u64), [1i64, 1i64])?
+    let norm_t = pool_or_normalize(pooled_t, mask, true)?
+    let nv = norm_t.f32_view() ?? []
+    assert std.f32.abs(nv[0] - 0.6f32) < 0.0001f32
+    assert std.f32.abs(nv[1] - 0.8f32) < 0.0001f32
+}

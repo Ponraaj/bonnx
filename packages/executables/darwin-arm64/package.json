@@ -1,0 +1,28 @@
+{
+  "name": "@ponraaj/bonnx-darwin-arm64",
+  "version": "0.1.0",
+  "description": "Prebuilt bonnx CLI and libbonnx.dylib for macOS arm64.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Ponraaj/bonnx.git",
+    "directory": "packages/executables/darwin-arm64"
+  },
+  "bin": {
+    "bonnx": "bin/bonnx"
+  },
+  "files": [
+    "bin",
+    "lib",
+    "include"
+  ],
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}

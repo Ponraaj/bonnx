@@ -1,0 +1,35 @@
+---
+title: "BonnxError"
+---
+
+Typed error raised on negative `bonnx` ABI return codes or closed handles.
+
+## Attributes
+
+<PyAttributes>
+  <PyAttribute name="code" type="int" value="int(code)">
+    Negative integer ABI return code (`-1` to `-8`, or unknown future code).
+  </PyAttribute>
+</PyAttributes>
+
+## Functions
+
+<PyFunction name="__init__" type="(code, context='') -> None" kind="constructor">
+  <PySourceCode>
+    ```python
+    def __init__(self, code: int, context: str = "") -> None:
+        self.code = int(code)
+        msg = ERROR_MESSAGES.get(cast(BonnxErrorCode, self.code), f"error code {self.code}")
+        prefix = f"bonnx: {context}: " if context else "bonnx: "
+        super().__init__(f"{prefix}{msg} ({self.code})")
+    ```
+  </PySourceCode>
+
+  <div>
+    <PyParameter name="code" type="int" />
+
+    <PyParameter name="context" type="str" value="''" />
+  </div>
+
+  <PyFunctionReturn type="None" />
+</PyFunction>

@@ -1,0 +1,711 @@
+namespace bonnx_runtime
+
+// ---------------------------------------------------------------------------
+// LabelEncoder (numeric keys/values)
+// ---------------------------------------------------------------------------
+
+pub fn label_encoder_tensor(
+    x: bonnx_core.Tensor,
+    keys_i64: Option<Vec<i64>>,
+    keys_f32: Option<Vec<f32>>,
+    values_i64: Option<Vec<i64>>,
+    values_f32: Option<Vec<f32>>,
+    default_i64: i64,
+    default_f32: f32,
+) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    let shape = x.shape.clone();
+    let n = x.numel()
+    if values_i64 is .Some(vals_i64) {
+        let out: Vec<i64> = Vec.with_capacity(n)
+        if keys_i64 is .Some(keys) {
+            if x.dtype() != bonnx_core.DType.I64 { fail bonnx_engine.Error.UnsupportedCast { from: x.dtype(), to: bonnx_core.DType.I64 } }
+            let src = x.i64_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing i64 view" }
+            for i in 0..n {
+                let key = src[i]
+                let found = false
+                let val = default_i64
+                for j in 0..keys.len() {
+                    if keys[j] == key { val = vals_i64[j]; found = true; break }
+                }
+                let _ = found
+                out.push(val)
+            }
+        } else if keys_f32 is .Some(keys) {
+            let srcf = x.f32_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: x.dtype(), to: bonnx_core.DType.F32 }
+            for i in 0..n {
+                let key = srcf[i]
+                let val = default_i64
+                for j in 0..keys.len() {
+                    if keys[j] == key { val = vals_i64[j]; break }
+                }
+                out.push(val)
+            }
+        } else {
+            fail bonnx_engine.Error.InvalidNode { what: "LabelEncoder missing keys" }
+        }
+        return bonnx_core.Tensor.i64(shape, out)?
+    }
+    if values_f32 is .Some(vals_f) {
+        let out: Vec<f32> = Vec.with_capacity(n)
+        if keys_f32 is .Some(keys) {
+            let src = x.f32_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: x.dtype(), to: bonnx_core.DType.F32 }
+            for i in 0..n {
+                let key = src[i]
+                let val = default_f32
+                for j in 0..keys.len() {
+                    if keys[j] == key { val = vals_f[j]; break }
+                }
+                out.push(val)
+            }
+        } else if keys_i64 is .Some(keys) {
+            if x.dtype() != bonnx_core.DType.I64 { fail bonnx_engine.Error.UnsupportedCast { from: x.dtype(), to: bonnx_core.DType.I64 } }
+            let src = x.i64_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing i64 view" }
+            for i in 0..n {
+                let key = src[i]
+                let val = default_f32
+                for j in 0..keys.len() {
+                    if keys[j] == key { val = vals_f[j]; break }
+                }
+                out.push(val)
+            }
+        } else {
+            fail bonnx_engine.Error.InvalidNode { what: "LabelEncoder missing keys" }
+        }
+        return bonnx_core.Tensor.f32(shape, out)?
+    }
+    fail bonnx_engine.Error.UnsupportedLayout { what: "LabelEncoder supports numeric int64/float values" }
+}
+
+// ---------------------------------------------------------------------------
+// Tree ensembles
+// ---------------------------------------------------------------------------
+
+pub struct TreeNodeSet {
+    pub tree_ids: Vec<i64>,
+    pub node_ids: Vec<i64>,
+    pub feature_ids: Vec<i64>,
+    pub modes: Vec<str>,
+    pub values: Vec<f32>,
+    pub true_ids: Vec<i64>,
+    pub false_ids: Vec<i64>,
+    pub missing_true: Vec<i64>,
+}
+
+@inline
+priv fn tree_node_at(nodes: TreeNodeSet, tree_id: i64, node_id: i64) -> u64 fails { bonnx_engine.Error } {
+    for i in 0..nodes.tree_ids.len() {
+        if nodes.tree_ids[i] == tree_id && nodes.node_ids[i] == node_id { return i }
+    }
+    fail bonnx_engine.Error.InvalidNode { what: "tree ensemble node not found" }
+}
+
+@inline
+priv fn tree_root(nodes: TreeNodeSet, tree_id: i64) -> u64 fails { bonnx_engine.Error } {
+    let found = false
+    let best_idx = 0u64
+    let best_nid = 0i64
+    for i in 0..nodes.tree_ids.len() {
+        if nodes.tree_ids[i] == tree_id {
+            if !found || nodes.node_ids[i] < best_nid {
+                best_nid = nodes.node_ids[i]
+                best_idx = i
+                found = true
+            }
+        }
+    }
+    if !found { fail bonnx_engine.Error.InvalidNode { what: "tree ensemble has no root" } }
+    best_idx
+}
+
+priv fn tree_eval_leaf(nodes: TreeNodeSet, tree_id: i64, row: [f32]) -> i64 fails { bonnx_engine.Error } {
+    let idx = tree_root(nodes, tree_id)?
+    let steps = 0u64
+    while steps <= nodes.tree_ids.len() {
+        let mode = nodes.modes[idx]
+        if mode == "LEAF" { return nodes.node_ids[idx] }
+        let feature = nodes.feature_ids[idx].to_u64()
+        if feature >= row.len() { fail bonnx_engine.Error.InvalidNode { what: "tree ensemble feature out of range" } }
+        let x = row[feature]
+        let go_true = false
+        if x.is_nan() {
+            if idx < nodes.missing_true.len() && nodes.missing_true[idx] >= 1i64 { go_true = true }
+        } else {
+            let th = nodes.values[idx]
+            if mode == "BRANCH_LEQ" { go_true = x <= th }
+            else if mode == "BRANCH_LT" { go_true = x < th }
+            else if mode == "BRANCH_GTE" { go_true = x >= th }
+            else if mode == "BRANCH_GT" { go_true = x > th }
+            else if mode == "BRANCH_EQ" { go_true = x == th }
+            else if mode == "BRANCH_NEQ" { go_true = x != th }
+            else { fail bonnx_engine.Error.InvalidNode { what: "unsupported tree branch mode" } }
+        }
+        let next_id = if go_true { nodes.true_ids[idx] } else { nodes.false_ids[idx] }
+        idx = tree_node_at(nodes, tree_id, next_id)?
+        steps += 1u64
+    }
+    fail bonnx_engine.Error.InvalidNode { what: "tree ensemble traversal exceeded node count" }
+}
+
+priv fn tree_ids_sorted(nodes: TreeNodeSet) -> Vec<i64> {
+    let ids: Vec<i64> = Vec.new<i64>()
+    for i in 0..nodes.tree_ids.len() {
+        let tid = nodes.tree_ids[i]
+        let seen = false
+        for existing in ids { if existing == tid { seen = true } }
+        if !seen { ids.push(tid) }
+    }
+    ids.sort()
+    ids
+}
+
+priv fn x_row_f32(x: bonnx_core.Tensor, row_idx: u64, cols: u64, mut row: Vec<f32>) fails { bonnx_engine.Error } {
+    row.clear()
+    let base = row_idx * cols
+    if x.dtype() == bonnx_core.DType.F32 {
+        let v = x.f32_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f32 view" }
+        for j in 0..cols { row.push(v[base + j]) }
+    } else if x.dtype() == bonnx_core.DType.F64 {
+        let v = x.f64_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f64 view" }
+        for j in 0..cols { row.push(v[base + j].to_f32()) }
+    } else if x.dtype() == bonnx_core.DType.I64 {
+        let v = x.i64_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing i64 view" }
+        for j in 0..cols { row.push(v[base + j].to_f32()) }
+    } else if x.dtype() == bonnx_core.DType.I32 {
+        let v = x.i32_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing i32 view" }
+        for j in 0..cols { row.push(v[base + j].to_f32()) }
+    } else {
+        fail bonnx_engine.Error.UnsupportedDType { dtype: x.dtype().to_onnx() }
+    }
+}
+
+pub struct TreeEnsembleRegressorParams {
+    pub aggregate_function: str,
+    pub post_transform: str,
+    pub n_targets: u64,
+    pub nodes: TreeNodeSet,
+    pub base_values: Vec<f32>,
+    pub target_treeids: Vec<i64>,
+    pub target_nodeids: Vec<i64>,
+    pub target_ids: Vec<i64>,
+    pub target_weights: Vec<f32>,
+}
+
+pub fn tree_ensemble_regressor_tensor(
+    x: bonnx_core.Tensor,
+    params: TreeEnsembleRegressorParams,
+) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    let xd = x.shape.dims()
+    let rows: u64 = if xd.len() == 1u64 { 1u64 } else if xd.len() == 2u64 { xd[0] } else {
+        fail bonnx_engine.Error.InvalidNode { what: "TreeEnsembleRegressor expects rank 1 or 2 input" }
+    }
+    let cols: u64 = if xd.len() == 1u64 { xd[0] } else { xd[1] }
+    let n_targets = params.n_targets
+    if n_targets == 0u64 { fail bonnx_engine.Error.InvalidNode { what: "TreeEnsembleRegressor n_targets must be positive" } }
+    let tree_ids = tree_ids_sorted(params.nodes)
+    let out: Vec<f32> = Vec.with_capacity(rows * n_targets)
+    let row_buf: Vec<f32> = Vec.with_capacity(cols)
+    for r in 0..rows {
+        x_row_f32(x, r, cols, mut row_buf)?
+        let acc: Vec<f32> = Vec.filled(n_targets, 0.0f32)
+        if params.aggregate_function == "MIN" {
+            for t in 0..n_targets { acc[t] = std.f32.MAX }
+        } else if params.aggregate_function == "MAX" {
+            for t in 0..n_targets { acc[t] = std.f32.NEG_INFINITY }
+        }
+        for tid in tree_ids {
+            let leaf = tree_eval_leaf(params.nodes, tid, row_buf.view_of())?
+            for i in 0..params.target_treeids.len() {
+                if params.target_treeids[i] == tid && params.target_nodeids[i] == leaf {
+                    let target = params.target_ids[i]
+                    if target < 0i64 || target >= n_targets.to_i64() {
+                        fail bonnx_engine.Error.InvalidNode { what: "TreeEnsembleRegressor target id out of range" }
+                    }
+                    let w = params.target_weights[i]
+                    let ti = target.to_u64()
+                    if params.aggregate_function == "MIN" {
+                        if w < acc[ti] { acc[ti] = w }
+                    } else if params.aggregate_function == "MAX" {
+                        if w > acc[ti] { acc[ti] = w }
+                    } else {
+                        acc[ti] += w
+                    }
+                }
+            }
+        }
+        if params.aggregate_function == "AVERAGE" {
+            let n_trees = tree_ids.len().to_f32()
+            if n_trees > 0.0f32 {
+                for t in 0..n_targets { acc[t] = acc[t] / n_trees }
+            }
+        }
+        for t in 0..n_targets {
+            if t < params.base_values.len() { acc[t] += params.base_values[t] }
+        }
+        if params.post_transform == "LOGISTIC" {
+            for t in 0..n_targets { acc[t] = 1.0f32 / (1.0f32 + std.f32.exp(-acc[t])) }
+        } else if params.post_transform == "SOFTMAX" {
+            let mx = acc[0]
+            for t in 1u64..n_targets { if acc[t] > mx { mx = acc[t] } }
+            let sum = 0.0f32
+            for t in 0..n_targets { acc[t] = std.f32.exp(acc[t] - mx); sum += acc[t] }
+            for t in 0..n_targets { acc[t] = acc[t] / sum }
+        } else if params.post_transform != "NONE" && params.post_transform.len() > 0u64 {
+            fail bonnx_engine.Error.UnsupportedLayout { what: "TreeEnsembleRegressor post_transform" }
+        }
+        for t in 0..n_targets { out.push(acc[t]) }
+    }
+    bonnx_core.Tensor.f32(bonnx_core.Shape.of_2(rows, n_targets), out)?
+}
+
+pub struct TreeEnsembleClassifierParams {
+    pub post_transform: str,
+    pub nodes: TreeNodeSet,
+    pub base_values: Vec<f32>,
+    pub class_treeids: Vec<i64>,
+    pub class_nodeids: Vec<i64>,
+    pub class_ids: Vec<i64>,
+    pub class_weights: Vec<f32>,
+    pub classlabels: Vec<i64>,
+}
+
+pub fn tree_ensemble_classifier_tensor(
+    x: bonnx_core.Tensor,
+    params: TreeEnsembleClassifierParams,
+) -> (bonnx_core.Tensor, bonnx_core.Tensor) fails { bonnx_engine.Error, bonnx_core.Error } {
+    let xd = x.shape.dims()
+    let rows: u64 = if xd.len() == 1u64 { 1u64 } else if xd.len() == 2u64 { xd[0] } else {
+        fail bonnx_engine.Error.InvalidNode { what: "TreeEnsembleClassifier expects rank 1 or 2 input" }
+    }
+    let cols: u64 = if xd.len() == 1u64 { xd[0] } else { xd[1] }
+    let n_classes = params.classlabels.len()
+    if n_classes == 0u64 { fail bonnx_engine.Error.UnsupportedLayout { what: "TreeEnsembleClassifier string labels unsupported" } }
+    let tree_ids = tree_ids_sorted(params.nodes)
+    let out_scores: Vec<f32> = Vec.with_capacity(rows * n_classes)
+    let labels: Vec<i64> = Vec.with_capacity(rows)
+    let row_buf: Vec<f32> = Vec.with_capacity(cols)
+    let has_single_class_id = params.class_ids.len() == 0u64
+    let _ = has_single_class_id
+    for r in 0..rows {
+        x_row_f32(x, r, cols, mut row_buf)?
+        let scores: Vec<f32> = Vec.filled(n_classes, 0.0f32)
+        for t in 0..params.base_values.len() {
+            if t < n_classes { scores[t] = params.base_values[t] }
+        }
+        for tid in tree_ids {
+            let leaf = tree_eval_leaf(params.nodes, tid, row_buf.view_of())?
+            for i in 0..params.class_treeids.len() {
+                if params.class_treeids[i] == tid && params.class_nodeids[i] == leaf {
+                    let cid = params.class_ids[i]
+                    if cid < 0i64 || cid >= n_classes.to_i64() { fail bonnx_engine.Error.InvalidNode { what: "TreeEnsembleClassifier class id out of range" } }
+                    scores[cid.to_u64()] += params.class_weights[i]
+                }
+            }
+        }
+        // Binary shortcut when only class id 0 contributes.
+        let binary = n_classes == 2u64 && params.class_ids.len() > 0u64
+        let is_binary = binary && {
+            let only0 = true
+            for cid in params.class_ids { if cid != 0i64 { only0 = false } }
+            only0
+        }
+        if is_binary {
+            scores[1] = scores[0]
+            if params.post_transform == "NONE" || params.post_transform == "PROBIT" || params.post_transform.len() == 0u64 {
+                scores[0] = 1.0f32 - scores[1]
+            } else {
+                scores[0] = -scores[1]
+            }
+        }
+        if params.post_transform == "LOGISTIC" {
+            for i in 0..n_classes { scores[i] = 1.0f32 / (1.0f32 + std.f32.exp(-scores[i])) }
+        } else if params.post_transform == "SOFTMAX" || params.post_transform == "SOFTMAX_ZERO" {
+            let mx = scores[0]
+            for i in 1u64..n_classes { if scores[i] > mx { mx = scores[i] } }
+            let sum = 0.0f32
+            for i in 0..n_classes { scores[i] = std.f32.exp(scores[i] - mx); sum += scores[i] }
+            if sum > 0.0f32 { for i in 0..n_classes { scores[i] = scores[i] / sum } }
+        } else if params.post_transform != "NONE" && params.post_transform != "PROBIT" && params.post_transform.len() > 0u64 {
+            fail bonnx_engine.Error.UnsupportedLayout { what: "TreeEnsembleClassifier post_transform" }
+        }
+        let best_class = 0u64
+        let best_v = scores[0]
+        for i in 1u64..n_classes {
+            if scores[i] > best_v {
+                best_v = scores[i]
+                best_class = i
+            }
+        }
+        labels.push(params.classlabels[best_class])
+        for i in 0..n_classes { out_scores.push(scores[i]) }
+    }
+    let y = bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(rows), labels)?
+    let z = bonnx_core.Tensor.f32(bonnx_core.Shape.of_2(rows, n_classes), out_scores)?
+    (y, z)
+}
+
+// ---------------------------------------------------------------------------
+// SVMRegressor
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn svm_kernel_dot(
+    a: [f32],
+    b: [f32],
+    kernel_type: str,
+    gamma: f32,
+    coef0: f32,
+    degree: f32,
+) -> f32 fails { bonnx_engine.Error } {
+    if kernel_type == "LINEAR" || kernel_type == "linear" {
+        let s = 0.0f32
+        for i in 0..a.len() { s += a[i] * b[i] }
+        return s
+    }
+    if kernel_type == "POLY" || kernel_type == "poly" {
+        let s = 0.0f32
+        for i in 0..a.len() { s += a[i] * b[i] }
+        return std.f32.pow(s * gamma + coef0, degree)
+    }
+    if kernel_type == "SIGMOID" || kernel_type == "sigmoid" {
+        let s = 0.0f32
+        for i in 0..a.len() { s += a[i] * b[i] }
+        return std.f32.tanh(s * gamma + coef0)
+    }
+    if kernel_type == "RBF" || kernel_type == "rbf" {
+        let s = 0.0f32
+        for i in 0..a.len() {
+            let d = a[i] - b[i]
+            s += d * d
+        }
+        return std.f32.exp(-gamma * s)
+    }
+    fail bonnx_engine.Error.InvalidAttribute { name: "kernel_type" }
+}
+
+pub fn svm_regressor_tensor(
+    x: bonnx_core.Tensor,
+    coefficients: Vec<f32>,
+    kernel_params: Vec<f32>,
+    kernel_type: str,
+    n_supports: u64,
+    one_class: bool,
+    rho: Vec<f32>,
+    support_vectors: Vec<f32>,
+    post_transform: str,
+) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    let xd = x.shape.dims()
+    if xd.len() != 2u64 { fail bonnx_engine.Error.InvalidNode { what: "SVMRegressor expects rank-2 input" } }
+    let rows = xd[0]
+    let cols = xd[1]
+    if rho.len() == 0u64 { fail bonnx_engine.Error.InvalidNode { what: "SVMRegressor rho is empty" } }
+    let gamma: f32 = if kernel_params.len() > 0u64 { kernel_params[0] } else { 0.0f32 }
+    let coef0: f32 = if kernel_params.len() > 1u64 { kernel_params[1] } else { 0.0f32 }
+    let degree: f32 = if kernel_params.len() > 2u64 { kernel_params[2] } else { 0.0f32 }
+    let out: Vec<f32> = Vec.with_capacity(rows)
+    let row: Vec<f32> = Vec.with_capacity(cols)
+    let use_sv = n_supports > 0u64
+    if use_sv && support_vectors.len() < n_supports * cols {
+        fail bonnx_engine.Error.InvalidNode { what: "SVMRegressor support_vectors size mismatch" }
+    }
+    for r in 0..rows {
+        x_row_f32(x, r, cols, mut row)?
+        let s = 0.0f32
+        if use_sv {
+            for j in 0..n_supports {
+                let sv_off = j * cols
+                let sv_slice: [f32] = support_vectors.view_of()[sv_off..sv_off + cols]
+                let d = svm_kernel_dot(row.view_of(), sv_slice, kernel_type, gamma, coef0, degree)?
+                let c: f32 = if j < coefficients.len() { coefficients[j] } else { 0.0f32 }
+                s += c * d
+            }
+            s += rho[0]
+        } else {
+            let lin = svm_kernel_dot(row.view_of(), coefficients.view_of(), "LINEAR", 0.0f32, 0.0f32, 1.0f32)?
+            s = lin + rho[0]
+        }
+        let value = if one_class { if s > 0.0f32 { 1.0f32 } else { -1.0f32 } } else { s }
+        if post_transform == "LOGISTIC" {
+            out.push(1.0f32 / (1.0f32 + std.f32.exp(-value)))
+        } else if post_transform == "NONE" || post_transform.len() == 0u64 {
+            out.push(value)
+        } else {
+            fail bonnx_engine.Error.UnsupportedLayout { what: "SVMRegressor post_transform" }
+        }
+    }
+    bonnx_core.Tensor.f32(bonnx_core.Shape.of_2(rows, 1u64), out)?
+}
+
+@inline
+priv fn logistic_f32(x: f32) -> f32 { 1.0f32 / (1.0f32 + std.f32.exp(-x)) }
+
+pub fn svm_classifier_tensor(
+    x: bonnx_core.Tensor,
+    coefficients: Vec<f32>,
+    kernel_params: Vec<f32>,
+    kernel_type: str,
+    rho: Vec<f32>,
+    support_vectors: Vec<f32>,
+    vectors_per_class: Vec<i64>,
+    post_transform: str,
+    classlabels: Vec<i64>,
+) -> (bonnx_core.Tensor, bonnx_core.Tensor) fails { bonnx_engine.Error, bonnx_core.Error } {
+    let xd = x.shape.dims()
+    if xd.len() != 2u64 { fail bonnx_engine.Error.InvalidNode { what: "SVMClassifier expects rank-2 input" } }
+    let rows = xd[0]; let cols = xd[1]
+    if classlabels.len() == 0u64 { fail bonnx_engine.Error.InvalidNode { what: "SVMClassifier needs classlabels" } }
+    let class_count = classlabels.len()
+    let gamma: f32 = if kernel_params.len() > 0u64 { kernel_params[0] } else { 0.0f32 }
+    let coef0: f32 = if kernel_params.len() > 1u64 { kernel_params[1] } else { 0.0f32 }
+    let degree: f32 = if kernel_params.len() > 2u64 { kernel_params[2] } else { 0.0f32 }
+    let vector_count_v = 0u64
+    for vc in vectors_per_class { if vc > 0i64 { vector_count_v += vc.to_u64() } }
+    let use_svc = vector_count_v > 0u64
+    if use_svc {
+        let pair_count = if class_count >= 2u64 { class_count * (class_count - 1u64) / 2u64 } else { 1u64 }
+        let out_shape = bonnx_core.Shape.of_2(rows, pair_count)
+        let labels: Vec<i64> = Vec.with_capacity(rows)
+        let scores_out: Vec<f32> = Vec.with_capacity(rows * pair_count)
+        let row: Vec<f32> = Vec.with_capacity(cols)
+        let sv_count = vector_count_v
+        if support_vectors.len() < sv_count * cols { fail bonnx_engine.Error.InvalidNode { what: "SVMClassifier support_vectors mismatch" } }
+        let coefs_rows = if coefficients.len() % sv_count == 0u64 { coefficients.len() / sv_count } else { 0u64 }
+        if coefs_rows == 0u64 { fail bonnx_engine.Error.InvalidNode { what: "SVMClassifier coefficients size mismatch" } }
+        let starting_placeholder = 0u64
+        for r in 0..rows {
+            x_row_f32(x, r, cols, mut row)?
+            let kernels: Vec<f32> = Vec.with_capacity(sv_count)
+            for j in 0..sv_count {
+                let off = j * cols
+                let sv: [f32] = support_vectors.view_of()[off..off + cols]
+                kernels.push(svm_kernel_dot(row.view_of(), sv, kernel_type, gamma, coef0, degree)?)
+            }
+            let votes: Vec<i64> = Vec.filled(class_count, 0i64)
+            let pair_scores: Vec<f32> = Vec.with_capacity(pair_count)
+            let starting: Vec<u64> = Vec.with_capacity(class_count)
+            let sv_cursor = 0u64
+            for c in 0..class_count {
+                starting.push(sv_cursor)
+                if c < vectors_per_class.len() && vectors_per_class[c] > 0i64 { sv_cursor += vectors_per_class[c].to_u64() }
+            }
+            for i in 0..class_count {
+                for j in i + 1u64..class_count {
+                    let si_i = starting[i]
+                    let si_j = starting[j]
+                    let ci = if i < vectors_per_class.len() && vectors_per_class[i] > 0i64 { vectors_per_class[i].to_u64() } else { 0u64 }
+                    let cj = if j < vectors_per_class.len() && vectors_per_class[j] > 0i64 { vectors_per_class[j].to_u64() } else { 0u64 }
+                    let s1 = 0.0f32
+                    if j >= 1u64 && j - 1u64 < coefs_rows {
+                        for k in 0..ci {
+                            s1 += coefficients[(j - 1u64) * sv_count + si_i + k] * kernels[si_i + k]
+                        }
+                    }
+                    let s2 = 0.0f32
+                    if i < coefs_rows {
+                        for k in 0..cj {
+                            s2 += coefficients[i * sv_count + si_j + k] * kernels[si_j + k]
+                        }
+                    }
+                    let eval_idx = pair_scores.len()
+                    let rho_v = if eval_idx < rho.len() { rho[eval_idx] } else { 0.0f32 }
+                    let s = rho_v + s1 + s2
+                    pair_scores.push(s)
+                    if s > 0.0f32 { votes[i] += 1i64 } else { votes[j] += 1i64 }
+                }
+            }
+            let best_class = 0u64
+            let best_class_v = votes[0]
+            for c in 1u64..class_count {
+                if votes[c] > best_class_v { best_class_v = votes[c]; best_class = c }
+            }
+            labels.push(classlabels[best_class])
+            if post_transform == "SOFTMAX" || post_transform == "SOFTMAX_ZERO" {
+                let mx = pair_scores[0]
+                let mxv = pair_scores[0]
+                for s in pair_scores { if s > mxv { mxv = s } }
+                let sum = 0.0f32
+                for s in pair_scores { sum += std.f32.exp(s - mxv) }
+                for s in pair_scores { scores_out.push(std.f32.exp(s - mxv) / sum) }
+                let _ = mx
+            } else if post_transform == "LOGISTIC" {
+                for s in pair_scores { scores_out.push(logistic_f32(s)) }
+            } else {
+                for s in pair_scores { scores_out.push(s) }
+            }
+        }
+        let _ = starting_placeholder
+        let body = bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(rows), labels)?
+        let z = bonnx_core.Tensor.f32(out_shape, scores_out)?
+        return (body, z)
+    }
+    // Linear (liblinear) mode.
+    if coefficients.len() < class_count * cols { fail bonnx_engine.Error.InvalidNode { what: "SVMClassifier linear coefficients size mismatch" } }
+    let out_shape = bonnx_core.Shape.of_2(rows, class_count)
+    let labels: Vec<i64> = Vec.with_capacity(rows)
+    let scores_out: Vec<f32> = Vec.with_capacity(rows * class_count)
+    let row: Vec<f32> = Vec.with_capacity(cols)
+    for r in 0..rows {
+        x_row_f32(x, r, cols, mut row)?
+        let row_scores: Vec<f32> = Vec.with_capacity(class_count)
+        for c in 0..class_count {
+            let dot = 0.0f32
+            for f in 0..cols { dot += row[f] * coefficients[c * cols + f] }
+            let rho_v = if c < rho.len() { rho[c] } else if rho.len() > 0u64 { rho[0] } else { 0.0f32 }
+            row_scores.push(dot + rho_v)
+        }
+        let best_class = 0u64
+        let best_class_v = row_scores[0]
+        for c in 1u64..class_count { if row_scores[c] > best_class_v { best_class_v = row_scores[c]; best_class = c } }
+        labels.push(classlabels[best_class])
+        if post_transform == "LOGISTIC" {
+            for s in row_scores { scores_out.push(logistic_f32(s)) }
+        } else if post_transform == "SOFTMAX" || post_transform == "SOFTMAX_ZERO" {
+            let mx = row_scores[0]
+            let mxv = row_scores[0]
+            for s in row_scores { if s > mxv { mxv = s } }
+            let sum = 0.0f32
+            for s in row_scores { sum += std.f32.exp(s - mxv) }
+            for s in row_scores { scores_out.push(std.f32.exp(s - mxv) / sum) }
+            let _ = mx
+        } else {
+            for s in row_scores { scores_out.push(s) }
+        }
+    }
+    let body = bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(rows), labels)?
+    let z = bonnx_core.Tensor.f32(out_shape, scores_out)?
+    (body, z)
+}
+
+pub fn tree_ensemble_v5_tensor(
+    x: bonnx_core.Tensor,
+    roots: Vec<i64>,
+    modes: Vec<u8>,
+    feature_ids: Vec<i64>,
+    splits: Vec<f64>,
+    trueleafs: Vec<i64>,
+    truenodeids: Vec<i64>,
+    falseleafs: Vec<i64>,
+    falsenodeids: Vec<i64>,
+    missing_true: Vec<i64>,
+    membership_values: Vec<f64>,
+    leaf_weights: Vec<f64>,
+    leaf_targetids: Vec<i64>,
+    n_targets: u64,
+    aggregate: u64,
+    post_transform: u64,
+) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    let xd = x.shape.dims()
+    let rows: u64 = if xd.len() == 1u64 { 1u64 } else if xd.len() == 2u64 { xd[0] } else {
+        fail bonnx_engine.Error.InvalidNode { what: "TreeEnsemble expects rank 1 or 2 input" }
+    }
+    let cols: u64 = if xd.len() == 1u64 { xd[0] } else { xd[1] }
+    if n_targets == 0u64 { fail bonnx_engine.Error.InvalidNode { what: "TreeEnsemble n_targets must be positive" } }
+    let node_count = modes.len()
+    if feature_ids.len() != node_count || splits.len() != node_count || trueleafs.len() != node_count
+        || truenodeids.len() != node_count || falseleafs.len() != node_count || falsenodeids.len() != node_count {
+        fail bonnx_engine.Error.InvalidNode { what: "TreeEnsemble node attribute lengths mismatch" }
+    }
+    let mem_start: Vec<i64> = Vec.filled(node_count, 0i64)
+    let mem_end: Vec<i64> = Vec.filled(node_count, 0i64)
+    let cur = 0u64
+    for idx in 0..node_count {
+        if modes[idx] == 6u8 {
+            mem_start[idx] = cur.to_i64()
+            while cur < membership_values.len() && !(membership_values[cur].is_nan()) { cur += 1u64 }
+            mem_end[idx] = cur.to_i64()
+            if cur < membership_values.len() { cur += 1u64 }
+        }
+    }
+    let out_is_f64 = x.dtype() == bonnx_core.DType.F64
+    let out_f64: Vec<f64> = Vec.with_capacity(rows * n_targets)
+    let row: Vec<f64> = Vec.with_capacity(cols)
+    for r in 0..rows {
+        row.clear()
+        let base = r * cols
+        if x.dtype() == bonnx_core.DType.F64 {
+            let v = x.f64_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f64 view" }
+            for j in 0..cols { row.push(v[base + j]) }
+        } else if x.dtype() == bonnx_core.DType.F32 {
+            let v = x.f32_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f32 view" }
+            for j in 0..cols { row.push(v[base + j].to_f64()) }
+        } else if x.dtype() == bonnx_core.DType.I64 {
+            let v = x.i64_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing i64 view" }
+            for j in 0..cols { row.push(v[base + j].to_f64()) }
+        } else if x.dtype() == bonnx_core.DType.I32 {
+            let v = x.i32_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing i32 view" }
+            for j in 0..cols { row.push(v[base + j].to_f64()) }
+        } else { fail bonnx_engine.Error.UnsupportedDType { dtype: x.dtype().to_onnx() } }
+        let acc: Vec<f64> = Vec.filled(n_targets, 0.0f64)
+        if aggregate == 2u64 { for t in 0..n_targets { acc[t] = std.f64.MAX } }
+        else if aggregate == 3u64 { for t in 0..n_targets { acc[t] = std.f64.NEG_INFINITY } }
+        for root in roots {
+            if root < 0i64 || root >= node_count.to_i64() { fail bonnx_engine.Error.InvalidNode { what: "TreeEnsemble root index out of range" } }
+            let node_idx = root.to_u64()
+            let steps = 0u64
+            let leaf: i64 = -1i64
+            while steps <= node_count {
+                if node_idx >= node_count { fail bonnx_engine.Error.InvalidNode { what: "TreeEnsemble node traversal out of range" } }
+                let mode = modes[node_idx]
+                let feature = feature_ids[node_idx]
+                if feature < 0i64 || feature >= cols.to_i64() {
+                    fail bonnx_engine.Error.InvalidNode { what: "TreeEnsemble feature id out of range" }
+                }
+                let xv = row[feature.to_u64()]
+                let go_true = false
+                if xv.is_nan() {
+                    if node_idx < missing_true.len() && missing_true[node_idx] != 0i64 { go_true = true }
+                } else if mode == 0u8 { go_true = xv <= splits[node_idx] }
+                else if mode == 1u8 { go_true = xv < splits[node_idx] }
+                else if mode == 2u8 { go_true = xv >= splits[node_idx] }
+                else if mode == 3u8 { go_true = xv > splits[node_idx] }
+                else if mode == 4u8 { go_true = xv == splits[node_idx] }
+                else if mode == 5u8 { go_true = xv != splits[node_idx] }
+                else if mode == 6u8 {
+                    let s = mem_start[node_idx].to_u64()
+                    let e = mem_end[node_idx].to_u64()
+                    for k in s..e { if xv == membership_values[k] { go_true = true; break } }
+                } else { fail bonnx_engine.Error.InvalidNode { what: "TreeEnsemble unsupported node mode" } }
+                let is_leaf = if go_true { trueleafs[node_idx] != 0i64 } else { falseleafs[node_idx] != 0i64 }
+                let target_id = if go_true { truenodeids[node_idx] } else { falsenodeids[node_idx] }
+                if is_leaf {
+                    leaf = target_id
+                    break
+                }
+                if target_id < 0i64 { fail bonnx_engine.Error.InvalidNode { what: "TreeEnsemble negative node id" } }
+                node_idx = target_id.to_u64()
+                steps += 1u64
+                let _ = steps
+            }
+            if leaf < 0i64 || leaf >= leaf_weights.len().to_i64() || leaf >= leaf_targetids.len().to_i64() {
+                fail bonnx_engine.Error.InvalidNode { what: "TreeEnsemble leaf index out of range" }
+            }
+            let tgt = leaf_targetids[leaf.to_u64()]
+            if tgt < 0i64 || tgt >= n_targets.to_i64() { fail bonnx_engine.Error.InvalidNode { what: "TreeEnsemble target id out of range" } }
+            let w = leaf_weights[leaf.to_u64()]
+            let ti = tgt.to_u64()
+            if aggregate == 2u64 { if w < acc[ti] { acc[ti] = w } }
+            else if aggregate == 3u64 { if w > acc[ti] { acc[ti] = w } }
+            else { acc[ti] += w }
+        }
+        if aggregate == 0u64 && roots.len() > 0u64 {
+            let inv = 1.0f64 / roots.len().to_f64()
+            for t in 0..n_targets { acc[t] = acc[t] * inv }
+        }
+        if post_transform == 1u64 || post_transform == 3u64 {
+            let mx = acc[0]
+            for t in 1u64..n_targets { if acc[t] > mx { mx = acc[t] } }
+            let sum = 0.0f64
+            for t in 0..n_targets { acc[t] = std.f64.exp(acc[t] - mx); sum += acc[t] }
+            if sum > 0.0f64 { for t in 0..n_targets { acc[t] = acc[t] / sum } }
+        } else if post_transform == 2u64 {
+            for t in 0..n_targets { acc[t] = 1.0f64 / (1.0f64 + std.f64.exp(-acc[t])) }
+        } else if post_transform == 4u64 {
+            for t in 0..n_targets { acc[t] = 0.5f64 * (1.0f64 + std.f64.erf(acc[t] / 1.4142135623730951f64)) }
+        }
+        for t in 0..n_targets { out_f64.push(acc[t]) }
+    }
+    let shape = bonnx_core.Shape.of_2(rows, n_targets)
+    if out_is_f64 { return bonnx_core.Tensor.f64(shape, out_f64)? }
+    let out32: Vec<f32> = Vec.with_capacity(out_f64.len())
+    for v in out_f64 { out32.push(v.to_f32()) }
+    bonnx_core.Tensor.f32(shape, out32)?
+}

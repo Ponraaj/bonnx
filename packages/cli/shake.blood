@@ -1,0 +1,614 @@
+namespace bonnx_cli
+
+@derive(std.Json)
+struct ShakeReportJson {
+    model: str
+    out_dir: str
+    package: str
+    mode: str
+    kind: str
+    tokenizer: str
+    target: str
+    ops: Vec<str>
+    non_engine_ops: Vec<str>
+    uses_regex: bool
+    uses_image: bool
+}
+
+priv fn collect_graph_ops(g: bonnx_model.Graph, mut seen: Set<str>) {
+    for node in g.nodes {
+        seen.insert(node.op_type.clone())
+        for attr in node.attributes {
+            if attr.graph is .Some(sub) { collect_graph_ops(sub.view(), mut seen) }
+            for sub in attr.graphs { collect_graph_ops(sub.view(), mut seen) }
+        }
+    }
+}
+
+priv fn is_engine_dispatch_op(op: str) -> bool {
+    op == "Add" || op == "Sub" || op == "Mul" || op == "Div" || op == "Pow" || op == "Max" || op == "Min"
+        || op == "Relu" || op == "Erf" || op == "Sqrt" || op == "Tanh" || op == "Sigmoid"
+        || op == "Exp" || op == "Log" || op == "Neg" || op == "Abs" || op == "Floor"
+        || op == "Ceil" || op == "Round" || op == "Reciprocal" || op == "Sin" || op == "Cos"
+        || op == "Tan" || op == "Gelu" || op == "Clip"
+        || op == "MatMul" || op == "MatMulInteger" || op == "Gemm"
+        || op == "Softmax" || op == "LogSoftmax" || op == "Hardmax"
+        || op == "Transpose" || op == "Constant" || op == "Cast" || op == "Gather"
+        || op == "Shape" || op == "Reshape" || op == "Slice" || op == "Concat"
+        || op == "Unsqueeze" || op == "Squeeze" || op == "Flatten" || op == "Expand" || op == "Tile"
+        || op == "ReduceMean" || op == "DynamicQuantizeLinear" || op == "DequantizeLinear"
+        || op == "LayerNormalization" || op == "BatchNormalization" || op == "InstanceNormalization"
+        || op == "RMSNormalization" || op == "GroupNormalization" || op == "LpNormalization" || op == "LRN"
+        || op == "Conv" || op == "MaxPool" || op == "AveragePool"
+        || op == "GlobalAveragePool" || op == "GlobalMaxPool" || op == "GlobalLpPool"
+        || op == "Equal" || op == "Less" || op == "LessOrEqual" || op == "Greater" || op == "GreaterOrEqual"
+        || op == "And" || op == "Or" || op == "Xor" || op == "Not"
+}
+
+priv fn emit_op_arm(op: str) -> str {
+    if op == "Add" { return "results.push(bonnx_engine.binary_tensor(args[0], args[1], .Add)?)" }
+    if op == "Sub" { return "results.push(bonnx_engine.binary_tensor(args[0], args[1], .Sub)?)" }
+    if op == "Mul" { return "results.push(bonnx_engine.binary_tensor(args[0], args[1], .Mul)?)" }
+    if op == "Div" { return "results.push(bonnx_engine.binary_tensor(args[0], args[1], .Div)?)" }
+    if op == "Pow" { return "results.push(bonnx_engine.binary_tensor(args[0], args[1], .Pow)?)" }
+    if op == "Max" { return "results.push(bonnx_engine.binary_tensor(args[0], args[1], .Max)?)" }
+    if op == "Min" { return "results.push(bonnx_engine.binary_tensor(args[0], args[1], .Min)?)" }
+    if op == "Relu" { return "results.push(bonnx_engine.relu_f32(args[0])?)" }
+    if op == "Erf" { return "results.push(bonnx_engine.unary_tensor(args[0], .Erf)?)" }
+    if op == "Sqrt" { return "results.push(bonnx_engine.unary_tensor(args[0], .Sqrt)?)" }
+    if op == "Tanh" { return "results.push(bonnx_engine.unary_tensor(args[0], .Tanh)?)" }
+    if op == "Sigmoid" { return "results.push(bonnx_engine.unary_tensor(args[0], .Sigmoid)?)" }
+    if op == "Exp" { return "results.push(bonnx_engine.unary_tensor(args[0], .Exp)?)" }
+    if op == "Log" { return "results.push(bonnx_engine.unary_tensor(args[0], .Log)?)" }
+    if op == "Neg" { return "results.push(bonnx_engine.unary_tensor(args[0], .Neg)?)" }
+    if op == "Abs" { return "results.push(bonnx_engine.unary_tensor(args[0], .Abs)?)" }
+    if op == "Floor" { return "results.push(bonnx_engine.unary_tensor(args[0], .Floor)?)" }
+    if op == "Ceil" { return "results.push(bonnx_engine.unary_tensor(args[0], .Ceil)?)" }
+    if op == "Round" { return "results.push(bonnx_engine.unary_tensor(args[0], .Round)?)" }
+    if op == "Reciprocal" { return "results.push(bonnx_engine.unary_tensor(args[0], .Reciprocal)?)" }
+    if op == "Sin" { return "results.push(bonnx_engine.unary_tensor(args[0], .Sin)?)" }
+    if op == "Cos" { return "results.push(bonnx_engine.unary_tensor(args[0], .Cos)?)" }
+    if op == "Tan" { return "results.push(bonnx_engine.unary_tensor(args[0], .Tan)?)" }
+    if op == "Gelu" { return "results.push(bonnx_engine.gelu_f32_fast(args[0])?)" }
+    if op == "Clip" {
+        return "let lo = if present.len() > 1u64 && present[1] { bonnx_engine.scalar_f32_opt(args[1])? } else { bonnx_engine.attr_float(node.attributes, \"min\") }\n            let hi = if present.len() > 2u64 && present[2] { bonnx_engine.scalar_f32_opt(args[2])? } else { bonnx_engine.attr_float(node.attributes, \"max\") }\n            results.push(bonnx_engine.clip_f32(args[0], lo, hi)?)"
+    }
+    if op == "MatMul" { return "results.push(bonnx_engine.Compute.matmul(args[0], args[1])?)" }
+    if op == "Gemm" {
+        return "let alpha = bonnx_engine.attr_float(node.attributes, \"alpha\") ?? 1.0f32\n            let beta = bonnx_engine.attr_float(node.attributes, \"beta\") ?? 1.0f32\n            let ta = (bonnx_engine.attr_int(node.attributes, \"transA\") ?? 0i64) != 0i64\n            let tb = (bonnx_engine.attr_int(node.attributes, \"transB\") ?? 0i64) != 0i64\n            let bias: Option<bonnx_core.Tensor> = if present.len() > 2u64 && present[2] { Option.Some(args[2].to_owned()) } else { Option.None }\n            results.push(bonnx_engine.Compute.gemm(args[0], args[1], bias, bonnx_engine.GemmOptions { alpha, beta, trans_a: ta, trans_b: tb })?)"
+    }
+    if op == "Softmax" {
+        return "let ax = bonnx_engine.attr_int(node.attributes, \"axis\") ?? bonnx_engine.default_softmax_axis(opset)\n            results.push(bonnx_engine.Compute.softmax_axis(args[0], ax, opset < 13i64)?)"
+    }
+    if op == "LogSoftmax" {
+        return "let ax = bonnx_engine.attr_int(node.attributes, \"axis\") ?? bonnx_engine.default_softmax_axis(opset)\n            results.push(bonnx_engine.log_softmax_axis_f32(args[0], ax, opset < 13i64)?)"
+    }
+    if op == "Hardmax" {
+        return "let ax = bonnx_engine.attr_int(node.attributes, \"axis\") ?? bonnx_engine.default_softmax_axis(opset)\n            results.push(bonnx_engine.hardmax_axis_f32(args[0], ax, opset < 13i64)?)"
+    }
+    if op == "Transpose" {
+        return "if bonnx_engine.attr_ints(node.attributes, \"perm\") is .Some(perm) {\n                results.push(bonnx_engine.transpose_tensor(args[0], perm)?)\n            } else {\n                let dims = args[0].shape.dims()\n                let rev: Vec<i64> = Vec.with_capacity(dims.len())\n                let ri = dims.len()\n                while ri > 0u64 { ri -= 1u64; rev.push(ri.to_i64()) }\n                results.push(bonnx_engine.transpose_tensor(args[0], rev)?)\n            }"
+    }
+    if op == "Constant" { return "results.push(bonnx_engine.constant_tensor(node.attributes)?)" }
+    if op == "Cast" {
+        return "let to_code = bonnx_engine.attr_int(node.attributes, \"to\") ?? fail bonnx_engine.Error.InvalidAttribute { name: \"to\" }\n            let to = bonnx_core.DType.from_onnx(to_code.to_i32()) ?? fail bonnx_engine.Error.UnsupportedDType { dtype: to_code.to_i32() }\n            results.push(bonnx_engine.cast_tensor(args[0], to)?)"
+    }
+    if op == "Gather" {
+        return "let ax = bonnx_engine.attr_int(node.attributes, \"axis\") ?? 0i64\n            results.push(bonnx_engine.gather_tensor(args[0], args[1], Option.Some(ax))?)"
+    }
+    if op == "Shape" {
+        return "results.push(bonnx_engine.shape_tensor(args[0], bonnx_engine.attr_int(node.attributes, \"start\"), bonnx_engine.attr_int(node.attributes, \"end\"))?)"
+    }
+    if op == "Reshape" {
+        return "let sv = bonnx_engine.tensor_i64_values(args[1])?\n            let az = (bonnx_engine.attr_int(node.attributes, \"allowzero\") ?? 0i64) != 0i64\n            results.push(bonnx_engine.reshape_tensor(args[0], sv.view_of(), az)?)"
+    }
+    if op == "Slice" {
+        return "if args.len() >= 3u64 && present[1] && present[2] {\n                let st = bonnx_engine.tensor_i64_values(args[1])?\n                let en = bonnx_engine.tensor_i64_values(args[2])?\n                let ax: Option<Vec<i64>> = if present.len() > 3u64 && present[3] { Option.Some(bonnx_engine.tensor_i64_values(args[3])?) } else { Option.None }\n                let sp: Option<Vec<i64>> = if present.len() > 4u64 && present[4] { Option.Some(bonnx_engine.tensor_i64_values(args[4])?) } else { Option.None }\n                results.push(bonnx_engine.slice_tensor(args[0], st, en, ax, sp)?)\n            } else {\n                let st = bonnx_engine.attr_ints(node.attributes, \"starts\") ?? fail bonnx_engine.Error.InvalidAttribute { name: \"starts\" }\n                let en = bonnx_engine.attr_ints(node.attributes, \"ends\") ?? fail bonnx_engine.Error.InvalidAttribute { name: \"ends\" }\n                results.push(bonnx_engine.slice_tensor(args[0], st, en, bonnx_engine.attr_ints(node.attributes, \"axes\"), bonnx_engine.attr_ints(node.attributes, \"steps\"))?)\n            }"
+    }
+    if op == "Concat" {
+        return "let ax = bonnx_engine.attr_int(node.attributes, \"axis\") ?? 0i64\n            let parts: Vec<bonnx_core.Tensor> = Vec.with_capacity(args.len())\n            for pi in 0..args.len() { if present[pi] { parts.push(args[pi].to_owned()) } }\n            results.push(bonnx_engine.concat_tensors(parts, ax)?)"
+    }
+    if op == "Unsqueeze" {
+        return "if bonnx_engine.attr_ints(node.attributes, \"axes\") is .Some(ax) { results.push(bonnx_engine.unsqueeze_tensor(args[0], ax)?) } else if present.len() > 1u64 && present[1] { results.push(bonnx_engine.unsqueeze_tensor(args[0], bonnx_engine.tensor_i64_values(args[1])?)?) } else { fail bonnx_engine.Error.InvalidAttribute { name: \"axes\" } }"
+    }
+    if op == "Squeeze" {
+        return "let ax: Option<Vec<i64>> = if bonnx_engine.attr_ints(node.attributes, \"axes\") is .Some(a) { Option.Some(a) } else if present.len() > 1u64 && present[1] { Option.Some(bonnx_engine.tensor_i64_values(args[1])?) } else { Option.None }\n            results.push(bonnx_engine.squeeze_tensor(args[0], ax)?)"
+    }
+    if op == "Flatten" {
+        return "let ax = bonnx_engine.attr_int(node.attributes, \"axis\") ?? 1i64\n            results.push(bonnx_engine.flatten_tensor(args[0], ax)?)"
+    }
+    if op == "Expand" {
+        return "results.push(bonnx_engine.expand_tensor(args[0], bonnx_engine.tensor_i64_values(args[1])?.view_of())?)"
+    }
+    if op == "Tile" {
+        return "results.push(bonnx_engine.tile_tensor(args[0], bonnx_engine.tensor_i64_values(args[1])?.view_of())?)"
+    }
+    if op == "ReduceMean" {
+        return "let ax: Option<Vec<i64>> = if present.len() > 1u64 && present[1] { Option.Some(bonnx_engine.tensor_i64_values(args[1])?) } else { bonnx_engine.attr_ints(node.attributes, \"axes\") }\n            let kd = (bonnx_engine.attr_int(node.attributes, \"keepdims\") ?? 1i64) != 0i64\n            let noop = (bonnx_engine.attr_int(node.attributes, \"noop_with_empty_axes\") ?? 0i64) != 0i64\n            results.push(bonnx_engine.reduce_mean_f32(args[0], ax, bonnx_engine.ReduceOptions { keepdims: kd, noop_with_empty_axes: noop })?)"
+    }
+    if op == "DynamicQuantizeLinear" {
+        return "let (y, s, z) = bonnx_engine.dynamic_quantize_linear_f32(args[0])?\n            results.push(y); results.push(s); results.push(z)"
+    }
+    if op == "DequantizeLinear" {
+        return "let ax = bonnx_engine.attr_int(node.attributes, \"axis\") ?? 1i64\n            let zp: Option<bonnx_core.Tensor> = if present.len() > 2u64 && present[2] { Option.Some(args[2].to_owned()) } else { Option.None }\n            results.push(bonnx_engine.dequantize_linear_f32(args[0], args[1], zp, ax)?)"
+    }
+    if op == "MatMulInteger" {
+        return "let azp: Option<bonnx_core.Tensor> = if present.len() > 2u64 && present[2] { Option.Some(args[2].to_owned()) } else { Option.None }\n            let bzp: Option<bonnx_core.Tensor> = if present.len() > 3u64 && present[3] { Option.Some(args[3].to_owned()) } else { Option.None }\n            results.push(bonnx_engine.matmul_integer_generic(args[0], args[1], azp, bzp)?)"
+    }
+    if op == "LayerNormalization" {
+        return "let ax = bonnx_engine.attr_int(node.attributes, \"axis\") ?? -1i64\n            let eps = bonnx_engine.attr_float(node.attributes, \"epsilon\") ?? 0.00001f32\n            if present.len() > 2u64 && present[2] { results.push(bonnx_engine.layer_norm_f32_bias(args[0], args[1], args[2], ax, eps)?) } else { results.push(bonnx_engine.layer_norm_f32(args[0], args[1], ax, eps)?) }"
+    }
+    if op == "BatchNormalization" {
+        return "let eps = bonnx_engine.attr_float(node.attributes, \"epsilon\") ?? 0.00001f32\n            results.push(bonnx_engine.batch_norm_f32(args[0], args[1], args[2], args[3], args[4], eps)?)"
+    }
+    if op == "InstanceNormalization" {
+        return "let eps = bonnx_engine.attr_float(node.attributes, \"epsilon\") ?? 0.00001f32\n            results.push(bonnx_engine.instance_norm_f32(args[0], args[1], args[2], eps)?)"
+    }
+    if op == "RMSNormalization" {
+        return "let ax = bonnx_engine.attr_int(node.attributes, \"axis\") ?? -1i64\n            let eps = bonnx_engine.attr_float(node.attributes, \"epsilon\") ?? 0.00001f32\n            results.push(bonnx_engine.rms_normalization_tensor(args[0], args[1], ax, eps)?)"
+    }
+    if op == "GroupNormalization" {
+        return "let ng = bonnx_engine.attr_int(node.attributes, \"num_groups\") ?? fail bonnx_engine.Error.InvalidAttribute { name: \"num_groups\" }\n            let eps = bonnx_engine.attr_float(node.attributes, \"epsilon\") ?? 0.00001f32\n            results.push(bonnx_engine.group_normalization_tensor(args[0], args[1], args[2], ng, eps)?)"
+    }
+    if op == "LpNormalization" {
+        return "let ax = bonnx_engine.attr_int(node.attributes, \"axis\") ?? -1i64\n            let p = bonnx_engine.attr_int(node.attributes, \"p\") ?? 2i64\n            results.push(bonnx_engine.lp_normalization_tensor(args[0], ax, p)?)"
+    }
+    if op == "LRN" {
+        return "let sz = bonnx_engine.attr_int(node.attributes, \"size\") ?? fail bonnx_engine.Error.InvalidAttribute { name: \"size\" }\n            let alpha = bonnx_engine.attr_float(node.attributes, \"alpha\") ?? 0.0001f32\n            let beta = bonnx_engine.attr_float(node.attributes, \"beta\") ?? 0.75f32\n            let bias = bonnx_engine.attr_float(node.attributes, \"bias\") ?? 1.0f32\n            results.push(bonnx_engine.lrn_tensor(args[0], sz, alpha, beta, bias)?)"
+    }
+    if op == "Conv" {
+        return "let bias: Option<bonnx_core.Tensor> = if present.len() > 2u64 && present[2] { Option.Some(args[2].to_owned()) } else { Option.None }\n            let strides = bonnx_engine.attr_ints(node.attributes, \"strides\") ?? [1i64, 1i64]\n            let pads = bonnx_engine.attr_ints(node.attributes, \"pads\") ?? [0i64, 0i64, 0i64, 0i64]\n            let dilations = bonnx_engine.attr_ints(node.attributes, \"dilations\") ?? [1i64, 1i64]\n            let group = (bonnx_engine.attr_int(node.attributes, \"group\") ?? 1i64).to_u64()\n            let auto_pad = bonnx_engine.attr_string(node.attributes, \"auto_pad\") ?? \"NOTSET\"\n            results.push(bonnx_engine.Compute.conv2d(args[0], args[1], bias, strides.view_of(), pads.view_of(), dilations.view_of(), group, auto_pad)?)"
+    }
+    if op == "MaxPool" || op == "AveragePool" {
+        let is_max = if op == "MaxPool" { "true" } else { "false" }
+        return "let kernel = bonnx_engine.attr_ints(node.attributes, \"kernel_shape\") ?? fail bonnx_engine.Error.InvalidAttribute { name: \"kernel_shape\" }\n            let strides = bonnx_engine.attr_ints(node.attributes, \"strides\") ?? [1i64, 1i64]\n            let pads = bonnx_engine.attr_ints(node.attributes, \"pads\") ?? [0i64, 0i64, 0i64, 0i64]\n            let dilations = bonnx_engine.attr_ints(node.attributes, \"dilations\") ?? [1i64, 1i64]\n            let ceil_mode = (bonnx_engine.attr_int(node.attributes, \"ceil_mode\") ?? 0i64) != 0i64\n            let count_pad = (bonnx_engine.attr_int(node.attributes, \"count_include_pad\") ?? 0i64) != 0i64\n            let auto_pad = bonnx_engine.attr_string(node.attributes, \"auto_pad\") ?? \"NOTSET\"\n            let (pv, _) = bonnx_engine.Compute.pool2d(args[0], kernel, strides.view_of(), pads.view_of(), dilations.view_of(), bonnx_engine.PoolOptions { is_max: ${is_max}, ceil_mode, count_include_pad: count_pad, auto_pad })?\n            results.push(pv)"
+    }
+    if op == "GlobalAveragePool" { return "results.push(bonnx_engine.Compute.global_pool(args[0], false)?)" }
+    if op == "GlobalMaxPool" { return "results.push(bonnx_engine.Compute.global_pool(args[0], true)?)" }
+    if op == "GlobalLpPool" {
+        return "let p = bonnx_engine.attr_int(node.attributes, \"p\") ?? 2i64\n            results.push(bonnx_engine.global_lp_pool_tensor(args[0], p)?)"
+    }
+    if op == "Equal" { return "results.push(bonnx_engine.compare_tensor(args[0], args[1], .Equal)?)" }
+    if op == "Less" { return "results.push(bonnx_engine.compare_tensor(args[0], args[1], .Less)?)" }
+    if op == "LessOrEqual" { return "results.push(bonnx_engine.compare_tensor(args[0], args[1], .LessOrEqual)?)" }
+    if op == "Greater" { return "results.push(bonnx_engine.compare_tensor(args[0], args[1], .Greater)?)" }
+    if op == "GreaterOrEqual" { return "results.push(bonnx_engine.compare_tensor(args[0], args[1], .GreaterOrEqual)?)" }
+    if op == "And" { return "results.push(bonnx_engine.logical_binary(args[0], args[1], .And)?)" }
+    if op == "Or" { return "results.push(bonnx_engine.logical_binary(args[0], args[1], .Or)?)" }
+    if op == "Xor" { return "results.push(bonnx_engine.logical_binary(args[0], args[1], .Xor)?)" }
+    if op == "Not" { return "results.push(bonnx_engine.logical_not(args[0])?)" }
+    "fail bonnx_engine.Error.UnsupportedOp { op: \"${op}\" }"
+}
+
+priv fn generate_engine_package(pkg: str, tok_kind: str) -> str {
+    let tok_dep = if tok_kind == "wordpiece" {
+        "        Dep { name: \"bonnx_wordpiece\" }\n"
+    } else if tok_kind == "bpe" || tok_kind == "unigram" || tok_kind == "auto" {
+        "        Dep { name: \"bonnx_wordpiece\" }\n        Dep { name: \"bonnx_tokenizers\" }\n"
+    } else {
+        ""
+    }
+    "/// Auto-generated minimal runtime package by `bonnx shake`.\nPackage {\n    name: \"${pkg}\"\n    ffi: Ffi { symbols: [\"bonnx_*\"] }\n    deps: [\n        Dep { name: \"bonnx_core\" }\n        Dep { name: \"bonnx_model\" }\n        Dep { name: \"bonnx_engine\" }\n${tok_dep}    ]\n}\n"
+}
+
+priv fn generate_full_package(pkg: str, tok_kind: str) -> str {
+    let tok_dep = if tok_kind == "wordpiece" {
+        "        Dep { name: \"bonnx_wordpiece\" }\n"
+    } else if tok_kind == "bpe" || tok_kind == "unigram" || tok_kind == "auto" {
+        "        Dep { name: \"bonnx_wordpiece\" }\n        Dep { name: \"bonnx_tokenizers\" }\n"
+    } else {
+        ""
+    }
+    "/// Auto-generated runtime package by `bonnx shake` (fallback to full `bonnx_runtime`).\nPackage {\n    name: \"${pkg}\"\n    ffi: Ffi { symbols: [\"bonnx_*\"] }\n    deps: [\n        Dep { name: \"bonnx_core\" }\n        Dep { name: \"bonnx_model\" }\n        Dep { name: \"bonnx_engine\" }\n        Dep { name: \"bonnx_runtime\" }\n${tok_dep}    ]\n}\n"
+}
+
+priv fn generate_engine_main(pkg: str, ops: [str], is_wasm: bool) -> str {
+    let provide_open = if is_wasm {
+        "provide { bonnx_engine.Compute.Cpu }"
+    } else {
+        "provide { std.tasks.PoolTasks, bonnx_engine.Compute.Cpu, bonnx_engine.Compute.Parallel }"
+    }
+    let arms: str = ""
+    for i in 0..ops.len() {
+        let op = ops[i]
+        let kw = if i == 0u64 { "if" } else { "} else if" }
+        arms.push("        ${kw} op == \"${op}\" {\n            ${emit_op_arm(op)}\n")
+    }
+    if ops.len() > 0u64 {
+        arms.push("        } else {\n            fail bonnx_engine.Error.UnsupportedOp { op: op.clone() }\n        }\n")
+    } else {
+        arms.push("        fail bonnx_engine.Error.UnsupportedOp { op: op.clone() }\n")
+    }
+    let op_count = ops.len()
+    "namespace ${pkg}
+
+// Auto-generated model-shaken runtime by `bonnx shake`.
+// Contains ONLY the ${op_count} ONNX operators used by the target model.
+
+pub const ERR_BUF_TOO_SMALL: i64 = -2i64
+pub const ERR_BAD_MODEL: i64 = -3i64
+pub const ERR_UNSUPPORTED: i64 = -4i64
+pub const ERR_RUNTIME: i64 = -5i64
+pub const ERR_MISSING_OUTPUT: i64 = -7i64
+pub const ERR_BAD_HANDLE: i64 = -8i64
+
+struct ModelHandle {
+    model: bonnx_model.Model
+    initializers: Map<str, bonnx_core.Tensor>
+    packed_i8: Map<str, bonnx_engine.PackedI8>
+    opset: i64
+    last_output: Vec<u8>
+}
+
+priv fn write_bytes(src: [u8], mut out: [u8]) -> i64 {
+    let n = src.len()
+    if n > out.len() { return ERR_BUF_TOO_SMALL }
+    for i in 0..n { out[i] = src[i] }
+    n.to_i64()
+}
+
+priv fn exec_op(
+    opset: i64,
+    node: bonnx_model.Node,
+    args: [view bonnx_core.Tensor],
+    present: [bool],
+    mut results: Vec<bonnx_core.Tensor>,
+) needs { bonnx_engine.Compute } fails { bonnx_engine.Error, bonnx_core.Error } {
+    let op = node.op_type
+${arms}}
+
+priv fn load_handle(move model: bonnx_model.Model, move prepacked: Map<str, bonnx_engine.PackedI8>, already_folded: bool) -> ModelHandle fails { bonnx_engine.Error, bonnx_core.Error } {
+    let m = if already_folded { model } else { model.fold_constants() }
+    let inits: Map<str, bonnx_core.Tensor> = Map.new<str, bonnx_core.Tensor>()
+    for i in 0..m.graph.initializers.len() {
+        let t = m.graph.initializers[i]
+        let name = t.name.clone()
+        let stripped = false
+        for e in t.external_data {
+            if e.key == \"bonnx_snapshot\" && e.value == \"1\" { stripped = true }
+        }
+        if stripped {
+            if !prepacked.contains_str(name) { fail bonnx_engine.Error.MissingInitializer { name } }
+            continue
+        }
+        let tensor = bonnx_engine.convert_tensor(t)?
+        bonnx_engine.clear_initializer_payload(mut m.graph.initializers[i])
+        inits.insert(name, move tensor)
+    }
+    let opset = m.opset_version(\"\") ?? (m.opset_version(\"ai.onnx\") ?? 0i64)
+    ModelHandle { model: m, initializers: inits, packed_i8: prepacked, opset, last_output: Vec.new<u8>() }
+}
+
+priv fn run_model(state: ModelHandle, move inputs: Map<str, bonnx_core.Tensor>) -> Map<str, bonnx_core.Tensor> needs { bonnx_engine.Compute } fails { bonnx_engine.Error, bonnx_core.Error } {
+    let env: Map<str, bonnx_core.Tensor> = inputs
+    let empty_t = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(0u64), [])?
+    let empty_v: view bonnx_core.Tensor = empty_t
+    let results: Vec<bonnx_core.Tensor> = Vec.with_capacity(4u64)
+    let present: Vec<bool> = Vec.with_capacity(8u64)
+    for node in state.model.graph.nodes {
+        let args: Vec<view bonnx_core.Tensor> = Vec.with_capacity(node.inputs.len())
+        present.clear()
+        for name in node.inputs {
+            if name.len() == 0u64 {
+                args.push(empty_v.clone())
+                present.push(false)
+            } else if env.get_view_str(name) is .Some(v) {
+                args.push(v.clone())
+                present.push(true)
+            } else if state.initializers.get_view_str(name) is .Some(v) {
+                args.push(v.clone())
+                present.push(true)
+            } else {
+                fail bonnx_engine.Error.MissingInput { name: name.clone() }
+            }
+        }
+        results.clear()
+        exec_op(state.opset, node, args.view_of(), present.view_of(), mut results)?
+        if results.len() < node.outputs.len() { fail bonnx_engine.Error.InvalidNode { what: \"output count mismatch\" } }
+        let idx = node.outputs.len()
+        while idx > 0u64 {
+            idx -= 1u64
+            let r = results.pop() ?? fail bonnx_engine.Error.InvalidNode { what: \"missing output\" }
+            let oname = node.outputs[idx]
+            if oname.len() > 0u64 { env.insert(oname.clone(), move r) }
+        }
+    }
+    let outputs: Map<str, bonnx_core.Tensor> = Map.new<str, bonnx_core.Tensor>()
+    for o in state.model.graph.outputs {
+        if env.remove(o.name.clone()) is .Some(v) {
+            outputs.insert(o.name.clone(), move v)
+        } else if state.initializers.get_view_str(o.name) is .Some(v) {
+            outputs.insert(o.name.clone(), v.to_owned())
+        } else {
+            fail bonnx_engine.Error.MissingOutput { name: o.name.clone() }
+        }
+    }
+    outputs
+}
+
+@export(\"bonnx_version\")
+pub fn bonnx_version() -> u32 { 0x000100u32 }
+
+@export(\"bonnx_op_count\")
+pub fn bonnx_op_count() -> u32 { ${op_count}u32 }
+
+@export(\"bonnx_session_open\")
+pub fn bonnx_session_open(model_bytes: [u8]) -> u64 {
+    try {
+        let model = bonnx_model.Model.decode(model_bytes)?
+        let handle = load_handle(move model, Map.new<str, bonnx_engine.PackedI8>(), false)?
+        match std.hot.try_box_new_shared(move handle) { .Ok(h) => h, .Err(_) => 0u64 }
+    } catch { _ => 0u64 }
+}
+
+@export(\"bonnx_session_open_bundle\")
+pub fn bonnx_session_open_bundle(bundle_bytes: [u8]) -> u64 {
+    try {
+        let bundle = bonnx_model.Bundle.decode(bundle_bytes)?
+        let model = bonnx_model.Model.decode(bundle.model_bytes.view_of())?
+        let prepacked = bonnx_engine.decode_packed_snapshot(bundle.snapshot_bytes.view_of())?
+        let handle = load_handle(move model, move prepacked, bundle.model_folded)?
+        match std.hot.try_box_new_shared(move handle) { .Ok(h) => h, .Err(_) => 0u64 }
+    } catch { _ => 0u64 }
+}
+
+@export(\"bonnx_session_inputs_json\")
+pub fn bonnx_session_inputs_json(handle: u64, mut out: [u8]) -> i64 {
+    let js_opt = std.hot.try_with_box<ModelHandle, str>(handle) { state =>
+        bonnx_engine.value_infos_to_json(state.model.graph.inputs.view_of())
+    }
+    match js_opt {
+        .Some(js) => write_bytes(std.bytes.of_str(js).view_of(), mut out),
+        .None => ERR_BAD_HANDLE,
+    }
+}
+
+@export(\"bonnx_session_outputs_json\")
+pub fn bonnx_session_outputs_json(handle: u64, mut out: [u8]) -> i64 {
+    let js_opt = std.hot.try_with_box<ModelHandle, str>(handle) { state =>
+        bonnx_engine.value_infos_to_json(state.model.graph.outputs.view_of())
+    }
+    match js_opt {
+        .Some(js) => write_bytes(std.bytes.of_str(js).view_of(), mut out),
+        .None => ERR_BAD_HANDLE,
+    }
+}
+
+@export(\"bonnx_session_run\")
+pub fn bonnx_session_run(handle: u64, req_bytes: [u8]) -> i64 {
+    std.hot.try_with_box_mut<ModelHandle, i64>(handle) { mut state =>
+        try {
+            let inputs = bonnx_engine.decode_tensor_pack(req_bytes)?
+            let outputs = ${provide_open} {
+                run_model(state, move inputs)?
+            }
+            let packed = bonnx_engine.encode_tensor_pack(outputs)?
+            let n = packed.len().to_i64()
+            state.last_output = packed
+            n
+        } catch {
+            bonnx_engine.Error.UnsupportedOp { .. } => ERR_UNSUPPORTED,
+            bonnx_engine.Error.UnsupportedDType { .. } => ERR_UNSUPPORTED,
+            bonnx_engine.Error.MissingOutput { .. } => ERR_MISSING_OUTPUT,
+            _ => ERR_RUNTIME,
+        }
+    } ?? ERR_BAD_HANDLE
+}
+
+@export(\"bonnx_session_read_output\")
+pub fn bonnx_session_read_output(handle: u64, mut out_bytes: [u8]) -> i64 {
+    let data_opt = std.hot.try_with_box<ModelHandle, Vec<u8>>(handle) { state =>
+        state.last_output.clone()
+    }
+    match data_opt {
+        .Some(data) => write_bytes(data.view_of(), mut out_bytes),
+        .None => ERR_BAD_HANDLE,
+    }
+}
+
+@export(\"bonnx_session_free\")
+pub fn bonnx_session_free(handle: u64) -> i32 {
+    if std.hot.try_box_drop<ModelHandle>(handle) { 0i32 } else { ERR_BAD_HANDLE.to_i32() }
+}
+"
+}
+
+priv fn generate_full_main(pkg: str, is_wasm: bool) -> str {
+    let provide_open = if is_wasm {
+        "provide { bonnx_engine.Compute.Cpu }"
+    } else {
+        "provide { std.tasks.PoolTasks, bonnx_engine.Compute.Cpu, bonnx_engine.Compute.Parallel }"
+    }
+    "namespace ${pkg}
+
+// Auto-generated runtime package by `bonnx shake` (uses full `bonnx_runtime.Session`).
+
+pub const ERR_BUF_TOO_SMALL: i64 = -2i64
+pub const ERR_UNSUPPORTED: i64 = -4i64
+pub const ERR_RUNTIME: i64 = -5i64
+pub const ERR_MISSING_OUTPUT: i64 = -7i64
+pub const ERR_BAD_HANDLE: i64 = -8i64
+
+struct ModelHandle {
+    session: bonnx_runtime.Session
+    last_output: Vec<u8>
+}
+
+priv fn write_bytes(src: [u8], mut out: [u8]) -> i64 {
+    let n = src.len()
+    if n > out.len() { return ERR_BUF_TOO_SMALL }
+    for i in 0..n { out[i] = src[i] }
+    n.to_i64()
+}
+
+@export(\"bonnx_version\")
+pub fn bonnx_version() -> u32 { 0x000100u32 }
+
+@export(\"bonnx_op_count\")
+pub fn bonnx_op_count() -> u32 {
+    (bonnx_runtime.supported_ops().len() + bonnx_runtime.supported_ml_ops().len() + bonnx_runtime.supported_training_ops().len()).to_u32()
+}
+
+@export(\"bonnx_session_open\")
+pub fn bonnx_session_open(model_bytes: [u8]) -> u64 {
+    try {
+        let model = bonnx_model.Model.decode(model_bytes)?
+        let session = bonnx_runtime.Session.load(move model)?
+        let state = ModelHandle { session, last_output: Vec.new<u8>() }
+        match std.hot.try_box_new_shared(move state) { .Ok(h) => h, .Err(_) => 0u64 }
+    } catch { _ => 0u64 }
+}
+
+@export(\"bonnx_session_open_bundle\")
+pub fn bonnx_session_open_bundle(bundle_bytes: [u8]) -> u64 {
+    try {
+        let bundle = bonnx_model.Bundle.decode(bundle_bytes)?
+        let model = bonnx_model.Model.decode(bundle.model_bytes.view_of())?
+        let prepacked = bonnx_engine.decode_packed_snapshot(bundle.snapshot_bytes.view_of())?
+        let session = bonnx_runtime.Session.load_prepacked(move model, move prepacked, bundle.model_folded)?
+        let state = ModelHandle { session, last_output: Vec.new<u8>() }
+        match std.hot.try_box_new_shared(move state) { .Ok(h) => h, .Err(_) => 0u64 }
+    } catch { _ => 0u64 }
+}
+
+@export(\"bonnx_session_inputs_json\")
+pub fn bonnx_session_inputs_json(handle: u64, mut out: [u8]) -> i64 {
+    let js_opt = std.hot.try_with_box<ModelHandle, str>(handle) { state =>
+        bonnx_engine.value_infos_to_json(state.session.model.graph.inputs.view_of())
+    }
+    match js_opt {
+        .Some(js) => write_bytes(std.bytes.of_str(js).view_of(), mut out),
+        .None => ERR_BAD_HANDLE,
+    }
+}
+
+@export(\"bonnx_session_outputs_json\")
+pub fn bonnx_session_outputs_json(handle: u64, mut out: [u8]) -> i64 {
+    let js_opt = std.hot.try_with_box<ModelHandle, str>(handle) { state =>
+        bonnx_engine.value_infos_to_json(state.session.model.graph.outputs.view_of())
+    }
+    match js_opt {
+        .Some(js) => write_bytes(std.bytes.of_str(js).view_of(), mut out),
+        .None => ERR_BAD_HANDLE,
+    }
+}
+
+@export(\"bonnx_session_run\")
+pub fn bonnx_session_run(handle: u64, req_bytes: [u8]) -> i64 {
+    std.hot.try_with_box_mut<ModelHandle, i64>(handle) { mut state =>
+        try {
+            let inputs = bonnx_engine.decode_tensor_pack(req_bytes)?
+            let outputs = ${provide_open} {
+                state.session.run(move inputs)?
+            }
+            let packed = bonnx_engine.encode_tensor_pack(outputs)?
+            let n = packed.len().to_i64()
+            state.last_output = packed
+            n
+        } catch {
+            bonnx_engine.Error.UnsupportedOp { .. } => ERR_UNSUPPORTED,
+            bonnx_engine.Error.UnsupportedDType { .. } => ERR_UNSUPPORTED,
+            bonnx_engine.Error.MissingOutput { .. } => ERR_MISSING_OUTPUT,
+            _ => ERR_RUNTIME,
+        }
+    } ?? ERR_BAD_HANDLE
+}
+
+@export(\"bonnx_session_read_output\")
+pub fn bonnx_session_read_output(handle: u64, mut out_bytes: [u8]) -> i64 {
+    let data_opt = std.hot.try_with_box<ModelHandle, Vec<u8>>(handle) { state =>
+        state.last_output.clone()
+    }
+    match data_opt {
+        .Some(data) => write_bytes(data.view_of(), mut out_bytes),
+        .None => ERR_BAD_HANDLE,
+    }
+}
+
+@export(\"bonnx_session_free\")
+pub fn bonnx_session_free(handle: u64) -> i32 {
+    if std.hot.try_box_drop<ModelHandle>(handle) { 0i32 } else { ERR_BAD_HANDLE.to_i32() }
+}
+"
+}
+
+/// Generate a model-shaken Blood runtime package containing ONLY the operators
+/// (and optional tokenizer) actually used by `model_path`.
+fn shake_model_cmd(
+    model_path: str,
+    out_dir: str,
+    pkg_name: str,
+    kind: str,
+    tok_override: str,
+    is_wasm: bool,
+    as_json: bool,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        let raw = std.sys.Fs.read(model_path)?
+        let model: bonnx_model.Model = if bonnx_model.is_bundle(raw.view_of()) {
+            let bundle = bonnx_model.Bundle.decode(raw.view_of())?
+            bonnx_model.Model.decode(bundle.model_bytes.view_of())?
+        } else {
+            bonnx_model.Model.decode(raw.view_of())?
+        }
+        let op_set: Set<str> = Set.new<str>()
+        collect_graph_ops(model.graph, mut op_set)
+        let ops: Vec<str> = Vec.new<str>()
+        for op in op_set.items_view() { ops.push(op.clone()) }
+        ops.sort()
+        let non_engine: Vec<str> = Vec.new<str>()
+        let uses_regex = false
+        let uses_image = false
+        for op in ops {
+            if op == "StringNormalizer" || op == "TfIdfVectorizer" || op == "RegexFullMatch" { uses_regex = true }
+            if op == "ImageDecoder" { uses_image = true }
+            if !is_engine_dispatch_op(op) { non_engine.push(op.clone()) }
+        }
+        let tok_kind = if tok_override == "auto" { "none" } else { tok_override }
+        let mode: str = if non_engine.len() == 0u64 { "engine-shaken" } else { "runtime-fallback" }
+        std.sys.Fs.make_dir_all(out_dir)?
+        let pkg_text = if non_engine.len() == 0u64 {
+            generate_engine_package(pkg_name, tok_kind)
+        } else {
+            generate_full_package(pkg_name, tok_kind)
+        }
+        let main_text = if non_engine.len() == 0u64 {
+            generate_engine_main(pkg_name, ops.view_of(), is_wasm)
+        } else {
+            generate_full_main(pkg_name, is_wasm)
+        }
+        std.sys.write_text(std.path.join(out_dir, "package.blood"), pkg_text)?
+        std.sys.write_text(std.path.join(out_dir, "main.blood"), main_text)?
+        let target: str = if is_wasm { "wasm" } else { "native" }
+        if as_json {
+            let rep = ShakeReportJson {
+                model: model_path.clone(),
+                out_dir: out_dir.clone(),
+                package: pkg_name.clone(),
+                mode: mode.clone(),
+                kind: kind.clone(),
+                tokenizer: tok_kind.clone(),
+                target: target.clone(),
+                ops,
+                non_engine_ops: non_engine,
+                uses_regex,
+                uses_image,
+            }
+            write_out_quiet("${std.json.encode(rep)}\n")
+        } else {
+            write_out_quiet("generated ${pkg_name} (${mode}, ${ops.len()} ops, tokenizer=${tok_kind}, target=${target}) -> ${out_dir}\n")
+            if non_engine.len() > 0u64 {
+                write_out_quiet("  fallback ops: ${std.text.join(non_engine, ", ")}\n")
+            }
+        }
+        0
+    } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bonnx: shake I/O failed for '${model_path}'"); 1 },
+        proto.Error { .. } => { std.sys.Stdio.eprintln("bonnx: shake failed to decode '${model_path}'"); 1 },
+        bonnx_model.Error.MissingGraph => { std.sys.Stdio.eprintln("bonnx: model missing graph"); 1 },
+        bonnx_model.Error.UnsupportedVersion { .. } => { std.sys.Stdio.eprintln("bonnx: unsupported ONNX IR version"); 1 },
+        bonnx_model.Error.InvalidModel { what } => { std.sys.Stdio.eprintln("bonnx: invalid model: ${what}"); 1 },
+        bonnx_model.Error.InvalidType { what } => { std.sys.Stdio.eprintln("bonnx: invalid type: ${what}"); 1 },
+        bonnx_model.Error.DecompressFailed { what } => { std.sys.Stdio.eprintln("bonnx: decompress failed: ${what}"); 1 },
+    }
+}

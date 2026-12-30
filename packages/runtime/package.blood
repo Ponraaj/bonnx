@@ -1,0 +1,15 @@
+/// Full ONNX runtime (235+ ops): `bonnx_engine` plus vision (`image`),
+/// text/regex (`regex`), ML, spectral, recurrent, attention, preview, and contrib ops.
+Package {
+    name: "bonnx_runtime"
+    caps: []
+    test_caps: [.Scheduler]
+    deps: [
+        Dep { name: "bonnx_core" }
+        Dep { name: "bonnx_model" }
+        Dep { name: "bonnx_engine" }
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "image", source: .Blood }
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

@@ -1,0 +1,374 @@
+namespace bonnx_runtime
+
+priv fn fallback_f32_scalar() -> bonnx_core.Tensor {
+    bonnx_core.Tensor { shape: bonnx_core.Shape.scalar(), storage: .F32 { data: Vec.filled(1u64, 0.0f32) } }
+}
+
+priv fn fallback_i32_scalar() -> bonnx_core.Tensor {
+    bonnx_core.Tensor { shape: bonnx_core.Shape.scalar(), storage: .I32 { data: Vec.filled(1u64, 0i32) } }
+}
+
+priv fn fallback_u8_scalar() -> bonnx_core.Tensor {
+    bonnx_core.Tensor { shape: bonnx_core.Shape.scalar(), storage: .U8 { data: Vec.filled(1u64, 0u8) } }
+}
+
+priv fn fallback_i8_scalar() -> bonnx_core.Tensor {
+    bonnx_core.Tensor { shape: bonnx_core.Shape.scalar(), storage: .I8 { data: Vec.filled(1u64, 0i8) } }
+}
+
+priv fn prop_matmul_f32(mut t: std.Tape) -> bool {
+    let m = t.uint_span(1u64, 4u64)
+    let k = t.uint_span(1u64, 6u64)
+    let n = t.uint_span(1u64, 5u64)
+    let av: Vec<f32> = Vec.with_capacity(m * k)
+    for _ in 0..m * k { av.push(t.int_span(-40i64, 40i64).to_f32() / 8.0f32) }
+    let bv: Vec<f32> = Vec.with_capacity(k * n)
+    for _ in 0..k * n { bv.push(t.int_span(-40i64, 40i64).to_f32() / 8.0f32) }
+    let expected: Vec<f32> = Vec.filled(m * n, 0.0f32)
+    for i in 0..m {
+        for j in 0..n {
+            let acc = 0.0f32
+            for p in 0..k { acc += av[i * k + p] * bv[p * n + j] }
+            expected[i * n + j] = acc
+        }
+    }
+    let a = bonnx_core.Tensor.f32(bonnx_core.Shape.of_2(m, k), av) ?? fallback_f32_scalar()
+    let b = bonnx_core.Tensor.f32(bonnx_core.Shape.of_2(k, n), bv) ?? fallback_f32_scalar()
+    let got = bonnx_engine.matmul_2d_f32(a, b) ?? fallback_f32_scalar()
+    if got.shape != bonnx_core.Shape.of_2(m, n) { return false }
+    let gv = got.f32_view() ?? return false
+    for i in 0..m * n {
+        if !std.f32.is_finite(gv[i]) || std.f32.abs(gv[i] - expected[i]) > 1e-4f32 { return false }
+    }
+    true
+}
+
+test "matmul SIMD matches scalar oracle on random shapes" {
+    verify.property(seed: 101, trials: 64, name: "matmul_f32_vs_scalar") { mut t =>
+        prop_matmul_f32(mut t)
+    }
+}
+
+priv fn prop_matmul_integer(mut t: std.Tape) -> bool {
+    let m = t.uint_span(1u64, 3u64)
+    let k = t.uint_span(1u64, 40u64)
+    let n = t.uint_span(1u64, 5u64)
+    let av: Vec<u8> = Vec.with_capacity(m * k)
+    for _ in 0..m * k { av.push(t.uint_span(0u64, 255u64).to_u8()) }
+    let bv: Vec<i8> = Vec.with_capacity(k * n)
+    for _ in 0..k * n { bv.push(t.int_span(-128i64, 127i64).to_i8()) }
+    let azp = t.uint_span(0u64, 255u64).to_u8()
+    let bzp: Vec<i8> = Vec.with_capacity(n)
+    for _ in 0..n { bzp.push(t.int_span(-128i64, 127i64).to_i8()) }
+    let a = bonnx_core.Tensor.u8(bonnx_core.Shape.of_2(m, k), av) ?? fallback_u8_scalar()
+    let b = bonnx_core.Tensor.i8(bonnx_core.Shape.of_2(k, n), bv) ?? fallback_i8_scalar()
+    let az = bonnx_core.Tensor.u8(bonnx_core.Shape.scalar(), [azp]) ?? fallback_u8_scalar()
+    let bz = bonnx_core.Tensor.i8(bonnx_core.Shape.of_1(n), bzp) ?? fallback_i8_scalar()
+    let generic = bonnx_engine.matmul_integer_generic(a, b, Option.Some(az.clone()), Option.Some(bz.clone())) ?? fallback_i32_scalar()
+    if generic.shape != bonnx_core.Shape.of_2(m, n) { return false }
+    let packed = bonnx_engine.pack_i8_weights(b) ?? bonnx_engine.PackedI8 { k: 1u64, n: 1u64, data: [], sum_b: [], shift: 0i32 }
+    let fast = bonnx_engine.matmul_integer_packed(a, b, Option.Some(az), Option.Some(bz), packed) ?? fallback_i32_scalar()
+    if fast.shape != generic.shape { return false }
+    fast.i32_view() == generic.i32_view()
+}
+
+test "packed int8 matmul matches generic oracle on random shapes" {
+    verify.property(seed: 202, trials: 48, name: "matmul_integer_packed_vs_generic") { mut t =>
+        prop_matmul_integer(mut t)
+    }
+}
+
+priv fn prop_reshape(mut t: std.Tape) -> bool {
+    let a = t.uint_span(1u64, 6u64)
+    let b = t.uint_span(1u64, 5u64)
+    let c = t.uint_span(1u64, 4u64)
+    let shape = bonnx_core.Shape.of_3(a, b, c)
+    let numel = a * b * c
+    if shape.numel() != Option.Some(numel) { return false }
+    let flat = bonnx_core.Shape.reshape(shape, [numel]) ?? bonnx_core.Shape.of_1(999_999_999u64)
+    let back = bonnx_core.Shape.reshape(flat, [a, b, c]) ?? bonnx_core.Shape.of_1(888_888_888u64)
+    back == shape
+}
+
+test "reshape round-trips random shapes" {
+    verify.property(seed: 303, trials: 64, name: "shape_reshape_roundtrip") { mut t =>
+        prop_reshape(mut t)
+    }
+}
+
+priv fn prop_broadcast(mut t: std.Tape) -> bool {
+    let m = t.uint_span(1u64, 4u64)
+    let n = t.uint_span(1u64, 5u64)
+    let av: Vec<f32> = Vec.with_capacity(m * n)
+    for _ in 0..m * n { av.push(t.int_span(-40i64, 40i64).to_f32() / 8.0f32) }
+    let row_mode = t.uint_span(0u64, 1u64) == 0u64
+    let bshape: bonnx_core.Shape = if row_mode { bonnx_core.Shape.of_2(1u64, n) } else { bonnx_core.Shape.of_2(m, 1u64) }
+    let bsize: u64 = if row_mode { n } else { m }
+    let bv: Vec<f32> = Vec.with_capacity(bsize)
+    for _ in 0..bsize { bv.push(t.int_span(-30i64, 30i64).to_f32() / 8.0f32 + 0.1f32) }
+    let a = bonnx_core.Tensor.f32(bonnx_core.Shape.of_2(m, n), av) ?? fallback_f32_scalar()
+    let b = bonnx_core.Tensor.f32(bshape.clone(), bv) ?? fallback_f32_scalar()
+    if a.shape != bonnx_core.Shape.of_2(m, n) || b.shape != bshape { return false }
+    let avv = a.f32_view() ?? return false
+    let bvv = b.f32_view() ?? return false
+    let ops: [bonnx_engine.ElementwiseOp] = [.Add, .Sub, .Mul, .Div]
+    for op in ops {
+        let got = bonnx_engine.binary_f32(a, b, op) ?? fallback_f32_scalar()
+        if got.shape != a.shape { return false }
+        let gv = got.f32_view() ?? return false
+        for i in 0..m {
+            for j in 0..n {
+                let bi = if row_mode { j } else { i }
+                let expected = bonnx_engine.apply_scalar(op, avv[i * n + j], bvv[bi])
+                if !std.f32.is_finite(gv[i * n + j]) { return false }
+                if std.f32.abs(gv[i * n + j] - expected) > 1e-5f32 { return false }
+            }
+        }
+    }
+    true
+}
+
+test "broadcasted elementwise SIMD matches scalar oracle" {
+    verify.property(seed: 404, trials: 48, name: "binary_broadcast_vs_scalar") { mut t =>
+        prop_broadcast(mut t)
+    }
+}
+
+priv fn prop_quantize(mut t: std.Tape) -> bool {
+    let n = t.uint_span(1u64, 24u64)
+    let vals: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n { vals.push(t.int_span(-400i64, 400i64).to_f32() / 16.0f32) }
+    let x = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(n), vals) ?? fallback_f32_scalar()
+    if x.shape != bonnx_core.Shape.of_1(n) { return false }
+    let fallback_tuple = (fallback_u8_scalar(), fallback_f32_scalar(), fallback_u8_scalar())
+    let (q, scale, zp) = bonnx_engine.dynamic_quantize_linear_f32(x) ?? fallback_tuple
+    let sv = scale.f32_view() ?? return false
+    if sv.len() != 1u64 || !(sv[0] > 0.0f32) { return false }
+    let dq = bonnx_engine.dequantize_linear_f32(q, scale, Option.Some(zp), 1i64) ?? fallback_f32_scalar()
+    let dv = dq.f32_view() ?? return false
+    let qv = q.u8_view() ?? return false
+    let xv = x.f32_view() ?? return false
+    if dv.len() != n || qv.len() != n || xv.len() != n { return false }
+    let max_err = 0.0f32
+    for i in 0..n {
+        if !std.f32.is_finite(dv[i]) { return false }
+        let e = std.f32.abs(dv[i] - xv[i])
+        if e > max_err { max_err = e }
+    }
+    max_err <= sv[0] + 1e-5f32
+}
+
+test "dynamic quantize/dequantize error stays within one scale" {
+    verify.property(seed: 505, trials: 48, name: "dynamic_quantize_roundtrip") { mut t =>
+        prop_quantize(mut t)
+    }
+}
+
+priv fn prop_fused_quant_linear(mut t: std.Tape) -> bool {
+    let rows = t.uint_span(1u64, 17u64)
+    let k = t.uint_span(1u64, 40u64)
+    let n = t.uint_span(1u64, 24u64)
+    let av: Vec<u8> = Vec.with_capacity(rows * k)
+    for _ in 0..rows * k { av.push(t.uint_span(0u64, 255u64).to_u8()) }
+    let bv: Vec<i8> = Vec.with_capacity(k * n)
+    for _ in 0..k * n { bv.push(t.int_span(-128i64, 127i64).to_i8()) }
+    let azp_i = t.uint_span(0u64, 255u64).to_i32()
+    let use_bzp = t.uint_span(0u64, 1u64) == 1u64
+    let bzp_i8: Vec<i8> = Vec.with_capacity(n)
+    let bzp_i32: Vec<i32> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let z = if use_bzp { t.int_span(-128i64, 127i64).to_i8() } else { 0i8 }
+        bzp_i8.push(z)
+        bzp_i32.push(z.to_i32())
+    }
+    let has_bias = t.uint_span(0u64, 1u64) == 1u64
+    let bias: Vec<f32> = Vec.with_capacity(n)
+    if has_bias {
+        for _ in 0..n { bias.push(t.int_span(-20i64, 20i64).to_f32() / 4.0f32) }
+    }
+    let a_scale = t.int_span(1i64, 10i64).to_f32() / 100.0f32
+    let per_ch = t.uint_span(0u64, 1u64) == 1u64
+    let w_scale_vec: Vec<f32> = if per_ch {
+        let ws: Vec<f32> = Vec.with_capacity(n)
+        for _ in 0..n { ws.push(t.int_span(1i64, 10i64).to_f32() / 100.0f32) }
+        ws
+    } else {
+        [t.int_span(1i64, 10i64).to_f32() / 100.0f32]
+    }
+    let a = bonnx_core.Tensor.u8(bonnx_core.Shape.of_2(rows, k), av) ?? fallback_u8_scalar()
+    let b = bonnx_core.Tensor.i8(bonnx_core.Shape.of_2(k, n), bv) ?? fallback_i32_scalar()
+    let azp_t = bonnx_core.Tensor.u8(bonnx_core.Shape.scalar(), [azp_i.to_u8()]) ?? fallback_u8_scalar()
+    let bzp_t = bonnx_core.Tensor.i8(bonnx_core.Shape.of_1(n), bzp_i8) ?? fallback_i32_scalar()
+    let packed = bonnx_engine.pack_i8_weights(b) ?? bonnx_engine.PackedI8 { k: 0u64, n: 0u64, data: [], sum_b: [], shift: 0i32 }
+    let ref_i32 = bonnx_engine.matmul_integer_generic(a, b, Option.Some(azp_t), Option.Some(bzp_t)) ?? fallback_i32_scalar()
+    let rv = ref_i32.i32_view() ?? return false
+    let bzp_arg: [i32] = if use_bzp { bzp_i32.view_of() } else { [] }
+    let got = bonnx_engine.matmul_integer_fused_f32_serial(a, azp_i, a_scale, w_scale_vec.view_of(), bzp_arg, bias.view_of(), has_bias, packed) ?? fallback_f32_scalar()
+    let gv = got.f32_view() ?? return false
+    if got.shape != bonnx_core.Shape.of_2(rows, n) || gv.len() != rows * n || rv.len() != rows * n { return false }
+    for r in 0..rows {
+        for c in 0..n {
+            let ws = if per_ch { w_scale_vec[c] } else { w_scale_vec[0] }
+            let exp_v = rv[r * n + c].to_f32() * (a_scale * ws) + (if has_bias { bias[c] } else { 0.0f32 })
+            if !std.f32.is_finite(gv[r * n + c]) { return false }
+            if std.f32.abs(gv[r * n + c] - exp_v) > 1e-3f32 { return false }
+        }
+    }
+    true
+}
+
+test "fused QuantLinear matches unfused MatMulInteger+Cast+Mul+Add oracle" {
+    verify.property(seed: 606, trials: 64, name: "fused_quant_linear_vs_oracle") { mut t =>
+        prop_fused_quant_linear(mut t)
+    }
+}
+
+priv fn prop_gelu_exp_erf(mut t: std.Tape) -> bool {
+    let n = t.uint_span(1u64, 33u64)
+    let vals: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n { vals.push(t.int_span(-100i64, 100i64).to_f32() / 10.0f32) }
+    let x = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(n), vals.clone()) ?? fallback_f32_scalar()
+    let g = bonnx_engine.gelu_f32_fast(x) ?? fallback_f32_scalar()
+    let e = bonnx_engine.unary_f32(x, .Exp) ?? fallback_f32_scalar()
+    let ef = bonnx_engine.unary_f32(x, .Erf) ?? fallback_f32_scalar()
+    let gv = g.f32_view() ?? return false
+    let ev = e.f32_view() ?? return false
+    let efv = ef.f32_view() ?? return false
+    for i in 0..n {
+        let v = vals[i]
+        let exp_gelu = 0.5f32 * v * (1.0f32 + std.f32.erf(v * 0.7071067811865475f32))
+        let exp_e = std.f32.exp(v)
+        let exp_erf = std.f32.erf(v)
+        if std.f32.abs(gv[i] - exp_gelu) > 2e-5f32 { return false }
+        if std.f32.abs(efv[i] - exp_erf) > 2e-6f32 { return false }
+        let e_tol = std.f32.max(1e-5f32, std.f32.abs(exp_e) * 2e-5f32)
+        if std.f32.abs(ev[i] - exp_e) > e_tol { return false }
+    }
+    true
+}
+
+test "SIMD Gelu, Exp, and Erf match scalar libm across arbitrary lengths" {
+    verify.property(seed: 707, trials: 48, name: "simd_gelu_exp_erf_vs_libm") { mut t =>
+        prop_gelu_exp_erf(mut t)
+    }
+}
+
+priv fn prop_layernorm_simd(mut t: std.Tape) -> bool {
+    let rows = t.uint_span(1u64, 6u64)
+    let group = t.uint_span(1u64, 29u64)
+    let has_bias = t.uint_span(0u64, 1u64) == 1u64
+    let xv: Vec<f32> = Vec.with_capacity(rows * group)
+    for _ in 0..rows * group { xv.push(t.int_span(-80i64, 80i64).to_f32() / 16.0f32) }
+    let gv: Vec<f32> = Vec.with_capacity(group)
+    let bv: Vec<f32> = Vec.with_capacity(group)
+    for _ in 0..group {
+        gv.push(t.int_span(-30i64, 30i64).to_f32() / 16.0f32)
+        bv.push(t.int_span(-30i64, 30i64).to_f32() / 16.0f32)
+    }
+    let eps = 1e-5f32
+    let x = bonnx_core.Tensor.f32(bonnx_core.Shape.of_2(rows, group), xv.clone()) ?? fallback_f32_scalar()
+    let g = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(group), gv.clone()) ?? fallback_f32_scalar()
+    let b_opt: Option<bonnx_core.Tensor> = if has_bias {
+        Option.Some(bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(group), bv.clone()) ?? fallback_f32_scalar())
+    } else { Option.None }
+    let b_view: Option<view bonnx_core.Tensor> = if b_opt is .Some(bt) { Option.Some(bt) } else { Option.None }
+    let got = bonnx_engine.layer_norm_f32(x, g, b_view, -1i64, eps) ?? fallback_f32_scalar()
+    let ov = got.f32_view() ?? return false
+    if ov.len() != rows * group { return false }
+    for r in 0..rows {
+        let base = r * group
+        let sum = 0.0f32
+        for j in 0..group { sum += xv[base + j] }
+        let mean = sum / group.to_f32()
+        let var = 0.0f32
+        for j in 0..group { let d = xv[base + j] - mean; var += d * d }
+        let inv = 1.0f32 / std.f32.sqrt(var / group.to_f32() + eps)
+        for j in 0..group {
+            let exp_v = (xv[base + j] - mean) * inv * gv[j] + (if has_bias { bv[j] } else { 0.0f32 })
+            if std.f32.abs(ov[base + j] - exp_v) > 2e-5f32 { return false }
+        }
+    }
+    true
+}
+
+test "SIMD LayerNormalization matches scalar oracle with and without bias" {
+    verify.property(seed: 808, trials: 48, name: "layernorm_simd_vs_scalar") { mut t =>
+        prop_layernorm_simd(mut t)
+    }
+}
+
+priv fn prop_transpose_fast_paths(mut t: std.Tape) -> bool {
+    let mode = t.uint_span(0u64, 3u64)
+    if mode == 3u64 {
+        let r = t.uint_span(1u64, 8u64)
+        let c = t.uint_span(1u64, 12u64)
+        let d: Vec<f32> = Vec.with_capacity(r * c)
+        for i in 0..r * c { d.push(i.to_f32()) }
+        let x = bonnx_core.Tensor.f32(bonnx_core.Shape.of_2(r, c), d) ?? fallback_f32_scalar()
+        let fast = bonnx_engine.transpose_tensor(x, [1i64, 0i64]) ?? fallback_f32_scalar()
+        let slow = bonnx_engine.transpose_f32(x, [1i64, 0i64]) ?? fallback_f32_scalar()
+        return fast.shape == slow.shape && fast.f32_view() == slow.f32_view()
+    }
+    let a = t.uint_span(1u64, 3u64)
+    let b = t.uint_span(1u64, 4u64)
+    let c = t.uint_span(1u64, 4u64)
+    let e = t.uint_span(1u64, 18u64)
+    let total = a * b * c * e
+    let d: Vec<f32> = Vec.with_capacity(total)
+    for i in 0..total { d.push(i.to_f32()) }
+    let x = bonnx_core.Tensor.f32(bonnx_core.Shape.new([a, b, c, e]), d) ?? fallback_f32_scalar()
+    let perm: [i64] = if mode == 0u64 { [0i64, 2i64, 1i64, 3i64] }
+        else if mode == 1u64 { [0i64, 2i64, 3i64, 1i64] }
+        else { [0i64, 1i64, 3i64, 2i64] }
+    let fast = bonnx_engine.transpose_tensor(x, perm) ?? fallback_f32_scalar()
+    let slow = bonnx_engine.transpose_f32(x, perm) ?? fallback_f32_scalar()
+    fast.shape == slow.shape && fast.f32_view() == slow.f32_view()
+}
+
+test "transpose fast paths match reference across all attention permutations" {
+    verify.property(seed: 909, trials: 48, name: "transpose_fast_vs_ref") { mut t =>
+        prop_transpose_fast_paths(mut t)
+    }
+}
+
+priv fn prop_dynamic_quantize_exact(mut t: std.Tape) -> bool {
+    let n = t.uint_span(1u64, 35u64)
+    let constant = t.uint_span(0u64, 7u64) == 0u64
+    let vals: Vec<f32> = Vec.with_capacity(n)
+    if constant {
+        let c = t.int_span(-100i64, 100i64).to_f32() / 16.0f32
+        for _ in 0..n { vals.push(c) }
+    } else {
+        for _ in 0..n { vals.push(t.int_span(-400i64, 400i64).to_f32() / 16.0f32) }
+    }
+    let x = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(n), vals.clone()) ?? fallback_f32_scalar()
+    let fb = (fallback_u8_scalar(), fallback_f32_scalar(), fallback_u8_scalar())
+    let (q, scale, zp) = bonnx_engine.dynamic_quantize_linear_f32(x) ?? fb
+    let sv = scale.f32_view() ?? return false
+    let zv = zp.u8_view() ?? return false
+    let qv = q.u8_view() ?? return false
+    if sv.len() != 1u64 || zv.len() != 1u64 || qv.len() != n { return false }
+    let minx = 0.0f32
+    let maxx = 0.0f32
+    for v in vals { if v < minx { minx = v }; if v > maxx { maxx = v } }
+    let exp_scale: f32 = if maxx == minx { 1.0f32 } else { (maxx - minx) / 255.0f32 }
+    if std.f32.abs(sv[0] - exp_scale) > 1e-6f32 { return false }
+    let exp_zp = std.f32.round_ties_even(-minx / exp_scale)
+    if exp_zp < 0.0f32 { exp_zp = 0.0f32 }
+    if exp_zp > 255.0f32 { exp_zp = 255.0f32 }
+    if zv[0] != exp_zp.to_u8() { return false }
+    for i in 0..n {
+        let qf = std.f32.round_ties_even(vals[i] / exp_scale) + exp_zp
+        if qf < 0.0f32 { qf = 0.0f32 }
+        if qf > 255.0f32 { qf = 255.0f32 }
+        let diff = if qv[i] > qf.to_u8() { qv[i] - qf.to_u8() } else { qf.to_u8() - qv[i] }
+        if diff > 1u8 { return false }
+    }
+    true
+}
+
+test "SIMD DynamicQuantizeLinear matches scalar reference on all value regimes" {
+    verify.property(seed: 1010, trials: 64, name: "dynamic_quantize_simd_vs_scalar") { mut t =>
+        prop_dynamic_quantize_exact(mut t)
+    }
+}

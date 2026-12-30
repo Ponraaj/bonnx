@@ -1,0 +1,8 @@
+{
+  "title": "API Reference",
+  "description": "Major-versioned API reference (v0, v1, ...)",
+  "root": true,
+  "pages": [
+    "v0"
+  ]
+}

@@ -1,0 +1,987 @@
+namespace bonnx_engine
+
+/// Compute backend abstraction for tensor kernels used by graph execution.
+/// Sessions depend on this service; composition roots choose a backend layer
+/// (`Compute.Cpu` serial SIMD or `Compute.Parallel` task-parallel f32 matmul).
+pub service Compute {
+    /// N-D ONNX MatMul (f32) with numpy-style batch broadcasting.
+    fn matmul(a: bonnx_core.Tensor, b: bonnx_core.Tensor) -> bonnx_core.Tensor fails { Error, bonnx_core.Error };
+    /// Fused `MatMul(a, b) * scale` (attention `Q @ K^T / sqrt(d_k)`).
+    fn matmul_scaled(a: bonnx_core.Tensor, b: bonnx_core.Tensor, scale: f32) -> bonnx_core.Tensor fails { Error, bonnx_core.Error };
+    /// Quantized `MatMulInteger` using a pre-packed int8 weight matrix.
+    fn matmul_i8_packed(
+        a: bonnx_core.Tensor,
+        b: bonnx_core.Tensor,
+        a_zero_point: Option<view bonnx_core.Tensor>,
+        b_zero_point: Option<view bonnx_core.Tensor>,
+        packed: PackedI8,
+    ) -> bonnx_core.Tensor fails { Error, bonnx_core.Error };
+    /// Fused quantized linear: `f32(MatMulInteger(a, W, azp, bzp)) * (a_scale * w_scale) + bias`.
+    fn matmul_i8_fused_f32(
+        a: bonnx_core.Tensor,
+        azp: i32,
+        a_scale: f32,
+        w_scale: [f32],
+        bzp: [i32],
+        bias: [f32],
+        has_bias: bool,
+        packed: PackedI8,
+    ) -> bonnx_core.Tensor fails { Error, bonnx_core.Error };
+    /// Fused quantized linear writing into `buf` when `buf.len() == rows * n`.
+    fn matmul_i8_fused_f32_into(
+        a: bonnx_core.Tensor,
+        azp: i32,
+        a_scale: f32,
+        w_scale: [f32],
+        bzp: [i32],
+        bias: [f32],
+        has_bias: bool,
+        packed: PackedI8,
+        move buf: Vec<f32>,
+    ) -> bonnx_core.Tensor fails { Error, bonnx_core.Error };
+    /// Execute a batch of independent `SlotFusedOp.QuantLinear` branches that
+    /// share `(a, azp, a_scale)` (for example transformer Q/K/V projections).
+    fn matmul_i8_fused_group(
+        a: bonnx_core.Tensor,
+        azp: i32,
+        a_scale: f32,
+        fused_ops: [Option<SlotFusedOp>],
+        idxs: [u64],
+        packed_vec: [PackedI8],
+        mut outs: [Option<bonnx_core.Tensor>],
+    ) fails { Error, bonnx_core.Error };
+    /// ONNX Gemm with optional bias.
+    fn gemm(
+        a: bonnx_core.Tensor,
+        b: bonnx_core.Tensor,
+        bias: Option<view bonnx_core.Tensor>,
+        options: GemmOptions,
+    ) -> bonnx_core.Tensor fails { Error, bonnx_core.Error };
+    /// 2-D NCHW convolution.
+    fn conv2d(
+        x: bonnx_core.Tensor,
+        w: bonnx_core.Tensor,
+        bias: Option<view bonnx_core.Tensor>,
+        strides: [i64],
+        pads: [i64],
+        dilations: [i64],
+        group: u64,
+        auto_pad: str,
+    ) -> bonnx_core.Tensor fails { Error, bonnx_core.Error };
+    /// 2-D NCHW pooling, returning output and optional max indices.
+    fn pool2d(
+        x: bonnx_core.Tensor,
+        kernel: [i64],
+        strides: [i64],
+        pads: [i64],
+        dilations: [i64],
+        options: PoolOptions,
+    ) -> (bonnx_core.Tensor, Option<bonnx_core.Tensor>) fails { Error, bonnx_core.Error };
+    /// Global average or max pool over the spatial axes of NCHW input.
+    fn global_pool(x: bonnx_core.Tensor, is_max: bool) -> bonnx_core.Tensor fails { Error, bonnx_core.Error };
+    /// Softmax along `axis` (with opset < 13 `flatten_tail` support).
+    fn softmax_axis(a: bonnx_core.Tensor, axis: i64, flatten_tail: bool) -> bonnx_core.Tensor fails { Error, bonnx_core.Error };
+    /// In-place softmax along `axis` reusing `a`'s backing `f32` buffer.
+    fn softmax_axis_inplace(move a: bonnx_core.Tensor, axis: i64, flatten_tail: bool) -> bonnx_core.Tensor fails { Error, bonnx_core.Error };
+    /// Fast exact GELU writing into `buf` when `buf.len() == a.numel()`.
+    fn gelu_into(a: bonnx_core.Tensor, move buf: Vec<f32>) -> bonnx_core.Tensor fails { Error, bonnx_core.Error };
+    /// Parallelism width of the active compute backend (`1` for serial/Wasm).
+    fn worker_width() -> u64;
+    /// Run a pre-packed `i8` `ConvInteger` accumulation (`[n, cout, oh*ow]`)
+    /// using `std.simd.{u8x32.usdot, i8x32.sdot}` across `Compute` workers.
+    fn conv_i8_accum_u8(
+        xv: [u8],
+        w_pack: [i8],
+        sum_w: [i32],
+        wzp_adj: [i32],
+        n: u64, cin: u64, h: u64, w: u64,
+        cout: u64, cin_g: u64, kh: u64, kw: u64,
+        oh: u64, ow: u64,
+        p_top: i64, p_left: i64,
+        sh: u64, sw: u64, dh: u64, dw: u64,
+        groups_count: u64, xzp: i32,
+        mut ov: [i32],
+    );
+    fn conv_i8_accum_i8(
+        xv: [i8],
+        w_pack: [i8],
+        sum_w: [i32],
+        wzp_adj: [i32],
+        n: u64, cin: u64, h: u64, w: u64,
+        cout: u64, cin_g: u64, kh: u64, kw: u64,
+        oh: u64, ow: u64,
+        p_top: i64, p_left: i64,
+        sh: u64, sw: u64, dh: u64, dw: u64,
+        groups_count: u64, xzp: i32,
+        mut ov: [i32],
+    );
+}
+
+/// Reference CPU backend using the serial `std.simd` kernels.
+pub layer Compute.Cpu: Compute {
+    fn matmul(a: bonnx_core.Tensor, b: bonnx_core.Tensor) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+        matmul_f32(a, b)?
+    }
+    fn matmul_scaled(a: bonnx_core.Tensor, b: bonnx_core.Tensor, scale: f32) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+        matmul_f32_scaled(a, b, scale)?
+    }
+    fn matmul_i8_packed(
+        a: bonnx_core.Tensor,
+        b: bonnx_core.Tensor,
+        a_zero_point: Option<view bonnx_core.Tensor>,
+        b_zero_point: Option<view bonnx_core.Tensor>,
+        packed: PackedI8,
+    ) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+        matmul_integer_packed(a, b, a_zero_point, b_zero_point, packed)?
+    }
+    fn matmul_i8_fused_f32(
+        a: bonnx_core.Tensor,
+        azp: i32,
+        a_scale: f32,
+        w_scale: [f32],
+        bzp: [i32],
+        bias: [f32],
+        has_bias: bool,
+        packed: PackedI8,
+    ) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+        matmul_integer_fused_f32_serial(a, azp, a_scale, w_scale, bzp, bias, has_bias, packed)?
+    }
+    fn matmul_i8_fused_f32_into(
+        a: bonnx_core.Tensor,
+        azp: i32,
+        a_scale: f32,
+        w_scale: [f32],
+        bzp: [i32],
+        bias: [f32],
+        has_bias: bool,
+        packed: PackedI8,
+        move buf: Vec<f32>,
+    ) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+        matmul_integer_fused_f32_serial_into(a, azp, a_scale, w_scale, bzp, bias, has_bias, packed, move buf)?
+    }
+    fn matmul_i8_fused_group(
+        a: bonnx_core.Tensor,
+        azp: i32,
+        a_scale: f32,
+        fused_ops: [Option<SlotFusedOp>],
+        idxs: [u64],
+        packed_vec: [PackedI8],
+        mut outs: [Option<bonnx_core.Tensor>],
+    ) fails { Error, bonnx_core.Error } {
+        for b in 0..idxs.len() {
+            if fused_ops[idxs[b]] is .Some(.QuantLinear { packed_idx, w_scale, bzp, bias, has_bias, .. }) {
+                let buf: Vec<f32> = match std.mem.take(mut outs[b]) {
+                    .Some(t) => match move t.storage { .F32 { data } => data, _ => Vec.new<f32>() },
+                    .None => Vec.new<f32>(),
+                }
+                let res = matmul_integer_fused_f32_serial_into(a, azp, a_scale, w_scale.view_of(), bzp.view_of(), bias.view_of(), has_bias, packed_vec[packed_idx], move buf)?
+                outs[b] = Option.Some(move res)
+            }
+        }
+    }
+    fn gemm(
+        a: bonnx_core.Tensor,
+        b: bonnx_core.Tensor,
+        bias: Option<view bonnx_core.Tensor>,
+        options: GemmOptions,
+    ) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+        gemm_f32(a, b, bias, options)?
+    }
+    fn conv2d(
+        x: bonnx_core.Tensor,
+        w: bonnx_core.Tensor,
+        bias: Option<view bonnx_core.Tensor>,
+        strides: [i64],
+        pads: [i64],
+        dilations: [i64],
+        group: u64,
+        auto_pad: str,
+    ) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+        conv2d_f32(x, w, bias, strides, pads, dilations, group, auto_pad)?
+    }
+    fn pool2d(
+        x: bonnx_core.Tensor,
+        kernel: [i64],
+        strides: [i64],
+        pads: [i64],
+        dilations: [i64],
+        options: PoolOptions,
+    ) -> (bonnx_core.Tensor, Option<bonnx_core.Tensor>) fails { Error, bonnx_core.Error } {
+        pool2d_f32(x, kernel, strides, pads, dilations, options)?
+    }
+    fn global_pool(x: bonnx_core.Tensor, is_max: bool) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+        global_pool_f32(x, is_max)?
+    }
+    fn softmax_axis(a: bonnx_core.Tensor, axis: i64, flatten_tail: bool) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+        softmax_axis_f32(a, axis, flatten_tail)?
+    }
+    fn softmax_axis_inplace(move a: bonnx_core.Tensor, axis: i64, flatten_tail: bool) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+        softmax_axis_f32_inplace(move a, axis, flatten_tail)?
+    }
+    fn gelu_into(a: bonnx_core.Tensor, move buf: Vec<f32>) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+        gelu_f32_fast_into(a, move buf)?
+    }
+    fn worker_width() -> u64 { 1u64 }
+    fn conv_i8_accum_u8(
+        xv: [u8], w_pack: [i8], sum_w: [i32], wzp_adj: [i32],
+        n: u64, cin: u64, h: u64, w: u64,
+        cout: u64, cin_g: u64, kh: u64, kw: u64,
+        oh: u64, ow: u64, p_top: i64, p_left: i64,
+        sh: u64, sw: u64, dh: u64, dw: u64,
+        groups_count: u64, xzp: i32, mut ov: [i32],
+    ) {
+        conv_i8_accum_u8_range(xv, w_pack, sum_w, wzp_adj, n, cin, h, w, cout, cin_g, kh, kw, oh, ow, p_top, p_left, sh, sw, dh, dw, groups_count, xzp, 0u64, cout, mut ov)
+    }
+    fn conv_i8_accum_i8(
+        xv: [i8], w_pack: [i8], sum_w: [i32], wzp_adj: [i32],
+        n: u64, cin: u64, h: u64, w: u64,
+        cout: u64, cin_g: u64, kh: u64, kw: u64,
+        oh: u64, ow: u64, p_top: i64, p_left: i64,
+        sh: u64, sw: u64, dh: u64, dw: u64,
+        groups_count: u64, xzp: i32, mut ov: [i32],
+    ) {
+        conv_i8_accum_i8_range(xv, w_pack, sum_w, wzp_adj, n, cin, h, w, cout, cin_g, kh, kw, oh, ow, p_top, p_left, sh, sw, dh, dw, groups_count, xzp, 0u64, cout, mut ov)
+    }
+}
+
+@overflow(wrap)
+priv fn conv_dot_u8_i8_simd(a: [u8], b: [i8], k_pad: u64) -> i32 {
+    let acc = std.simd.i32x8.splat(0)
+    let p: u64 = 0u64
+    while p < k_pad {
+        acc = std.simd.u8x32.usdot(acc, std.simd.u8x32.load_slice(a, p), std.simd.i8x32.load_slice(b, p))
+        p += 32u64
+    }
+    std.simd.i32x8.reduce_add(acc)
+}
+
+@overflow(wrap)
+priv fn conv_dot4_u8_i8_simd(a0: [u8], a1: [u8], a2: [u8], a3: [u8], b: [i8], k_pad: u64) -> (i32, i32, i32, i32) {
+    let c0 = std.simd.i32x8.splat(0); let c1 = std.simd.i32x8.splat(0)
+    let c2 = std.simd.i32x8.splat(0); let c3 = std.simd.i32x8.splat(0)
+    let p: u64 = 0u64
+    while p < k_pad {
+        let bv = std.simd.i8x32.load_slice(b, p)
+        c0 = std.simd.u8x32.usdot(c0, std.simd.u8x32.load_slice(a0, p), bv)
+        c1 = std.simd.u8x32.usdot(c1, std.simd.u8x32.load_slice(a1, p), bv)
+        c2 = std.simd.u8x32.usdot(c2, std.simd.u8x32.load_slice(a2, p), bv)
+        c3 = std.simd.u8x32.usdot(c3, std.simd.u8x32.load_slice(a3, p), bv)
+        p += 32u64
+    }
+    (std.simd.i32x8.reduce_add(c0), std.simd.i32x8.reduce_add(c1), std.simd.i32x8.reduce_add(c2), std.simd.i32x8.reduce_add(c3))
+}
+
+@overflow(wrap)
+priv fn conv_dot4w_u8_i8_simd(a: [u8], b0: [i8], b1: [i8], b2: [i8], b3: [i8], k_pad: u64) -> (i32, i32, i32, i32) {
+    let c0 = std.simd.i32x8.splat(0); let c1 = std.simd.i32x8.splat(0)
+    let c2 = std.simd.i32x8.splat(0); let c3 = std.simd.i32x8.splat(0)
+    let p: u64 = 0u64
+    while p < k_pad {
+        let av = std.simd.u8x32.load_slice(a, p)
+        c0 = std.simd.u8x32.usdot(c0, av, std.simd.i8x32.load_slice(b0, p))
+        c1 = std.simd.u8x32.usdot(c1, av, std.simd.i8x32.load_slice(b1, p))
+        c2 = std.simd.u8x32.usdot(c2, av, std.simd.i8x32.load_slice(b2, p))
+        c3 = std.simd.u8x32.usdot(c3, av, std.simd.i8x32.load_slice(b3, p))
+        p += 32u64
+    }
+    (std.simd.i32x8.reduce_add(c0), std.simd.i32x8.reduce_add(c1), std.simd.i32x8.reduce_add(c2), std.simd.i32x8.reduce_add(c3))
+}
+
+@overflow(wrap)
+priv fn conv_dot4x2_u8_i8_simd(
+    a0: [u8], a1: [u8],
+    b0: [i8], b1: [i8], b2: [i8], b3: [i8],
+    k_pad: u64,
+) -> (i32, i32, i32, i32, i32, i32, i32, i32) {
+    let c00 = std.simd.i32x8.splat(0); let c01 = std.simd.i32x8.splat(0)
+    let c02 = std.simd.i32x8.splat(0); let c03 = std.simd.i32x8.splat(0)
+    let c10 = std.simd.i32x8.splat(0); let c11 = std.simd.i32x8.splat(0)
+    let c12 = std.simd.i32x8.splat(0); let c13 = std.simd.i32x8.splat(0)
+    let p: u64 = 0u64
+    while p < k_pad {
+        let av0 = std.simd.u8x32.load_slice(a0, p)
+        let av1 = std.simd.u8x32.load_slice(a1, p)
+        let bv0 = std.simd.i8x32.load_slice(b0, p)
+        let bv1 = std.simd.i8x32.load_slice(b1, p)
+        let bv2 = std.simd.i8x32.load_slice(b2, p)
+        let bv3 = std.simd.i8x32.load_slice(b3, p)
+        c00 = std.simd.u8x32.usdot(c00, av0, bv0)
+        c10 = std.simd.u8x32.usdot(c10, av1, bv0)
+        c01 = std.simd.u8x32.usdot(c01, av0, bv1)
+        c11 = std.simd.u8x32.usdot(c11, av1, bv1)
+        c02 = std.simd.u8x32.usdot(c02, av0, bv2)
+        c12 = std.simd.u8x32.usdot(c12, av1, bv2)
+        c03 = std.simd.u8x32.usdot(c03, av0, bv3)
+        c13 = std.simd.u8x32.usdot(c13, av1, bv3)
+        p += 32u64
+    }
+    (
+        std.simd.i32x8.reduce_add(c00), std.simd.i32x8.reduce_add(c10),
+        std.simd.i32x8.reduce_add(c01), std.simd.i32x8.reduce_add(c11),
+        std.simd.i32x8.reduce_add(c02), std.simd.i32x8.reduce_add(c12),
+        std.simd.i32x8.reduce_add(c03), std.simd.i32x8.reduce_add(c13),
+    )
+}
+
+@overflow(wrap)
+priv fn conv_dot_i8_i8_simd(a: [i8], b: [i8], k_pad: u64) -> i32 {
+    let acc = std.simd.i32x8.splat(0)
+    let p: u64 = 0u64
+    while p < k_pad {
+        acc = std.simd.i8x32.sdot(acc, std.simd.i8x32.load_slice(a, p), std.simd.i8x32.load_slice(b, p))
+        p += 32u64
+    }
+    std.simd.i32x8.reduce_add(acc)
+}
+
+@overflow(wrap)
+priv fn conv_dot4_i8_i8_simd(a0: [i8], a1: [i8], a2: [i8], a3: [i8], b: [i8], k_pad: u64) -> (i32, i32, i32, i32) {
+    let c0 = std.simd.i32x8.splat(0); let c1 = std.simd.i32x8.splat(0)
+    let c2 = std.simd.i32x8.splat(0); let c3 = std.simd.i32x8.splat(0)
+    let p: u64 = 0u64
+    while p < k_pad {
+        let bv = std.simd.i8x32.load_slice(b, p)
+        c0 = std.simd.i8x32.sdot(c0, std.simd.i8x32.load_slice(a0, p), bv)
+        c1 = std.simd.i8x32.sdot(c1, std.simd.i8x32.load_slice(a1, p), bv)
+        c2 = std.simd.i8x32.sdot(c2, std.simd.i8x32.load_slice(a2, p), bv)
+        c3 = std.simd.i8x32.sdot(c3, std.simd.i8x32.load_slice(a3, p), bv)
+        p += 32u64
+    }
+    (std.simd.i32x8.reduce_add(c0), std.simd.i32x8.reduce_add(c1), std.simd.i32x8.reduce_add(c2), std.simd.i32x8.reduce_add(c3))
+}
+
+@overflow(wrap)
+priv fn conv_dot4x2_i8_i8_simd(
+    a0: [i8], a1: [i8],
+    b0: [i8], b1: [i8], b2: [i8], b3: [i8],
+    k_pad: u64,
+) -> (i32, i32, i32, i32, i32, i32, i32, i32) {
+    let c00 = std.simd.i32x8.splat(0); let c01 = std.simd.i32x8.splat(0)
+    let c02 = std.simd.i32x8.splat(0); let c03 = std.simd.i32x8.splat(0)
+    let c10 = std.simd.i32x8.splat(0); let c11 = std.simd.i32x8.splat(0)
+    let c12 = std.simd.i32x8.splat(0); let c13 = std.simd.i32x8.splat(0)
+    let p: u64 = 0u64
+    while p < k_pad {
+        let av0 = std.simd.i8x32.load_slice(a0, p)
+        let av1 = std.simd.i8x32.load_slice(a1, p)
+        let bv0 = std.simd.i8x32.load_slice(b0, p)
+        let bv1 = std.simd.i8x32.load_slice(b1, p)
+        let bv2 = std.simd.i8x32.load_slice(b2, p)
+        let bv3 = std.simd.i8x32.load_slice(b3, p)
+        c00 = std.simd.i8x32.sdot(c00, av0, bv0)
+        c10 = std.simd.i8x32.sdot(c10, av1, bv0)
+        c01 = std.simd.i8x32.sdot(c01, av0, bv1)
+        c11 = std.simd.i8x32.sdot(c11, av1, bv1)
+        c02 = std.simd.i8x32.sdot(c02, av0, bv2)
+        c12 = std.simd.i8x32.sdot(c12, av1, bv2)
+        c03 = std.simd.i8x32.sdot(c03, av0, bv3)
+        c13 = std.simd.i8x32.sdot(c13, av1, bv3)
+        p += 32u64
+    }
+    (
+        std.simd.i32x8.reduce_add(c00), std.simd.i32x8.reduce_add(c10),
+        std.simd.i32x8.reduce_add(c01), std.simd.i32x8.reduce_add(c11),
+        std.simd.i32x8.reduce_add(c02), std.simd.i32x8.reduce_add(c12),
+        std.simd.i32x8.reduce_add(c03), std.simd.i32x8.reduce_add(c13),
+    )
+}
+
+@overflow(wrap)
+priv fn conv_u8_i8_tile_gemm(
+    col_tile: [u8],
+    col_sum_c: [i32],
+    w_pack: [i8],
+    sum_w: [i32],
+    wzp_adj: [i32],
+    xzp: i32,
+    k_pad: u64,
+    tile_n: u64,
+    spatial: u64,
+    pix0: u64,
+    out_oc_start: u64,
+    oc_w_base: u64,
+    oc_count: u64,
+    mut ov: [i32],
+) {
+    let ocl: u64 = 0u64
+    while ocl + 4u64 <= oc_count {
+        let woc0 = oc_w_base + ocl
+        let w0 = w_pack[woc0 * k_pad .. (woc0 + 1u64) * k_pad]
+        let w1 = w_pack[(woc0 + 1u64) * k_pad .. (woc0 + 2u64) * k_pad]
+        let w2 = w_pack[(woc0 + 2u64) * k_pad .. (woc0 + 3u64) * k_pad]
+        let w3 = w_pack[(woc0 + 3u64) * k_pad .. (woc0 + 4u64) * k_pad]
+        let wz0 = wzp_adj[woc0]; let wz1 = wzp_adj[woc0 + 1u64]
+        let wz2 = wzp_adj[woc0 + 2u64]; let wz3 = wzp_adj[woc0 + 3u64]
+        let xs0 = xzp * sum_w[woc0]; let xs1 = xzp * sum_w[woc0 + 1u64]
+        let xs2 = xzp * sum_w[woc0 + 2u64]; let xs3 = xzp * sum_w[woc0 + 3u64]
+        let ob0 = (out_oc_start + ocl) * spatial + pix0
+        let ob1 = ob0 + spatial
+        let ob2 = ob1 + spatial
+        let ob3 = ob2 + spatial
+        let t: u64 = 0u64
+        while t + 2u64 <= tile_n {
+            let c0 = t * k_pad
+            let c1 = c0 + k_pad
+            let cs0 = col_sum_c[t]; let cs1 = col_sum_c[t + 1u64]
+            let (r00, r10, r01, r11, r02, r12, r03, r13) = conv_dot4x2_u8_i8_simd(
+                col_tile[c0 .. c0 + k_pad],
+                col_tile[c1 .. c1 + k_pad],
+                w0, w1, w2, w3,
+                k_pad,
+            )
+            ov[ob0 + t] = r00 - wz0 * cs0 - xs0; ov[ob0 + t + 1u64] = r10 - wz0 * cs1 - xs0
+            ov[ob1 + t] = r01 - wz1 * cs0 - xs1; ov[ob1 + t + 1u64] = r11 - wz1 * cs1 - xs1
+            ov[ob2 + t] = r02 - wz2 * cs0 - xs2; ov[ob2 + t + 1u64] = r12 - wz2 * cs1 - xs2
+            ov[ob3 + t] = r03 - wz3 * cs0 - xs3; ov[ob3 + t + 1u64] = r13 - wz3 * cs1 - xs3
+            t += 2u64
+        }
+        while t < tile_n {
+            let c0 = t * k_pad
+            let cs0 = col_sum_c[t]
+            let (r0, r1, r2, r3) = conv_dot4w_u8_i8_simd(col_tile[c0 .. c0 + k_pad], w0, w1, w2, w3, k_pad)
+            ov[ob0 + t] = r0 - wz0 * cs0 - xs0
+            ov[ob1 + t] = r1 - wz1 * cs0 - xs1
+            ov[ob2 + t] = r2 - wz2 * cs0 - xs2
+            ov[ob3 + t] = r3 - wz3 * cs0 - xs3
+            t += 1u64
+        }
+        ocl += 4u64
+    }
+    while ocl < oc_count {
+        let woc = oc_w_base + ocl
+        let w_row = w_pack[woc * k_pad .. (woc + 1u64) * k_pad]
+        let wz = wzp_adj[woc]
+        let xs = xzp * sum_w[woc]
+        let ob = (out_oc_start + ocl) * spatial + pix0
+        let t: u64 = 0u64
+        while t + 4u64 <= tile_n {
+            let c0 = t * k_pad; let c1 = c0 + k_pad; let c2 = c1 + k_pad; let c3 = c2 + k_pad
+            let (r0, r1, r2, r3) = conv_dot4_u8_i8_simd(
+                col_tile[c0 .. c0 + k_pad],
+                col_tile[c1 .. c1 + k_pad],
+                col_tile[c2 .. c2 + k_pad],
+                col_tile[c3 .. c3 + k_pad],
+                w_row, k_pad,
+            )
+            ov[ob + t] = r0 - wz * col_sum_c[t] - xs
+            ov[ob + t + 1u64] = r1 - wz * col_sum_c[t + 1u64] - xs
+            ov[ob + t + 2u64] = r2 - wz * col_sum_c[t + 2u64] - xs
+            ov[ob + t + 3u64] = r3 - wz * col_sum_c[t + 3u64] - xs
+            t += 4u64
+        }
+        while t < tile_n {
+            let c0 = t * k_pad
+            ov[ob + t] = conv_dot_u8_i8_simd(col_tile[c0 .. c0 + k_pad], w_row, k_pad) - wz * col_sum_c[t] - xs
+            t += 1u64
+        }
+        ocl += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn conv_i8_i8_tile_gemm(
+    col_tile: [i8],
+    col_sum_c: [i32],
+    w_pack: [i8],
+    sum_w: [i32],
+    wzp_adj: [i32],
+    xzp: i32,
+    k_pad: u64,
+    tile_n: u64,
+    spatial: u64,
+    pix0: u64,
+    out_oc_start: u64,
+    oc_w_base: u64,
+    oc_count: u64,
+    mut ov: [i32],
+) {
+    let ocl: u64 = 0u64
+    while ocl + 4u64 <= oc_count {
+        let woc0 = oc_w_base + ocl
+        let w0 = w_pack[woc0 * k_pad .. (woc0 + 1u64) * k_pad]
+        let w1 = w_pack[(woc0 + 1u64) * k_pad .. (woc0 + 2u64) * k_pad]
+        let w2 = w_pack[(woc0 + 2u64) * k_pad .. (woc0 + 3u64) * k_pad]
+        let w3 = w_pack[(woc0 + 3u64) * k_pad .. (woc0 + 4u64) * k_pad]
+        let wz0 = wzp_adj[woc0]; let wz1 = wzp_adj[woc0 + 1u64]
+        let wz2 = wzp_adj[woc0 + 2u64]; let wz3 = wzp_adj[woc0 + 3u64]
+        let xs0 = xzp * sum_w[woc0]; let xs1 = xzp * sum_w[woc0 + 1u64]
+        let xs2 = xzp * sum_w[woc0 + 2u64]; let xs3 = xzp * sum_w[woc0 + 3u64]
+        let ob0 = (out_oc_start + ocl) * spatial + pix0
+        let ob1 = ob0 + spatial
+        let ob2 = ob1 + spatial
+        let ob3 = ob2 + spatial
+        let t: u64 = 0u64
+        while t + 2u64 <= tile_n {
+            let c0 = t * k_pad
+            let c1 = c0 + k_pad
+            let cs0 = col_sum_c[t]; let cs1 = col_sum_c[t + 1u64]
+            let (r00, r10, r01, r11, r02, r12, r03, r13) = conv_dot4x2_i8_i8_simd(
+                col_tile[c0 .. c0 + k_pad],
+                col_tile[c1 .. c1 + k_pad],
+                w0, w1, w2, w3,
+                k_pad,
+            )
+            ov[ob0 + t] = r00 - wz0 * cs0 - xs0; ov[ob0 + t + 1u64] = r10 - wz0 * cs1 - xs0
+            ov[ob1 + t] = r01 - wz1 * cs0 - xs1; ov[ob1 + t + 1u64] = r11 - wz1 * cs1 - xs1
+            ov[ob2 + t] = r02 - wz2 * cs0 - xs2; ov[ob2 + t + 1u64] = r12 - wz2 * cs1 - xs2
+            ov[ob3 + t] = r03 - wz3 * cs0 - xs3; ov[ob3 + t + 1u64] = r13 - wz3 * cs1 - xs3
+            t += 2u64
+        }
+        while t < tile_n {
+            let c0 = t * k_pad
+            let cs0 = col_sum_c[t]
+            let r0 = conv_dot_i8_i8_simd(col_tile[c0 .. c0 + k_pad], w0, k_pad)
+            let r1 = conv_dot_i8_i8_simd(col_tile[c0 .. c0 + k_pad], w1, k_pad)
+            let r2 = conv_dot_i8_i8_simd(col_tile[c0 .. c0 + k_pad], w2, k_pad)
+            let r3 = conv_dot_i8_i8_simd(col_tile[c0 .. c0 + k_pad], w3, k_pad)
+            ov[ob0 + t] = r0 - wz0 * cs0 - xs0
+            ov[ob1 + t] = r1 - wz1 * cs0 - xs1
+            ov[ob2 + t] = r2 - wz2 * cs0 - xs2
+            ov[ob3 + t] = r3 - wz3 * cs0 - xs3
+            t += 1u64
+        }
+        ocl += 4u64
+    }
+    while ocl < oc_count {
+        let woc = oc_w_base + ocl
+        let w_row = w_pack[woc * k_pad .. (woc + 1u64) * k_pad]
+        let wz = wzp_adj[woc]
+        let xs = xzp * sum_w[woc]
+        let ob = (out_oc_start + ocl) * spatial + pix0
+        let t: u64 = 0u64
+        while t + 4u64 <= tile_n {
+            let c0 = t * k_pad; let c1 = c0 + k_pad; let c2 = c1 + k_pad; let c3 = c2 + k_pad
+            let (r0, r1, r2, r3) = conv_dot4_i8_i8_simd(
+                col_tile[c0 .. c0 + k_pad],
+                col_tile[c1 .. c1 + k_pad],
+                col_tile[c2 .. c2 + k_pad],
+                col_tile[c3 .. c3 + k_pad],
+                w_row, k_pad,
+            )
+            ov[ob + t] = r0 - wz * col_sum_c[t] - xs
+            ov[ob + t + 1u64] = r1 - wz * col_sum_c[t + 1u64] - xs
+            ov[ob + t + 2u64] = r2 - wz * col_sum_c[t + 2u64] - xs
+            ov[ob + t + 3u64] = r3 - wz * col_sum_c[t + 3u64] - xs
+            t += 4u64
+        }
+        while t < tile_n {
+            let c0 = t * k_pad
+            ov[ob + t] = conv_dot_i8_i8_simd(col_tile[c0 .. c0 + k_pad], w_row, k_pad) - wz * col_sum_c[t] - xs
+            t += 1u64
+        }
+        ocl += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn conv_i8_accum_u8_range(
+    xv: [u8], w_pack: [i8], sum_w: [i32], wzp_adj: [i32],
+    n: u64, cin: u64, h: u64, w: u64,
+    cout: u64, cin_g: u64, kh: u64, kw: u64,
+    oh: u64, ow: u64, p_top: i64, p_left: i64,
+    sh: u64, sw: u64, dh: u64, dw: u64,
+    groups_count: u64, xzp: i32,
+    oc_begin: u64, oc_end: u64,
+    mut ov: [i32],
+) {
+    let cout_g = cout / groups_count
+    let k_flat = cin_g * kh * kw
+    let k_pad = (k_flat + 31u64) & ~31u64
+    let spatial = oh * ow
+    let tile_pix: u64 = if k_pad >= 1024u64 { 16u64 } else { 32u64 }
+    let fast_1d = h == 1u64 && kh == 1u64 && p_top == 0i64
+    let xzp_pad = xzp.to_u8()
+    let k_xzp = k_flat.to_i32() * xzp
+    provide { std.mem.Arena } {
+        let col_tile = std.slice.new<u8>(tile_pix * k_pad, 0u8)
+        let col_sum_c = std.slice.new<i32>(tile_pix, 0i32)
+        for ni in 0..n {
+            let oc_cur = oc_begin
+            while oc_cur < oc_end {
+                let g = oc_cur / cout_g
+                let g_end = (g + 1u64) * cout_g
+                let seg_end = std.num.min(oc_end, g_end)
+                let seg_cnt = seg_end - oc_cur
+                let ic_base = g * cin_g
+                let pix0: u64 = 0u64
+                while pix0 < spatial {
+                    let tile_n = std.num.min(tile_pix, spatial - pix0)
+                    if fast_1d {
+                        let w_i64 = w.to_i64()
+                        let dw_i64 = dw.to_i64()
+                        let kw_span = (kw - 1u64).to_i64() * dw_i64
+                        for t in 0..tile_n {
+                            let start = (pix0 + t).to_i64() * sw.to_i64() - p_left
+                            let col_off = t * k_pad
+                            let p: u64 = 0u64
+                            let csum: i32 = 0i32
+                            if start >= 0i64 && start + kw_span < w_i64 {
+                                let xi = start.to_u64()
+                                for icg in 0..cin_g {
+                                    let x_row = (ni * cin + ic_base + icg) * w + xi
+                                    if dw == 1u64 {
+                                        for kx in 0..kw {
+                                            let vb = xv[x_row + kx]
+                                            col_tile[col_off + p] = vb
+                                            csum += vb.to_i32()
+                                            p += 1u64
+                                        }
+                                    } else {
+                                        for kx in 0..kw {
+                                            let vb = xv[x_row + kx * dw]
+                                            col_tile[col_off + p] = vb
+                                            csum += vb.to_i32()
+                                            p += 1u64
+                                        }
+                                    }
+                                }
+                            } else {
+                                for icg in 0..cin_g {
+                                    let x_row = (ni * cin + ic_base + icg) * w
+                                    for kx in 0..kw {
+                                        let ix = start + kx.to_i64() * dw_i64
+                                        let vb = if ix < 0i64 || ix >= w_i64 { xzp_pad } else { xv[x_row + ix.to_u64()] }
+                                        col_tile[col_off + p] = vb
+                                        csum += vb.to_i32()
+                                        p += 1u64
+                                    }
+                                }
+                            }
+                            col_sum_c[t] = csum - k_xzp
+                        }
+                    } else {
+                        for t in 0..tile_n {
+                            let pix = pix0 + t
+                            let oy = pix / ow
+                            let ox = pix - oy * ow
+                            let col_off = t * k_pad
+                            let p: u64 = 0u64
+                            let csum: i32 = 0i32
+                            for icg in 0..cin_g {
+                                let x_ch = (ni * cin + ic_base + icg) * h
+                                for ky in 0..kh {
+                                    let iy = oy.to_i64() * sh.to_i64() + ky.to_i64() * dh.to_i64() - p_top
+                                    if iy < 0i64 || iy >= h.to_i64() {
+                                        for _ in 0..kw { col_tile[col_off + p] = xzp_pad; p += 1u64 }
+                                        csum += kw.to_i32() * xzp
+                                        continue
+                                    }
+                                    let x_row = (x_ch + iy.to_u64()) * w
+                                    for kx in 0..kw {
+                                        let ix = ox.to_i64() * sw.to_i64() + kx.to_i64() * dw.to_i64() - p_left
+                                        let vb = if ix < 0i64 || ix >= w.to_i64() { xzp_pad } else { xv[x_row + ix.to_u64()] }
+                                        col_tile[col_off + p] = vb
+                                        csum += vb.to_i32()
+                                        p += 1u64
+                                    }
+                                }
+                            }
+                            col_sum_c[t] = csum - k_xzp
+                        }
+                    }
+                    conv_u8_i8_tile_gemm(col_tile, col_sum_c, w_pack, sum_w, wzp_adj, xzp, k_pad, tile_n, spatial, pix0, ni * cout + (oc_cur - oc_begin), oc_cur, seg_cnt, mut ov)
+                    pix0 += tile_n
+                }
+                oc_cur = seg_end
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn conv_i8_accum_i8_range(
+    xv: [i8], w_pack: [i8], sum_w: [i32], wzp_adj: [i32],
+    n: u64, cin: u64, h: u64, w: u64,
+    cout: u64, cin_g: u64, kh: u64, kw: u64,
+    oh: u64, ow: u64, p_top: i64, p_left: i64,
+    sh: u64, sw: u64, dh: u64, dw: u64,
+    groups_count: u64, xzp: i32,
+    oc_begin: u64, oc_end: u64,
+    mut ov: [i32],
+) {
+    let cout_g = cout / groups_count
+    let k_flat = cin_g * kh * kw
+    let k_pad = (k_flat + 31u64) & ~31u64
+    let spatial = oh * ow
+    let tile_pix: u64 = if k_pad >= 1024u64 { 16u64 } else { 32u64 }
+    let fast_1d = h == 1u64 && kh == 1u64 && p_top == 0i64
+    let xzp_pad = xzp.to_i8()
+    let k_xzp = k_flat.to_i32() * xzp
+    provide { std.mem.Arena } {
+        let col_tile = std.slice.new<i8>(tile_pix * k_pad, 0i8)
+        let col_sum_c = std.slice.new<i32>(tile_pix, 0i32)
+        for ni in 0..n {
+            let oc_cur = oc_begin
+            while oc_cur < oc_end {
+                let g = oc_cur / cout_g
+                let g_end = (g + 1u64) * cout_g
+                let seg_end = std.num.min(oc_end, g_end)
+                let seg_cnt = seg_end - oc_cur
+                let ic_base = g * cin_g
+                let pix0: u64 = 0u64
+                while pix0 < spatial {
+                    let tile_n = std.num.min(tile_pix, spatial - pix0)
+                    if fast_1d {
+                        let w_i64 = w.to_i64()
+                        let dw_i64 = dw.to_i64()
+                        let kw_span = (kw - 1u64).to_i64() * dw_i64
+                        for t in 0..tile_n {
+                            let start = (pix0 + t).to_i64() * sw.to_i64() - p_left
+                            let col_off = t * k_pad
+                            let p: u64 = 0u64
+                            let csum: i32 = 0i32
+                            if start >= 0i64 && start + kw_span < w_i64 {
+                                let xi = start.to_u64()
+                                for icg in 0..cin_g {
+                                    let x_row = (ni * cin + ic_base + icg) * w + xi
+                                    if dw == 1u64 {
+                                        for kx in 0..kw {
+                                            let vb = xv[x_row + kx]
+                                            col_tile[col_off + p] = vb
+                                            csum += vb.to_i32()
+                                            p += 1u64
+                                        }
+                                    } else {
+                                        for kx in 0..kw {
+                                            let vb = xv[x_row + kx * dw]
+                                            col_tile[col_off + p] = vb
+                                            csum += vb.to_i32()
+                                            p += 1u64
+                                        }
+                                    }
+                                }
+                            } else {
+                                for icg in 0..cin_g {
+                                    let x_row = (ni * cin + ic_base + icg) * w
+                                    for kx in 0..kw {
+                                        let ix = start + kx.to_i64() * dw_i64
+                                        let vb = if ix < 0i64 || ix >= w_i64 { xzp_pad } else { xv[x_row + ix.to_u64()] }
+                                        col_tile[col_off + p] = vb
+                                        csum += vb.to_i32()
+                                        p += 1u64
+                                    }
+                                }
+                            }
+                            col_sum_c[t] = csum - k_xzp
+                        }
+                    } else {
+                        for t in 0..tile_n {
+                            let pix = pix0 + t
+                            let oy = pix / ow
+                            let ox = pix - oy * ow
+                            let col_off = t * k_pad
+                            let p: u64 = 0u64
+                            let csum: i32 = 0i32
+                            for icg in 0..cin_g {
+                                let x_ch = (ni * cin + ic_base + icg) * h
+                                for ky in 0..kh {
+                                    let iy = oy.to_i64() * sh.to_i64() + ky.to_i64() * dh.to_i64() - p_top
+                                    if iy < 0i64 || iy >= h.to_i64() {
+                                        for _ in 0..kw { col_tile[col_off + p] = xzp_pad; p += 1u64 }
+                                        csum += kw.to_i32() * xzp
+                                        continue
+                                    }
+                                    let x_row = (x_ch + iy.to_u64()) * w
+                                    for kx in 0..kw {
+                                        let ix = ox.to_i64() * sw.to_i64() + kx.to_i64() * dw.to_i64() - p_left
+                                        let vb = if ix < 0i64 || ix >= w.to_i64() { xzp_pad } else { xv[x_row + ix.to_u64()] }
+                                        col_tile[col_off + p] = vb
+                                        csum += vb.to_i32()
+                                        p += 1u64
+                                    }
+                                }
+                            }
+                            col_sum_c[t] = csum - k_xzp
+                        }
+                    }
+                    conv_i8_i8_tile_gemm(col_tile, col_sum_c, w_pack, sum_w, wzp_adj, xzp, k_pad, tile_n, spatial, pix0, ni * cout + (oc_cur - oc_begin), oc_cur, seg_cnt, mut ov)
+                    pix0 += tile_n
+                }
+                oc_cur = seg_end
+            }
+        }
+    }
+}
+
+/// Wrapper backend that dispatches f32 matmul through `std.tasks` parallel row
+/// tiling while forwarding every other operation to the inner backend.
+pub layer Compute.Parallel: Compute needs { std.tasks.Tasks, Compute } {
+    fn matmul(a: bonnx_core.Tensor, b: bonnx_core.Tensor) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+        matmul_f32_parallel(a, b)?
+    }
+    fn matmul_scaled(a: bonnx_core.Tensor, b: bonnx_core.Tensor, scale: f32) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+        matmul_f32_scaled_parallel(a, b, scale)?
+    }
+    fn matmul_i8_packed(
+        a: bonnx_core.Tensor,
+        b: bonnx_core.Tensor,
+        a_zero_point: Option<view bonnx_core.Tensor>,
+        b_zero_point: Option<view bonnx_core.Tensor>,
+        packed: PackedI8,
+    ) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+        matmul_integer_packed_parallel(a, b, a_zero_point, b_zero_point, packed)?
+    }
+    fn matmul_i8_fused_f32(
+        a: bonnx_core.Tensor,
+        azp: i32,
+        a_scale: f32,
+        w_scale: [f32],
+        bzp: [i32],
+        bias: [f32],
+        has_bias: bool,
+        packed: PackedI8,
+    ) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+        matmul_integer_fused_f32(a, azp, a_scale, w_scale, bzp, bias, has_bias, packed)?
+    }
+    fn matmul_i8_fused_f32_into(
+        a: bonnx_core.Tensor,
+        azp: i32,
+        a_scale: f32,
+        w_scale: [f32],
+        bzp: [i32],
+        bias: [f32],
+        has_bias: bool,
+        packed: PackedI8,
+        move buf: Vec<f32>,
+    ) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+        matmul_integer_fused_f32_into(a, azp, a_scale, w_scale, bzp, bias, has_bias, packed, move buf)?
+    }
+    fn matmul_i8_fused_group(
+        a: bonnx_core.Tensor,
+        azp: i32,
+        a_scale: f32,
+        fused_ops: [Option<SlotFusedOp>],
+        idxs: [u64],
+        packed_vec: [PackedI8],
+        mut outs: [Option<bonnx_core.Tensor>],
+    ) fails { Error, bonnx_core.Error } {
+        let count = idxs.len()
+        let width = std.tasks.Tasks.width()
+        let rows: u64 = 1u64
+        let ar = a.rank()
+        let ad = a.shape.dims()
+        if ar > 0u64 {
+            for d in 0..ar - 1u64 { rows *= ad[d] }
+        }
+        let k = if ar > 0u64 { ad[ar - 1u64] } else { 0u64 }
+        let sample_n = if count > 0u64 && fused_ops[idxs[0]] is .Some(.QuantLinear { packed_idx, .. }) { packed_vec[packed_idx].n } else { 0u64 }
+        let total_work = rows * k * sample_n * count
+        if width > 1u64 && count >= 2u64 && total_work >= 3_000_000u64 && a.u8_view() is .Some(av) {
+            let all_ok = true
+            for b in 0..count {
+                if fused_ops[idxs[b]] is .Some(.QuantLinear { packed_idx, .. }) {
+                    if packed_vec[packed_idx].k != k { all_ok = false }
+                } else {
+                    all_ok = false
+                }
+            }
+            if all_ok {
+                let out_dims: Vec<u64> = Vec.with_capacity(ar)
+                for d in 0..ar - 1u64 { out_dims.push(ad[d]) }
+                out_dims.push(0u64)
+                // Widen the shared activation matrix u8 -> i16 and compute row
+                // sums ONCE across Q/K/V instead of 3x redundantly.
+                let k16 = k & ~15u64
+                let has_tail = k16 < k
+                let kz = k.to_i32() * azp
+                provide { std.mem.Arena } {
+                    let xbuf_all = std.slice.new<i16>(rows * k16, 0i16)
+                    let sa_all = std.slice.new<i32>(rows, 0i32)
+                    for r in 0..rows {
+                        sa_all[r] = widen_row_u8_to_i16(av, r * k, k, k16, has_tail, kz, mut xbuf_all[r * k16 .. (r + 1u64) * k16])
+                    }
+                    std.tasks.par_for_chunks_mut<Option<bonnx_core.Tensor>>(mut outs, 1u64, { b: u64, mut part: [Option<bonnx_core.Tensor>] => {
+                        if b < count && fused_ops[idxs[b]] is .Some(.QuantLinear { packed_idx, w_scale, bzp, bias, has_bias, .. }) {
+                            let packed = packed_vec[packed_idx]
+                            let n = packed.n
+                            let need = rows * n
+                            let buf: Vec<f32> = match std.mem.take(mut part[0]) {
+                                .Some(t) => match move t.storage {
+                                    .F32 { data } => if data.len() == need { data } else { Vec.filled(need, 0.0f32) },
+                                    _ => Vec.filled(need, 0.0f32),
+                                },
+                                .None => Vec.filled(need, 0.0f32),
+                            }
+                            packed_u8_fused_rows_prewidened(av, xbuf_all, sa_all, rows, k, k16, has_tail, packed.data.view_of(), packed.sum_b.view_of(), bzp.view_of(), bzp.len() == n, azp, a_scale, w_scale.view_of(), bias.view_of(), has_bias, n, mut buf.view_of_mut())
+                            let od = out_dims.clone()
+                            od[ar - 1u64] = n
+                            part[0] = Option.Some(bonnx_core.Tensor { shape: bonnx_core.Shape.new(od), storage: .F32 { data: buf } })
+                        }
+                    } })
+                }
+                return
+            }
+        }
+        for b in 0..count {
+            if fused_ops[idxs[b]] is .Some(.QuantLinear { packed_idx, w_scale, bzp, bias, has_bias, .. }) {
+                let buf: Vec<f32> = match std.mem.take(mut outs[b]) {
+                    .Some(t) => match move t.storage { .F32 { data } => data, _ => Vec.new<f32>() },
+                    .None => Vec.new<f32>(),
+                }
+                let res = matmul_integer_fused_f32_serial_into(a, azp, a_scale, w_scale.view_of(), bzp.view_of(), bias.view_of(), has_bias, packed_vec[packed_idx], move buf)?
+                outs[b] = Option.Some(move res)
+            }
+        }
+    }
+    fn softmax_axis(a: bonnx_core.Tensor, axis: i64, flatten_tail: bool) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+        softmax_axis_f32_parallel(a, axis, flatten_tail)?
+    }
+    fn softmax_axis_inplace(move a: bonnx_core.Tensor, axis: i64, flatten_tail: bool) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+        softmax_axis_f32_parallel_inplace(move a, axis, flatten_tail)?
+    }
+    fn gelu_into(a: bonnx_core.Tensor, move buf: Vec<f32>) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+        gelu_f32_fast_parallel_into(a, move buf)?
+    }
+    fn worker_width() -> u64 { std.tasks.Tasks.width() }
+    fn conv_i8_accum_u8(
+        xv: [u8], w_pack: [i8], sum_w: [i32], wzp_adj: [i32],
+        n: u64, cin: u64, h: u64, w: u64,
+        cout: u64, cin_g: u64, kh: u64, kw: u64,
+        oh: u64, ow: u64, p_top: i64, p_left: i64,
+        sh: u64, sw: u64, dh: u64, dw: u64,
+        groups_count: u64, xzp: i32, mut ov: [i32],
+    ) {
+        let width = std.tasks.Tasks.width()
+        let spatial = oh * ow
+        let work = n * cout * spatial * cin_g * kh * kw
+        if width <= 1u64 || n != 1u64 || cout < width * 4u64 || work < 1_000_000u64 {
+            conv_i8_accum_u8_range(xv, w_pack, sum_w, wzp_adj, n, cin, h, w, cout, cin_g, kh, kw, oh, ow, p_top, p_left, sh, sw, dh, dw, groups_count, xzp, 0u64, cout, mut ov)
+            return
+        }
+        let oc_per = ((cout + width - 1u64) / width + 3u64) & ~3u64
+        let chunk_len = oc_per * spatial
+        std.tasks.par_for_chunks_mut<i32>(mut ov, chunk_len, { chunk_idx: u64, mut part: [i32] => {
+            let oc0 = chunk_idx * oc_per
+            if oc0 < cout {
+                let oc1 = std.num.min(cout, oc0 + oc_per)
+                conv_i8_accum_u8_range(xv, w_pack, sum_w, wzp_adj, 1u64, cin, h, w, cout, cin_g, kh, kw, oh, ow, p_top, p_left, sh, sw, dh, dw, groups_count, xzp, oc0, oc1, mut part)
+            }
+        } })
+    }
+    fn conv_i8_accum_i8(
+        xv: [i8], w_pack: [i8], sum_w: [i32], wzp_adj: [i32],
+        n: u64, cin: u64, h: u64, w: u64,
+        cout: u64, cin_g: u64, kh: u64, kw: u64,
+        oh: u64, ow: u64, p_top: i64, p_left: i64,
+        sh: u64, sw: u64, dh: u64, dw: u64,
+        groups_count: u64, xzp: i32, mut ov: [i32],
+    ) {
+        let width = std.tasks.Tasks.width()
+        let spatial = oh * ow
+        let work = n * cout * spatial * cin_g * kh * kw
+        if width <= 1u64 || n != 1u64 || cout < width * 4u64 || work < 1_000_000u64 {
+            conv_i8_accum_i8_range(xv, w_pack, sum_w, wzp_adj, n, cin, h, w, cout, cin_g, kh, kw, oh, ow, p_top, p_left, sh, sw, dh, dw, groups_count, xzp, 0u64, cout, mut ov)
+            return
+        }
+        let oc_per = ((cout + width - 1u64) / width + 3u64) & ~3u64
+        let chunk_len = oc_per * spatial
+        std.tasks.par_for_chunks_mut<i32>(mut ov, chunk_len, { chunk_idx: u64, mut part: [i32] => {
+            let oc0 = chunk_idx * oc_per
+            if oc0 < cout {
+                let oc1 = std.num.min(cout, oc0 + oc_per)
+                conv_i8_accum_i8_range(xv, w_pack, sum_w, wzp_adj, 1u64, cin, h, w, cout, cin_g, kh, kw, oh, ow, p_top, p_left, sh, sw, dh, dw, groups_count, xzp, oc0, oc1, mut part)
+            }
+        } })
+    }
+    ..
+}

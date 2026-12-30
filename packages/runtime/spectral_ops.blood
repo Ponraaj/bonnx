@@ -1,0 +1,326 @@
+namespace bonnx_runtime
+
+@inline
+priv fn scalar_to_f64(t: bonnx_core.Tensor) -> f64 fails { bonnx_engine.Error } {
+    if t.numel() != 1u64 { fail bonnx_engine.Error.InvalidNode { what: "expected scalar tensor" } }
+    match t.dtype() {
+        .F32 => (t.f32_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f32 view" })[0].to_f64(),
+        .F64 => (t.f64_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f64 view" })[0],
+        .I64 => (t.i64_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing i64 view" })[0].to_f64(),
+        .I32 => (t.i32_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing i32 view" })[0].to_f64(),
+        _ => fail bonnx_engine.Error.UnsupportedDType { dtype: t.dtype().to_onnx() },
+    }
+}
+
+pub fn window_tensor(
+    size_t: bonnx_core.Tensor,
+    kind: str,
+    periodic: bool,
+    output_dtype: bonnx_core.DType,
+    alpha: f32,
+    beta: f32,
+) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    let size_i = bonnx_engine.scalar_i64(size_t)? ?? fail bonnx_engine.Error.InvalidNode { what: "window size must be scalar integer" }
+    if size_i < 0i64 { fail bonnx_engine.Error.InvalidNode { what: "window size must be non-negative" } }
+    let size = size_i.to_u64()
+    let denom: f64 = if periodic { size.to_f64() } else if size > 0u64 { (size - 1u64).to_f64() } else { 0.0f64 }
+    let pi = 3.14159265358979323846f64
+    let out: Vec<f64> = Vec.with_capacity(size)
+    for n in 0..size {
+        let x = n.to_f64()
+        let val: f64 = if kind == "Hann" {
+            let a = if denom == 0.0f64 { 0.0f64 } else { std.f64.sin(pi * x / denom) }
+            a * a
+        } else if kind == "Blackman" {
+            if denom == 0.0f64 { 0.42f64 - 0.5f64 + 0.08f64 } else {
+                0.42f64 - 0.5f64 * std.f64.cos(2.0f64 * pi * x / denom) + 0.08f64 * std.f64.cos(4.0f64 * pi * x / denom)
+            }
+        } else if kind == "Hamming" {
+            if denom == 0.0f64 { alpha.to_f64() } else { alpha.to_f64() - beta.to_f64() * std.f64.cos(2.0f64 * pi * x / denom) }
+        } else { fail bonnx_engine.Error.InvalidNode { what: "unknown window kind" } }
+        out.push(val)
+    }
+    let shape = bonnx_core.Shape.of_1(size)
+    if output_dtype == bonnx_core.DType.F32 {
+        let data: Vec<f32> = Vec.with_capacity(size)
+        for v in out { data.push(v.to_f32()) }
+        return bonnx_core.Tensor.f32(shape, data)?
+    }
+    if output_dtype == bonnx_core.DType.F64 {
+        return bonnx_core.Tensor.f64(shape, out)?
+    }
+    if output_dtype == bonnx_core.DType.I64 {
+        let data: Vec<i64> = Vec.with_capacity(size)
+        for v in out { data.push(v.to_i64()) }
+        return bonnx_core.Tensor.i64(shape, data)?
+    }
+    if output_dtype == bonnx_core.DType.I32 {
+        let data: Vec<i32> = Vec.with_capacity(size)
+        for v in out { data.push(v.to_i32()) }
+        return bonnx_core.Tensor.i32(shape, data)?
+    }
+    fail bonnx_engine.Error.UnsupportedDType { dtype: output_dtype.to_onnx() }
+}
+
+// ---------------------------------------------------------------------------
+// DFT
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn dft_read_complex(x: bonnx_core.Tensor, is_f32: bool, idx: u64, last: u64) -> (f64, f64) fails { bonnx_engine.Error } {
+    if is_f32 {
+        let v = x.f32_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f32 view" }
+        if last == 1u64 { return (v[idx].to_f64(), 0.0f64) }
+        return (v[idx].to_f64(), v[idx + 1u64].to_f64())
+    }
+    let v = x.f64_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f64 view" }
+    if last == 1u64 { return (v[idx], 0.0f64) }
+    (v[idx], v[idx + 1u64])
+}
+
+pub fn dft_tensor(
+    x: bonnx_core.Tensor,
+    dft_length_opt: Option<i64>,
+    axis_opt: Option<i64>,
+    inverse: bool,
+    onesided: bool,
+    default_axis: i64,
+) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    let dims = x.shape.dims()
+    let rank = dims.len()
+    if rank < 2u64 { fail bonnx_engine.Error.InvalidNode { what: "DFT input needs rank >= 2" } }
+    let last = dims[rank - 1u64]
+    if last != 1u64 && last != 2u64 { fail bonnx_engine.Error.InvalidNode { what: "DFT last dimension must be 1 or 2" } }
+    let sdims: Vec<u64> = Vec.with_capacity(rank - 1u64)
+    for i in 0..rank - 1u64 { sdims.push(dims[i]) }
+    let axis_i = axis_opt ?? default_axis
+    let ax = x.shape.axis(axis_i) ?? fail bonnx_engine.Error.InvalidNode { what: "DFT axis out of range" }
+    if ax >= rank - 1u64 { fail bonnx_engine.Error.InvalidNode { what: "DFT axis points at complex dimension" } }
+    let in_len = sdims[ax]
+    let n: u64 = if dft_length_opt is .Some(v) {
+        if v <= 0i64 { fail bonnx_engine.Error.InvalidNode { what: "DFT dft_length must be positive" } }
+        v.to_u64()
+    } else if inverse && onesided {
+        2u64 * (in_len - 1u64)
+    } else { in_len }
+    if n == 0u64 { fail bonnx_engine.Error.InvalidNode { what: "DFT length is zero" } }
+    let out_len: u64 = if onesided && !inverse { n / 2u64 + 1u64 } else { n }
+    let out_comp: u64 = if inverse && onesided { 1u64 } else { 2u64 }
+    let outer = bonnx_engine.product_dims(sdims.view_of(), 0u64, ax)
+    let inner = bonnx_engine.product_dims(sdims.view_of(), ax + 1u64, sdims.len())
+    let out_dims_tmp: Vec<u64> = sdims.clone()
+    out_dims_tmp[ax] = out_len
+    out_dims_tmp.push(out_comp)
+    let out_shape = bonnx_core.Shape.new(out_dims_tmp)
+    if x.dtype() != bonnx_core.DType.F32 && x.dtype() != bonnx_core.DType.F64 {
+        fail bonnx_engine.Error.UnsupportedDType { dtype: x.dtype().to_onnx() }
+    }
+    let is_f32 = x.dtype() == bonnx_core.DType.F32
+    let pi = 3.14159265358979323846f64
+    let out_f64: Vec<f64> = Vec.with_capacity(out_shape.numel() ?? 0u64)
+    for o in 0..outer {
+        for j in 0..inner {
+            if !inverse {
+                for k in 0..out_len {
+                    let re = 0.0f64
+                    let im = 0.0f64
+                    for t in 0..n {
+                        let (sr, si): (f64, f64) = if t < in_len {
+                            let idx = ((o * in_len + t) * inner + j) * last
+                            dft_read_complex(x, is_f32, idx, last)?
+                        } else { (0.0f64, 0.0f64) }
+                        let ang = -2.0f64 * pi * (k.to_f64() * t.to_f64() / n.to_f64())
+                        let c = std.f64.cos(ang)
+                        let s = std.f64.sin(ang)
+                        re += sr * c - si * s
+                        im += sr * s + si * c
+                    }
+                    out_f64.push(re)
+                    out_f64.push(im)
+                }
+            } else if onesided {
+                for t in 0..n {
+                    let re = 0.0f64
+                    for k in 0..n {
+                        let (xr, xi): (f64, f64) = if k < in_len {
+                            let src_idx = ((o * in_len + k) * inner + j) * last
+                            dft_read_complex(x, is_f32, src_idx, last)?
+                        } else {
+                            let mirror = n - k
+                            let src_idx = ((o * in_len + mirror) * inner + j) * last
+                            let (mr, mi) = dft_read_complex(x, is_f32, src_idx, last)?
+                            (mr, -mi)
+                        }
+                        let ang = 2.0f64 * pi * (k.to_f64() * t.to_f64() / n.to_f64())
+                        let c = std.f64.cos(ang)
+                        let s = std.f64.sin(ang)
+                        re += xr * c - xi * s
+                    }
+                    out_f64.push(re / n.to_f64())
+                }
+            } else {
+                for t in 0..n {
+                    let re = 0.0f64
+                    let im = 0.0f64
+                    for k in 0..n {
+                        let src_idx = ((o * in_len + k) * inner + j) * last
+                        let (sr, si): (f64, f64) = dft_read_complex(x, is_f32, src_idx, last)?
+                        let ang = 2.0f64 * pi * (k.to_f64() * t.to_f64() / n.to_f64())
+                        let c = std.f64.cos(ang)
+                        let s = std.f64.sin(ang)
+                        re += sr * c - si * s
+                        im += sr * s + si * c
+                    }
+                    out_f64.push(re / n.to_f64())
+                    out_f64.push(im / n.to_f64())
+                }
+            }
+        }
+    }
+    if is_f32 {
+        let out_f: Vec<f32> = Vec.with_capacity(out_f64.len())
+        for v in out_f64 { out_f.push(v.to_f32()) }
+        return bonnx_core.Tensor.f32(out_shape, out_f)?
+    }
+    bonnx_core.Tensor.f64(out_shape, out_f64)?
+}
+
+// ---------------------------------------------------------------------------
+// STFT
+// ---------------------------------------------------------------------------
+
+pub fn stft_tensor(
+    signal: bonnx_core.Tensor,
+    frame_step_i: i64,
+    window_opt: Option<view bonnx_core.Tensor>,
+    frame_length_opt: Option<i64>,
+    onesided: bool,
+) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    if signal.dtype() != bonnx_core.DType.F32 {
+        fail bonnx_engine.Error.UnsupportedDType { dtype: signal.dtype().to_onnx() }
+    }
+    let sd = signal.shape.dims()
+    let chan: u64 = if sd.len() == 2u64 {
+        1u64
+    } else if sd.len() == 3u64 && (sd[2] == 1u64 || sd[2] == 2u64) {
+        sd[2]
+    } else {
+        fail bonnx_engine.Error.InvalidNode { what: "STFT expects signal shape [batch, length] or [batch, length, 1|2]" }
+    }
+    if frame_step_i <= 0i64 { fail bonnx_engine.Error.InvalidNode { what: "STFT frame_step must be positive" } }
+    let batch = sd[0]
+    let sig_len = sd[1]
+    let frame_len: u64 = if frame_length_opt is .Some(v) {
+        if v <= 0i64 { fail bonnx_engine.Error.InvalidNode { what: "STFT frame_length must be positive" } }
+        v.to_u64()
+    } else if window_opt is .Some(w) {
+        w.numel()
+    } else { sig_len }
+    if frame_len == 0u64 || frame_len > sig_len {
+        fail bonnx_engine.Error.InvalidNode { what: "STFT invalid frame_length" }
+    }
+    let step = frame_step_i.to_u64()
+    let n_frames = 1u64 + (sig_len - frame_len) / step
+    let out_bins = if onesided { frame_len / 2u64 + 1u64 } else { frame_len }
+    let win: Vec<f32> = if window_opt is .Some(w) {
+        let wv = w.f32_view() ?? fail bonnx_engine.Error.UnsupportedDType { dtype: w.dtype().to_onnx() }
+        if wv.len() != frame_len { fail bonnx_engine.Error.InvalidNode { what: "STFT window length mismatch" } }
+        wv.to_vec()
+    } else {
+        let one: Vec<f32> = Vec.filled(frame_len, 1.0f32)
+        one
+    }
+    let sv = signal.f32_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f32 view" }
+    let out_shape = bonnx_core.Shape.new([batch, n_frames, out_bins, 2u64])
+    let out: Vec<f32> = Vec.with_capacity(batch * n_frames * out_bins * 2u64)
+    let pi = 3.14159265358979323846f64
+    for b in 0..batch {
+        for fr in 0..n_frames {
+            let start = fr * step
+            for k in 0..out_bins {
+                let re = 0.0f64
+                let im = 0.0f64
+                for t in 0..frame_len {
+                    let x_idx = (b * sig_len + start + t) * chan
+                    let xr = sv[x_idx]
+                    let xi = if chan == 2u64 { sv[x_idx + 1u64] } else { 0.0f32 }
+                    let wr = win[t]
+                    let sr = (xr.to_f64()) * wr.to_f64()
+                    let si = (xi.to_f64()) * wr.to_f64()
+                    let ang = -2.0f64 * pi * (k.to_f64() * t.to_f64() / frame_len.to_f64())
+                    let c = std.f64.cos(ang)
+                    let s = std.f64.sin(ang)
+                    re += sr * c - si * s
+                    im += sr * s + si * c
+                }
+                out.push(re.to_f32())
+                out.push(im.to_f32())
+            }
+        }
+    }
+    bonnx_core.Tensor.f32(out_shape, out)?
+}
+
+// ---------------------------------------------------------------------------
+// MelWeightMatrix
+// ---------------------------------------------------------------------------
+
+pub fn mel_weight_matrix_tensor(
+    num_mel_bins_i: i64,
+    dft_length_i: i64,
+    sample_rate_i: i64,
+    lower_hz: f64,
+    upper_hz: f64,
+    output_dtype: bonnx_core.DType,
+) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    if num_mel_bins_i <= 0i64 || dft_length_i <= 0i64 || sample_rate_i <= 0i64 {
+        fail bonnx_engine.Error.InvalidNode { what: "MelWeightMatrix dimensions must be positive" }
+    }
+    let num_mel = num_mel_bins_i.to_u64()
+    let dft_len = dft_length_i.to_u64();
+    let sample_rate = sample_rate_i.to_f64();
+    let num_bins = dft_len / 2u64 + 1u64
+    let n_points = num_mel + 2u64
+    let ln10 = std.f64.ln(10.0f64)
+    let low_mel = 2595.0f64 * std.f64.ln(1.0f64 + lower_hz / 700.0f64) / ln10
+    let high_mel = 2595.0f64 * std.f64.ln(1.0f64 + upper_hz / 700.0f64) / ln10
+    let mel_step = (high_mel - low_mel) / n_points.to_f64()
+    let freq_bins: Vec<u64> = Vec.with_capacity(n_points)
+    for i in 0..n_points {
+        let mel = i.to_f64() * mel_step + low_mel
+        let hz = 700.0f64 * (std.f64.exp(mel / 2595.0f64 * ln10) - 1.0f64)
+        let bin = ((dft_len + 1u64).to_f64() * hz) / sample_rate
+        let b = std.f64.floor(bin).to_u64()
+        freq_bins.push(if b >= num_bins { num_bins } else { b })
+    }
+    let out_vals: Vec<f64> = Vec.filled(num_bins * num_mel, 0.0f64)
+    for i in 0..num_mel {
+        let lo = freq_bins[i]
+        let center = freq_bins[i + 1u64]
+        let hi = freq_bins[i + 2u64]
+        if center == lo {
+            if center < num_bins { out_vals[center * num_mel + i] = 1.0f64 }
+        } else if lo < num_bins {
+            let end = std.num.min(center, num_bins - 1u64)
+            for j in lo..end + 1u64 {
+                out_vals[j * num_mel + i] = (j.to_f64() - lo.to_f64()) / (center.to_f64() - lo.to_f64())
+            }
+        }
+        if hi > center && center < num_bins {
+            let end = std.num.min(hi, num_bins)
+            for j in center..end {
+                out_vals[j * num_mel + i] = (hi.to_f64() - j.to_f64()) / (hi.to_f64() - center.to_f64())
+            }
+        }
+    }
+    let shape = bonnx_core.Shape.of_2(num_bins, num_mel)
+    if output_dtype == bonnx_core.DType.F32 {
+        let out: Vec<f32> = Vec.with_capacity(out_vals.len())
+        for v in out_vals { out.push(v.to_f32()) }
+        return bonnx_core.Tensor.f32(shape, out)?
+    }
+    if output_dtype == bonnx_core.DType.F64 {
+        return bonnx_core.Tensor.f64(shape, out_vals)?
+    }
+    fail bonnx_engine.Error.UnsupportedDType { dtype: output_dtype.to_onnx() }
+}

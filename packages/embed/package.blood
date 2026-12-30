@@ -1,0 +1,13 @@
+/// Minimal embedding-only C/Wasm library (WordPiece + 23 transformer ops).
+/// Depends strictly on `bonnx_core`, `bonnx_model`, `bonnx_wordpiece`, and `bonnx_engine`.
+Package {
+    name: "bonnx_embed"
+    ffi: Ffi { symbols: ["bonnx_*"] }
+    deps: [
+        Dep { name: "bonnx_core" }
+        Dep { name: "bonnx_model" }
+        Dep { name: "bonnx_wordpiece" }
+        Dep { name: "bonnx_engine" }
+        Dep { name: "proto", source: .Blood }
+    ]
+}

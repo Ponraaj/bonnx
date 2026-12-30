@@ -1,0 +1,34 @@
+---
+title: Benchmarks & Parity
+description: Measured latency, size, and parity results for bonnx native and WebAssembly builds.
+---
+
+All timings below were measured on 2 Zen 3 cores / 4 SMT threads (AVX2 + FMA, portable `x86-64-v3`).
+
+## Kernels and models
+
+| Workload | `bonnx` | Reference |
+| --- | --- | --- |
+| `matmul_f32 256×384×384` | `0.899 ms` serial / `0.681–0.849 ms` parallel | `53.3 ms` scalar |
+| `matmul_f32 128×384×1536` | `1.827 ms` serial / `1.121 ms` parallel | `2.66 ms` / `1.69 ms` prior |
+| `MatMulInteger 16×384×1536` | `0.168 ms` serial / `0.129 ms` parallel | `31.6 ms` scalar |
+| `all-MiniLM-L6-v2` quant CLI cold | `0.09 s` (`49.9 MB` RSS `bonnx-embed`) | `0.23 s` Python + ORT |
+| `all-MiniLM-L6-v2` `.bonnx` (zstd) | `20.2 MB`, `open=50.8 ms` native / `120.8 ms` Wasm | `34.4 MB` raw |
+| `Kokoro-82M-v1.0-ONNX` (88 MB, 3,613 nodes) | `753.89 ms` (pre-`PackedConvI8`) | `4,462.66 ms` initial |
+| `whisper-tiny.en` encoder (9.7 MB) | `501.53 ms` (pre-`run_outputs` pruning) | `25,410.55 ms` initial |
+
+## `bonnx-pack` with in-process `wasmshake@0.10.4`
+
+Measured on fresh Blood `0.0.26` `bonnx.wasm` (`5,507.2 KiB` raw / `1,682.9 KiB` gz, `2,936` funcs, `41` exports) with a synthetic `Add` model:
+
+| Mode | Output (raw) | Output (gz) | Kept funcs | Verification | Time |
+| --- | ---: | ---: | ---: | --- | ---: |
+| `safe` | `155.5 KiB` | `51.1 KiB` | `224` | `maxDiff=0` | `574 ms` |
+| `aggressive` | `97.7 KiB` | `37.0 KiB` | `224` | `maxDiff=0` | `607 ms` |
+| `--verify-shake` | `412.0 KiB` | `155.5 KiB` | `224` | `failStopVerified=true`, `maxDiff=0` | `529 ms` |
+
+## Numerical parity
+
+- `all-MiniLM-L6-v2` f32 vs ONNX Runtime `1.32.0`: `cos = 1.00000000`, `max_abs = 1.68e-7`.
+- `bonnx_embed.wasm` vs `bonnx.wasm`: `cos = 1.00000000`, `max_abs = 0.0`.
+- `bonnx-pack` outputs vs full `bonnx.wasm`: `maxDiff = 0`.

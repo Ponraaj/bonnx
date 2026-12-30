@@ -1,0 +1,242 @@
+namespace bonnx_model
+
+/// ONNX model decoding failures in addition to `proto.Error`.
+@derive(Eq, Show)
+pub enum Error {
+    MissingGraph
+    UnsupportedVersion { ir_version: i64 }
+    InvalidModel { what: str }
+    InvalidType { what: str }
+    DecompressFailed { what: str }
+}
+
+@derive(Eq, Show)
+pub struct StringEntry {
+    pub key: str = ""
+    pub value: str = ""
+}
+
+@derive(Eq, Show)
+pub struct OpsetImport {
+    pub domain: str = ""
+    pub version: i64 = 0
+}
+
+@derive(Eq, Show)
+pub struct Dim {
+    pub value: Option<i64> = .None
+    pub param: Option<str> = .None
+    pub denotation: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct TensorShape {
+    pub dims: Vec<Dim> = []
+    pub unknown_rank: bool = false
+    /// False when a deserialized TypeProto omitted its shape message (unknown rank).
+    pub present: bool = true
+}
+
+@derive(Eq, Show)
+pub struct TensorType {
+    pub elem_type: i32 = 0
+    pub shape: TensorShape = TensorShape {}
+}
+
+/// Full ONNX TypeProto value: tensor, sequence, map, optional, sparse tensor
+/// or opaque value.
+@derive(Eq, Show)
+pub enum TypeKind {
+    Tensor { elem_type: i32, shape: TensorShape }
+    Sequence { elem: Box<TypeProto> }
+    Map { key_type: i32, value: Box<TypeProto> }
+    Optional { elem: Box<TypeProto> }
+    SparseTensor { elem_type: i32, shape: TensorShape }
+    Opaque { domain: str, name: str }
+    Unknown
+}
+
+@derive(Eq, Show)
+pub struct TypeProto {
+    pub kind: TypeKind
+    pub denotation: str = ""
+}
+
+@derive(Eq, Show)
+pub struct ValueInfo {
+    pub name: str = ""
+    pub elem_type: Option<i32> = .None
+    pub shape: TensorShape = TensorShape {}
+    pub type_proto: Option<TypeProto> = .None
+    pub metadata_props: Vec<StringEntry> = []
+    pub doc_string: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub struct TensorSegment {
+    pub begin: i64 = 0
+    pub end: i64 = 0
+}
+
+@derive(Eq, Show)
+pub struct Tensor {
+    pub name: str = ""
+    pub dims: Vec<i64> = []
+    pub data_type: i32 = 0
+    pub segment: Option<TensorSegment> = .None
+    pub raw_data: Vec<u8> = []
+    pub float_data: Vec<f32> = []
+    pub double_data: Vec<f64> = []
+    pub int32_data: Vec<i32> = []
+    pub int64_data: Vec<i64> = []
+    pub uint64_data: Vec<u64> = []
+    pub string_data: Vec<Vec<u8>> = []
+    pub external_data: Vec<StringEntry> = []
+    pub data_location: i32 = 0
+    pub metadata_props: Vec<StringEntry> = []
+    pub doc_string: str = ""
+}
+
+@derive(Eq, Show)
+pub struct SparseTensor {
+    pub values: Option<Tensor> = .None
+    pub indices: Option<Tensor> = .None
+    pub dims: Vec<i64> = []
+}
+
+@derive(Eq, Show)
+pub struct TensorAnnotation {
+    pub tensor_name: str = ""
+    pub quant_parameter_tensor_names: Vec<StringEntry> = []
+}
+
+@derive(Eq, Show)
+pub struct Attribute {
+    pub name: str = ""
+    pub attr_type: i32 = 0
+    pub f: Option<f32> = .None
+    pub i: Option<i64> = .None
+    pub s: Option<Vec<u8>> = .None
+    pub floats: Vec<f32> = []
+    pub ints: Vec<i64> = []
+    pub strings: Vec<Vec<u8>> = []
+    pub tensor: Option<Tensor> = .None
+    pub graph: Option<Box<Graph>> = .None
+    pub sparse_tensor: Option<SparseTensor> = .None
+    pub type_proto: Option<TypeProto> = .None
+    pub tensors: Vec<Tensor> = []
+    pub graphs: Vec<Box<Graph>> = []
+    pub sparse_tensors: Vec<SparseTensor> = []
+    pub type_protos: Vec<TypeProto> = []
+    pub ref_attr_name: str = ""
+    pub doc_string: str = ""
+}
+
+@derive(Eq, Show)
+pub struct IntIntEntry {
+    pub key: i64 = 0
+    pub value: Vec<i64> = []
+}
+
+@derive(Eq, Show)
+pub struct SimpleShardedDim {
+    pub dim_value: Option<i64> = .None
+    pub dim_param: Option<str> = .None
+    pub num_shards: i64 = 0
+}
+
+@derive(Eq, Show)
+pub struct ShardedDim {
+    pub axis: i64 = 0
+    pub simple_sharding: Vec<SimpleShardedDim> = []
+}
+
+@derive(Eq, Show)
+pub struct ShardingSpec {
+    pub tensor_name: str = ""
+    pub devices: Vec<i64> = []
+    pub index_to_device_group_map: Vec<IntIntEntry> = []
+    pub sharded_dims: Vec<ShardedDim> = []
+}
+
+@derive(Eq, Show)
+pub struct NodeDeviceConfiguration {
+    pub configuration_id: str = ""
+    pub sharding_spec: Vec<ShardingSpec> = []
+    pub pipeline_stage: i32 = 0
+}
+
+@derive(Eq, Show)
+pub struct Node {
+    pub name: str = ""
+    pub op_type: str = ""
+    pub domain: str = ""
+    pub inputs: Vec<str> = []
+    pub outputs: Vec<str> = []
+    pub attributes: Vec<Attribute> = []
+    pub metadata_props: Vec<StringEntry> = []
+    pub device_configurations: Vec<NodeDeviceConfiguration> = []
+    pub doc_string: str = ""
+    pub overload: str = ""
+}
+
+@derive(Eq, Show)
+pub struct Graph {
+    pub name: str = ""
+    pub nodes: Vec<Node> = []
+    pub initializers: Vec<Tensor> = []
+    pub sparse_initializers: Vec<SparseTensor> = []
+    pub inputs: Vec<ValueInfo> = []
+    pub outputs: Vec<ValueInfo> = []
+    pub value_info: Vec<ValueInfo> = []
+    pub quantization_annotations: Vec<TensorAnnotation> = []
+    pub metadata_props: Vec<StringEntry> = []
+    pub doc_string: str = ""
+}
+
+@derive(Eq, Show)
+pub struct Function {
+    pub name: str = ""
+    pub domain: str = ""
+    pub overload: str = ""
+    pub inputs: Vec<str> = []
+    pub outputs: Vec<str> = []
+    pub attributes: Vec<str> = []
+    pub attribute_protos: Vec<Attribute> = []
+    pub nodes: Vec<Node> = []
+    pub opsets: Vec<OpsetImport> = []
+    pub value_info: Vec<ValueInfo> = []
+    pub metadata_props: Vec<StringEntry> = []
+    pub doc_string: str = ""
+}
+
+@derive(Eq, Show)
+pub struct TrainingInfo {
+    pub initialization: Option<Box<Graph>> = .None
+    pub algorithm: Option<Box<Graph>> = .None
+    pub initialization_binding: Vec<StringEntry> = []
+    pub update_binding: Vec<StringEntry> = []
+}
+
+@derive(Eq, Show)
+pub struct DeviceConfiguration {
+    pub name: str = ""
+    pub num_devices: i32 = 0
+    pub devices: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct Model {
+    pub ir_version: i64 = 0
+    pub producer_name: str = ""
+    pub producer_version: str = ""
+    pub domain: str = ""
+    pub model_version: i64 = 0
+    pub doc_string: str = ""
+    pub graph: Graph = Graph {}
+    pub opsets: Vec<OpsetImport> = []
+    pub metadata: Vec<StringEntry> = []
+    pub functions: Vec<Function> = []
+    pub training_info: Vec<TrainingInfo> = []
+    pub configurations: Vec<DeviceConfiguration> = []
+}

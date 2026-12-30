@@ -1,0 +1,69 @@
+namespace bonnx_core
+
+/// A dense tensor shape, row-major.
+@derive(Eq, Show)
+pub struct Shape {
+    priv dims: Vec<u64>
+}
+
+pub fn Shape.new(move dims: Vec<u64>) -> Shape { Shape { dims } }
+
+pub fn Shape.scalar() -> Shape { Shape { dims: [] } }
+
+pub fn Shape.of_1(a: u64) -> Shape { Shape { dims: [a] } }
+
+pub fn Shape.of_2(a: u64, b: u64) -> Shape { Shape { dims: [a, b] } }
+
+pub fn Shape.of_3(a: u64, b: u64, c: u64) -> Shape { Shape { dims: [a, b, c] } }
+
+pub fn Shape.rank(s: Shape) -> u64 { s.dims.len() }
+
+pub fn Shape.dims(s: Shape) -> [u64] { s.dims.view_of() }
+
+pub fn Shape.dim(s: Shape, axis: u64) -> Option<u64> { s.dims.get_cloned(axis) }
+
+pub fn Shape.is_scalar(s: Shape) -> bool { s.dims.len() == 0 }
+
+pub fn Shape.numel(s: Shape) -> Option<u64> {
+    let product: u64 = 1
+    for d in s.dims {
+        if d == 0 { return Option.Some(0) }
+        if product > std.u64.MAX / d { return Option.None }
+        product *= d
+    }
+    Option.Some(product)
+}
+
+/// Resolve a possibly negative ONNX axis against `rank` (rank must be known).
+pub fn Shape.axis(s: Shape, axis: i64) -> Option<u64> {
+    let rank = s.rank()
+    let resolved: i64 = if axis < 0 { axis + rank.to_i64() } else { axis }
+    if resolved < 0 || resolved >= rank.to_i64() { return Option.None }
+    Option.Some(resolved.to_u64())
+}
+
+/// Row-major strides for `s`.
+pub fn Shape.strides(s: Shape) -> Vec<u64> {
+    let rank = s.dims.len()
+    let out: Vec<u64> = Vec.filled(rank, 1u64)
+    if rank == 0 { return out }
+    let stride: u64 = 1
+    let i = rank
+    while i > 0 {
+        i -= 1
+        out[i] = stride
+        stride *= s.dims[i]
+    }
+    out
+}
+
+/// Flatten `s` with a single extent change while preserving its element count.
+pub fn Shape.reshape(s: Shape, move dims: Vec<u64>) -> Shape fails { Error } {
+    let old = s.numel() ?? 0
+    let candidate = Shape { dims }
+    let new = candidate.numel() ?? 0
+    if old != new {
+        fail Error.LengthMismatch { expected: old, actual: new }
+    }
+    candidate
+}

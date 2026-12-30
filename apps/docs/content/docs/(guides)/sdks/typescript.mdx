@@ -1,0 +1,125 @@
+---
+title: TypeScript & Wasm SDK
+description: Usage guides and examples for @ponraaj/bonnx-sdk.
+---
+
+`@ponraaj/bonnx-sdk` provides native (`bun:ffi`), Web-Standard Wasm, Hugging Face Hub, Web Worker, pipeline, and `bonnx-pack` entry points.
+
+## Install
+
+```sh
+npm install @ponraaj/bonnx-sdk
+```
+
+`wasmshake@^0.10.4` is an optional dependency. Runtime entry points have zero runtime dependencies.
+
+## Entry points
+
+| Import | Runtime | Purpose |
+| --- | --- | --- |
+| `@ponraaj/bonnx-sdk` | Bun (native) / elsewhere (Wasm) | Unified SDK (`Embedder`, `Reranker`, `Session`, `Tensor`). |
+| `@ponraaj/bonnx-sdk/wasm` | Workers, browsers, Deno, Node, Bun | Web-Standard Wasm API with zero Node/Bun imports. |
+| `@ponraaj/bonnx-sdk/hub` | Web Standard | Hugging Face Hub loader and cache adapters. |
+| `@ponraaj/bonnx-sdk/worker` | Browser Web Workers | Off-main-thread RPC client and worker host. |
+| `@ponraaj/bonnx-sdk/pipelines` | Web Standard | Generation, audio WAV/Mel, and classification helpers. |
+| `@ponraaj/bonnx-sdk/pack` | Build time | Zero-install `bonnx-pack` Wasm optimizer (`wasmshake@0.10.4`). |
+
+## Examples
+
+<Tabs items={['Session', 'Client', 'Containers', 'Pipelines', 'Worker', 'bonnx-pack']}>
+<Tab value="Session">
+```ts title="session.ts"
+import { Session, Tensor } from "@ponraaj/bonnx-sdk";
+
+using sess = await Session.open(modelBytes, { executionMode: "parallel" });
+console.log(sess.inputNames, sess.outputNames, sess.input("x"));
+const out = sess.run(
+  { x: Tensor.f32(pixels, [1, 1, 3, 3]) },
+  { outputs: ["y"] },
+);
+```
+</Tab>
+<Tab value="Client">
+```ts title="client.ts"
+import { createBonnx, Tensor } from "@ponraaj/bonnx-sdk";
+
+const bx = createBonnx({ executionMode: "parallel" });
+using sess = await bx.openSession(modelBytes);
+const emptyKv = Tensor.empty("f32", [1, 4, 0, 16]);
+const out = sess.run({ x: Tensor.f32(pixels, [1, 1, 3, 3]) });
+```
+</Tab>
+<Tab value="Containers">
+```ts title="containers.ts"
+import { Session, Tensor, type BonnxValue } from "@ponraaj/bonnx-sdk";
+
+using sess = await Session.open(modelBytes);
+const out: Record<string, BonnxValue> = sess.runValues({
+  t: Tensor.f32([1.5, -2.5], [2]),
+  seq: { kind: "sequence", items: [Tensor.i64([7n], []), { kind: "optional", value: null }] },
+  opt: { kind: "optional", value: Tensor.u8([42], [1]) },
+  m: { kind: "map", entries: [[{ kind: "strings", shape: [], data: [new TextEncoder().encode("k")] }, Tensor.f32([3.25], [])]] },
+});
+```
+</Tab>
+<Tab value="Pipelines">
+```ts title="pipelines.ts"
+import { Bonnx } from "@ponraaj/bonnx-sdk/wasm";
+import { generateStream, decodeWav, resampleAudio, computeLogMelSpectrogram, encodeWav, topPredictions } from "@ponraaj/bonnx-sdk/pipelines";
+
+const bx = await Bonnx.load(wasmModule);
+const promptIds = bx.tokenize(tokBytes, "Explain WebAssembly:");
+using llm = bx.open(llmBytes);
+for await (const id of generateStream(llm, {
+  promptIds,
+  maxNewTokens: 48,
+  temperature: 0,
+  eosTokenIds: [2],
+})) {
+  process.stdout.write(bx.decode(tokBytes, [id]));
+}
+
+const wav = decodeWav(wavBytes);
+const pcm16k = resampleAudio(wav.samples, wav.sampleRate, 16000);
+const mel = computeLogMelSpectrogram(pcm16k, { padToSamples: 480000 });
+const outWav = encodeWav(vocoderPcm, 24000);
+const top5 = topPredictions(logits, 5, labels);
+```
+</Tab>
+<Tab value="Worker">
+```ts title="bonnx.worker.ts"
+import { exposeBonnxWorker } from "@ponraaj/bonnx-sdk/worker";
+exposeBonnxWorker("/bonnx.wasm");
+```
+
+```ts title="main.ts"
+import { createBonnxWorker } from "@ponraaj/bonnx-sdk/worker";
+import { Tensor } from "@ponraaj/bonnx-sdk/wasm";
+
+const worker = createBonnxWorker(
+  new Worker(new URL("./bonnx.worker.ts", import.meta.url), { type: "module" }),
+);
+await using sess = await worker.openSession(modelBytes);
+console.log(sess.metadata.producerName, sess.inputNames);
+const out = await sess.run({ x: Tensor.f32([1, 2, 3, 4], [1, 4]) });
+```
+</Tab>
+<Tab value="bonnx-pack">
+```sh
+# Safe mode (default): drops unused functions and cold .data
+npx bonnx-pack ./embed.bonnx -o ./dist/bonnx
+
+# Aggressive mode: also prunes unvisited branches
+npx bonnx-pack ./vision.onnx --mode aggressive -o ./dist/bonnx
+
+# Fail-stop verification: disables data GC, --opt, and ICF
+npx bonnx-pack ./add.onnx --verify-shake -o ./dist/bonnx
+```
+</Tab>
+</Tabs>
+
+## API reference
+
+<Cards>
+  <Card title="TypeScript API Reference" href="/docs/api/v0/typescript" description="Classes, interfaces, functions, and types for all 6 entry points." />
+</Cards>

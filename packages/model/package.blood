@@ -1,0 +1,9 @@
+/// Runtime ONNX model and `.bonnx` bundle decoder and graph IR.
+Package {
+    name: "bonnx_model"
+    caps: []
+    deps: [
+        Dep { name: "bonnx_core" }
+        Dep { name: "proto", source: .Blood }
+    ]
+}

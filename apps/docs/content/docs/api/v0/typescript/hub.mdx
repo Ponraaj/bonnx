@@ -1,0 +1,198 @@
+---
+title: "Hub (@ponraaj/bonnx-sdk/hub)"
+description: "Hugging Face Hub loader and Cache API, R2, browser, and memory cache adapters."
+---
+
+<Callout type="info">
+`@ponraaj/bonnx-sdk/hub` · `@ponraaj/bonnx-sdk` **v0.1.0**
+</Callout>
+
+## Classes
+
+### `HubError` [#cls-huberror]
+
+Error thrown when resolving or downloading a model from Hugging Face Hub fails.
+
+<auto-type-table path="../../../../../../../sdk/ts/hub.ts" name="HubError" />
+
+## Interfaces
+
+### `HubProgress` [#iface-hubprogress]
+
+Download progress event emitted by loadFromHub.
+
+<auto-type-table path="../../../../../../../sdk/ts/hub.ts" name="HubProgress" />
+
+### `HubCache` [#iface-hubcache]
+
+Minimal cache contract matching the Web Standard `Cache` API subset. Use hfCacheApi, hfR2Cache, or hfMemoryCache, or pass any custom implementation (e.g. filesystem or IndexedDB).
+
+<auto-type-table path="../../../../../../../sdk/ts/hub.ts" name="HubCache" />
+
+### `HubWaitUntilContext` [#iface-hubwaituntilcontext]
+
+Minimal Cloudflare Workers `ExecutionContext` shape for non-blocking cache writes.
+
+<auto-type-table path="../../../../../../../sdk/ts/hub.ts" name="HubWaitUntilContext" />
+
+### `R2BucketLike` [#iface-r2bucketlike]
+
+Minimal Cloudflare R2 bucket binding shape (avoids hard `@cloudflare/workers-types` dep).
+
+<auto-type-table path="../../../../../../../sdk/ts/hub.ts" name="R2BucketLike" />
+
+### `HubOptions` [#iface-huboptions]
+
+Options controlling Hugging Face Hub resolution, auth, caching, and fetch.
+
+<auto-type-table path="../../../../../../../sdk/ts/hub.ts" name="HubOptions" />
+
+### `HubModel` [#iface-hubmodel]
+
+Files downloaded and resolved from a Hugging Face model repository.
+
+<auto-type-table path="../../../../../../../sdk/ts/hub.ts" name="HubModel" />
+
+## Functions
+
+### `hfBrowserCache` [#fn-hfbrowsercache]
+
+<ApiFunction name="hfBrowserCache" badge="func">
+
+```ts
+export function hfBrowserCache(cacheName?: string): HubCache;
+```
+
+Lazy-open a named browser/edge Cache API bucket for persistent client-side model caching across page reloads (requires HTTPS or `localhost`).
+
+<div>
+<ApiParam name="cacheName" type={"string"} />
+</div>
+
+<ApiReturn type={"HubCache"} />
+</ApiFunction>
+
+### `hfCacheApi` [#fn-hfcacheapi]
+
+<ApiFunction name="hfCacheApi" badge="func">
+
+```ts
+export function hfCacheApi(
+  cache: Cache,
+  ctx?: HubWaitUntilContext | undefined,
+): HubCache;
+```
+
+Wrap a Web Standard `Cache` (`caches.default`, `await caches.open("bonnx-hf")`, or browser Cache API) for HubOptions.cache. Pass Cloudflare Workers' `ctx` to defer cache writes via `ctx.waitUntil()`. Note: per Cloudflare docs, `caches.default` is per-PoP and unavailable on `*.workers.dev`; prefer hfR2Cache for production Workers deployments.
+
+<div>
+<ApiParam name="cache" type={"Cache"} />
+<ApiParam name="ctx" type={"HubWaitUntilContext | undefined"} />
+</div>
+
+<ApiReturn type={"HubCache"} />
+</ApiFunction>
+
+### `hfR2Cache` [#fn-hfr2cache]
+
+<ApiFunction name="hfR2Cache" badge="func">
+
+```ts
+export function hfR2Cache(bucket: R2BucketLike, prefix?: string): HubCache;
+```
+
+Wrap a Cloudflare R2 bucket binding for persistent, zero-egress model caching across PoPs in Cloudflare Workers.
+
+<div>
+<ApiParam name="bucket" type={"R2BucketLike"} />
+<ApiParam name="prefix" type={"string"} />
+</div>
+
+<ApiReturn type={"HubCache"} />
+</ApiFunction>
+
+### `hfMemoryCache` [#fn-hfmemorycache]
+
+<ApiFunction name="hfMemoryCache" badge="func">
+
+```ts
+export function hfMemoryCache(): HubCache;
+```
+
+Simple bounded in-memory cache suitable for tests, CLI scripts, or short-lived runs. Avoid sharing mutable caches across unrelated users in multi-tenant isolates.
+
+<ApiReturn type={"HubCache"} />
+</ApiFunction>
+
+### `listHubFiles` [#fn-listhubfiles]
+
+<ApiFunction name="listHubFiles" badge="func">
+
+```ts
+export function listHubFiles(
+  repoId: string,
+  options?: HubOptions,
+): Promise<{ readonly sha: string; readonly files: readonly string[]; }>;
+```
+
+Query the Hugging Face Hub REST API and return repository file names and resolved commit SHA.
+
+<div>
+<ApiParam name="repoId" type={"string"} />
+<ApiParam name="options" type={"HubOptions"} />
+</div>
+
+<ApiReturn type={"Promise<{ readonly sha: string; readonly files: readonly string[]; }>"} />
+</ApiFunction>
+
+### `selectOnnxFile` [#fn-selectonnxfile]
+
+<ApiFunction name="selectOnnxFile" badge="func">
+
+```ts
+export function selectOnnxFile(
+  repoFiles: readonly string[],
+  options?: Pick<HubOptions, "dtype" | "modelFile" | "preferBundle" | "subfolder">,
+): { readonly path: string; readonly isBundle: boolean; };
+```
+
+Choose the best ONNX or `.bonnx` file path from a Hugging Face repo file listing.
+
+<div>
+<ApiParam name="repoFiles" type={"readonly string[]"} />
+<ApiParam name="options" type={"Pick<HubOptions, \"dtype\" | \"modelFile\" | \"preferBundle\" | \"subfolder\">"} />
+</div>
+
+<ApiReturn type={"{ readonly path: string; readonly isBundle: boolean; }"} />
+</ApiFunction>
+
+### `loadFromHub` [#fn-loadfromhub]
+
+<ApiFunction name="loadFromHub" badge="func">
+
+```ts
+export function loadFromHub(
+  repoId: string,
+  options?: HubOptions,
+): Promise<HubModel>;
+```
+
+Resolve and download an ONNX or `.bonnx` model (plus `tokenizer.json` and optional external `.onnx_data` weights) from Hugging Face Hub. The returned HubModel can be passed straight into `Embedder.open`, `Reranker.open`, `Session.open`, `bx.embedder`, `bx.reranker`, or `bx.open`.
+
+<div>
+<ApiParam name="repoId" type={"string"} />
+<ApiParam name="options" type={"HubOptions"} />
+</div>
+
+<ApiReturn type={"Promise<HubModel>"} />
+</ApiFunction>
+
+## Type aliases
+
+### `HubDType` [#type-hubdtype]
+
+Preferred quantization/precision variant when selecting an ONNX file.
+
+```ts
+export type HubDType = "auto" | "q8" | "int8" | "uint8" | "q4" | "q4f16" | "bnb4" | "fp16" | "fp32";
+```

@@ -1,0 +1,673 @@
+namespace bonnx_tokenizers
+
+/// Byte-level BPE configuration (GPT-2 / RoBERTa style).
+@derive(Eq, Show)
+pub struct BpeConfig {
+    pub max_length: u64 = 512u64
+    pub pad_id: i64 = 0i64
+    pub pad_token: str = "<pad>"
+    pub pad_left: bool = false
+    pub pad_length: u64 = 0u64
+    pub pad_to_multiple_of: u64 = 0u64
+}
+
+/// A byte-level BPE tokenizer loaded from HuggingFace `tokenizer.json`.
+pub struct Bpe {
+    priv vocab: Map<str, i64>,
+    priv id_to_token: Map<i64, str>,
+    priv merges: Map<str, u64>,
+    priv added: Map<str, i64>,
+    priv opts: BpeConfig,
+    priv unk_id: i64,
+    priv prefix_special: Vec<(str, i64)>,
+    priv suffix_special: Vec<(str, i64)>,
+}
+
+/// Parse BOS/EOS special-token wrapping from HuggingFace `post_processor`
+/// (`RobertaProcessing` or `TemplateProcessing.single`).
+priv fn parse_post_processor(
+    root: std.json.Cursor,
+    vocab: Map<str, i64>,
+    id_to_token: Map<i64, str>,
+) -> (Vec<(str, i64)>, Vec<(str, i64)>) fails { std.json.Bad } {
+    let prefix: Vec<(str, i64)> = Vec.new<(str, i64)>()
+    let suffix: Vec<(str, i64)> = Vec.new<(str, i64)>()
+    let .Some(pp) = root.opt_field("post_processor")? else { return (prefix, suffix) }
+    let kind = pp.opt_str("type")? ?? ""
+    if kind == "RobertaProcessing" {
+        if pp.opt_field("cls")? is .Some(arr) {
+            let c = arr
+            if c.next_elem()? is .Some(tok_c) {
+                let tok = tok_c.as_str()?
+                if c.next_elem()? is .Some(id_c) {
+                    prefix.push((tok, id_c.as_i64()?))
+                } else if vocab.lookup_str(tok) is .Some(id) {
+                    prefix.push((tok, id))
+                }
+            }
+        }
+        if pp.opt_field("sep")? is .Some(arr) {
+            let c = arr
+            if c.next_elem()? is .Some(tok_c) {
+                let tok = tok_c.as_str()?
+                if c.next_elem()? is .Some(id_c) {
+                    suffix.push((tok, id_c.as_i64()?))
+                } else if vocab.lookup_str(tok) is .Some(id) {
+                    suffix.push((tok, id))
+                }
+            }
+        }
+    } else if kind == "TemplateProcessing" {
+        if pp.opt_field("single")? is .Some(sc) {
+            let seen_seq = false
+            let c = sc
+            loop {
+                match c.next_elem()? {
+                    .None => break,
+                    .Some(elem) => {
+                        if elem.opt_field("Sequence")? is .Some(_) {
+                            seen_seq = true
+                        } else if elem.opt_field("SpecialToken")? is .Some(st) {
+                            if st.opt_str("id")? is .Some(tok) {
+                                if vocab.lookup_str(tok) is .Some(id) {
+                                    if !seen_seq { prefix.push((tok, id)) } else { suffix.push((tok, id)) }
+                                }
+                            }
+                        }
+                    },
+                }
+            }
+        }
+    }
+    let _ = id_to_token
+    (prefix, suffix)
+}
+
+/// Detect the tokenizer model type from a HuggingFace tokenizer JSON document.
+pub fn tokenizer_model_type(text: str) -> str fails { std.json.Bad } {
+    let raw: Vec<u8> = std.bytes.of_str(text)
+    let root: std.json.Cursor = std.json.Cursor.new(raw.view_of())
+    let model: std.json.Cursor = root.field("model")?
+    let t = model.opt_str("type")?
+    if t is .Some(v) { v } else { "" }
+}
+
+@inline
+priv fn byte_in_bs(b: u32) -> bool {
+    (b >= 33u32 && b <= 126u32) || (b >= 161u32 && b <= 172u32) || (b >= 174u32 && b <= 255u32)
+}
+
+@inline
+priv fn bpe_byte_cp(b: u8) -> u32 {
+    let bu = b.to_u32()
+    if byte_in_bs(bu) { return bu }
+    let n = 0u32
+    for x in 0..bu {
+        if !byte_in_bs(x) { n += 1u32 }
+    }
+    256u32 + n
+}
+
+@inline
+priv fn bpe_cp_byte(cp: u32) -> Option<u8> {
+    if cp >= 256u32 {
+        let n = cp - 256u32
+        let count = 0u32
+        for x in 0..256u32 {
+            if !byte_in_bs(x) {
+                if count == n { return Option.Some(x.to_u8()) }
+                count += 1u32
+            }
+        }
+        return Option.None
+    }
+    if byte_in_bs(cp) { return Option.Some(cp.to_u8()) }
+    Option.None
+}
+
+@inline
+priv fn bpe_is_ascii_letter(cp: u32) -> bool {
+    (cp >= 65u32 && cp <= 90u32) || (cp >= 97u32 && cp <= 122u32)
+}
+
+@inline
+priv fn bpe_is_digit(cp: u32) -> bool {
+    cp >= 48u32 && cp <= 57u32
+}
+
+@inline
+priv fn bpe_is_letter(cp: u32) -> bool {
+    bpe_is_ascii_letter(cp) || (cp >= 128u32 && !bonnx_wordpiece.is_whitespace(cp) && !bonnx_wordpiece.is_punctuation(cp))
+}
+
+@inline
+priv fn bpe_is_punct(cp: u32) -> bool {
+    !bonnx_wordpiece.is_whitespace(cp) && !bpe_is_letter(cp) && !bpe_is_digit(cp)
+}
+
+/// Approximate GPT-2 byte-level pre-tokenization: contractions, words with an
+/// optional leading space, digit runs, symbol runs and whitespace runs.
+priv fn bpe_pretokenize(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let at = 0u64
+    while at < text.len {
+        let d: std.text.Decoded = std.text.decode_char(text, at)
+        let cp = d.c
+        // ASCII contractions.
+        if cp == 39u32 {
+            let rest = at + 1u64
+            let matched = false
+            if rest < text.len {
+                let c1 = text.byte(rest)
+                if c1 == 115u8 || c1 == 116u8 || c1 == 109u8 || c1 == 100u8 {
+                    out.push(text[at..rest + 1u64].clone())
+                    at = rest + 1u64
+                    continue
+                }
+                if rest + 1u64 < text.len {
+                    let c2 = text.byte(rest + 1u64)
+                    if (c1 == 114u8 && c2 == 101u8) || (c1 == 118u8 && c2 == 101u8) || (c1 == 108u8 && c2 == 108u8) {
+                        out.push(text[at..rest + 2u64].clone())
+                        at = rest + 2u64
+                        continue
+                    }
+                }
+            }
+            let _ = matched
+        }
+        if bonnx_wordpiece.is_whitespace(cp) {
+            // A single ASCII space followed by a non-whitespace char attaches to the next run.
+            if cp == 32u32 && at + 1u64 < text.len {
+                let nd: std.text.Decoded = std.text.decode_char(text, at + 1u64)
+                if !bonnx_wordpiece.is_whitespace(nd.c) {
+                    let start = at
+                    at += 1u64
+                    let kind_cp = nd.c
+                    if bpe_is_letter(kind_cp) {
+                        while at < text.len {
+                            let cd: std.text.Decoded = std.text.decode_char(text, at)
+                            if !bpe_is_letter(cd.c) { break }
+                            at += cd.len
+                        }
+                    } else if bpe_is_digit(kind_cp) {
+                        while at < text.len {
+                            let cd: std.text.Decoded = std.text.decode_char(text, at)
+                            if !bpe_is_digit(cd.c) { break }
+                            at += cd.len
+                        }
+                    } else {
+                        while at < text.len {
+                            let cd: std.text.Decoded = std.text.decode_char(text, at)
+                            if !bpe_is_punct(cd.c) { break }
+                            at += cd.len
+                        }
+                    }
+                    out.push(text[start..at].clone())
+                    continue
+                }
+            }
+            let start = at
+            at += d.len
+            while at < text.len {
+                let cd: std.text.Decoded = std.text.decode_char(text, at)
+                if !bonnx_wordpiece.is_whitespace(cd.c) { break }
+                at += cd.len
+            }
+            out.push(text[start..at].clone())
+            continue
+        }
+        let start = at
+        if bpe_is_letter(cp) {
+            while at < text.len {
+                let cd: std.text.Decoded = std.text.decode_char(text, at)
+                if !bpe_is_letter(cd.c) { break }
+                at += cd.len
+            }
+        } else if bpe_is_digit(cp) {
+            while at < text.len {
+                let cd: std.text.Decoded = std.text.decode_char(text, at)
+                if !bpe_is_digit(cd.c) { break }
+                at += cd.len
+            }
+        } else {
+            while at < text.len {
+                let cd: std.text.Decoded = std.text.decode_char(text, at)
+                if !bpe_is_punct(cd.c) { break }
+                at += cd.len
+            }
+        }
+        if at == start { at += d.len }
+        out.push(text[start..at].clone())
+    }
+    out
+}
+
+priv fn bpe_encode_chunk(w: Bpe, chunk: str, budget: u64, mut ids: Vec<i64>, mut tokens: Vec<str>) {
+    if ids.len() >= budget { return }
+    let symbols: Vec<str> = Vec.with_capacity(chunk.len())
+    for i in 0..chunk.len {
+        let cp = bpe_byte_cp(chunk.byte(i))
+        let s: str = ""
+        s.push_char(std.text.Char(cp))
+        symbols.push(move s)
+    }
+    loop {
+        if symbols.len() < 2u64 { break }
+        let best_rank: Option<u64> = Option.None
+        let best_i = 0u64
+        for i in 0..symbols.len() - 1u64 {
+            let a = symbols[i]
+            let b = symbols[i + 1u64]
+            let key: str = a.clone()
+            key.push(" ")
+            key.push(b)
+            if w.merges.lookup_str(key) is .Some(rank) {
+                let take = false
+                if best_rank is .None { take = true }
+                else if rank < (best_rank ?? rank) { take = true }
+                if take {
+                    best_rank = Option.Some(rank)
+                    best_i = i
+                }
+            }
+        }
+        if best_rank is .None { break }
+        let merged: str = symbols[best_i].clone()
+        merged.push(symbols[best_i + 1u64])
+        symbols[best_i] = move merged
+        let _ = symbols.remove(best_i + 1u64) ?? ""
+    }
+    for sym in move symbols {
+        if ids.len() >= budget { break }
+        let id: i64 = if w.vocab.lookup_str(sym) is .Some(v) { v } else { w.unk_id }
+        ids.push(id)
+        tokens.push(sym)
+    }
+}
+
+pub fn Bpe.from_vocab(
+    move vocab: Map<str, i64>,
+    move merges: Map<str, u64>,
+    move opts: BpeConfig,
+) -> Bpe {
+    let id_to_token: Map<i64, str> = Map.new<i64, str>()
+    vocab.for_each { key, value => id_to_token.insert(value, key.clone()) }
+    let unk_id: i64 = vocab.lookup_str("<unk>") ?? 0i64
+    Bpe {
+        vocab,
+        id_to_token,
+        merges,
+        added: Map.new<str, i64>(),
+        opts,
+        unk_id,
+        prefix_special: Vec.new<(str, i64)>(),
+        suffix_special: Vec.new<(str, i64)>(),
+    }
+}
+
+pub fn Bpe.from_tokenizer_json(text: str, max_length: u64) -> Bpe fails { bonnx_wordpiece.Error, std.json.Bad } {
+    let raw: Vec<u8> = std.bytes.of_str(text)
+    let root: std.json.Cursor = std.json.Cursor.new(raw.view_of())
+    let model: std.json.Cursor = root.field("model")?
+    let vocab_cursor: std.json.Cursor = model.field("vocab")?
+    let vocab: Map<str, i64> = Map.new<str, i64>()
+    loop {
+        match vocab_cursor.next_field()? {
+            .None => break,
+            .Some(f) => {
+                let key: str = f.key_str()?
+                let id: i64 = f.value.as_i64()?
+                vocab.insert(move key, id)
+            },
+        }
+    }
+    if vocab.len() == 0u64 { fail bonnx_wordpiece.Error.InvalidTokenizerJson { what: "BPE vocabulary is empty" } }
+    let merges: Map<str, u64> = Map.new<str, u64>()
+    if model.opt_field("merges")? is .Some(mc) {
+        let cursor = mc
+        let rank = 0u64
+        loop {
+            match cursor.next_elem()? {
+                .None => break,
+                .Some(elem) => {
+                    let key: str = if elem.kind()? == .Array {
+                        let pair_c = elem
+                        let first = pair_c.next_elem()? ?? fail bonnx_wordpiece.Error.InvalidTokenizerJson { what: "BPE merge pair missing first token" }
+                        let a = first.as_str()?
+                        let second = pair_c.next_elem()? ?? fail bonnx_wordpiece.Error.InvalidTokenizerJson { what: "BPE merge pair missing second token" }
+                        let b = second.as_str()?
+                        "${a} ${b}"
+                    } else {
+                        elem.as_str()?
+                    }
+                    if !merges.contains_str(key) { merges.insert(key, rank) }
+                    rank += 1u64
+                },
+            }
+        }
+    }
+    let added: Map<str, i64> = Map.new<str, i64>()
+    if root.opt_field("added_tokens")? is .Some(ac) {
+        let cursor = ac
+        loop {
+            match cursor.next_elem()? {
+                .None => break,
+                .Some(elem) => {
+                    let content = elem.opt_str("content")?
+                    let id = elem.opt_i64("id")?
+                    if content is .Some(c) && id is .Some(v) {
+                        added.insert(c, v)
+                    }
+                },
+            }
+        }
+    }
+    let unk_id: i64 = vocab.lookup_str("<unk>") ?? 0i64
+    let id_to_token: Map<i64, str> = Map.new<i64, str>()
+    vocab.for_each { key, value => id_to_token.insert(value, key.clone()) }
+    added.for_each { key, value => {
+        id_to_token.insert(value, key.clone())
+        vocab.insert(key.clone(), value)
+    } }
+    let configured_ml: u64 = if root.opt_field("truncation")? is .Some(tc) {
+        if tc.opt_i64("max_length")? is .Some(v) && v > 0i64 { v.to_u64() } else { max_length }
+    } else { max_length }
+    let mut_pad_id: i64 = vocab.lookup_str("<pad>") ?? 0i64
+    let mut_pad_token: str = if vocab.contains_str("<pad>") { "<pad>" } else { "<pad>" }
+    let pad_left = false
+    let pad_length: u64 = 0u64
+    let pad_multiple: u64 = 0u64
+    if root.opt_field("padding")? is .Some(pc) {
+        if pc.opt_i64("pad_id")? is .Some(v) { mut_pad_id = v }
+        if pc.opt_str("pad_token")? is .Some(t) { mut_pad_token = t }
+        if pc.opt_str("direction")? is .Some(dir) && dir == "Left" { pad_left = true }
+        if pc.opt_i64("length")? is .Some(v) && v > 0i64 { pad_length = v.to_u64() }
+        if pc.opt_i64("pad_to_multiple_of")? is .Some(v) && v > 0i64 { pad_multiple = v.to_u64() }
+    }
+    if mut_pad_token == "<pad>" {
+        if id_to_token.lookup(mut_pad_id) is .Some(tok) && (vocab.contains_str("<pad>") || root.opt_field("padding")? is .Some(_)) {
+            mut_pad_token = tok
+        }
+    }
+    let opts = BpeConfig {
+        max_length: configured_ml,
+        pad_id: mut_pad_id,
+        pad_token: mut_pad_token,
+        pad_left,
+        pad_length,
+        pad_to_multiple_of: pad_multiple,
+    }
+    let (prefix_special, suffix_special) = parse_post_processor(root, vocab, id_to_token)?
+    Bpe {
+        vocab,
+        id_to_token,
+        merges,
+        added,
+        opts,
+        unk_id,
+        prefix_special,
+        suffix_special,
+    }
+}
+
+pub fn Bpe.vocab_size(w: Bpe) -> u64 { w.vocab.len() }
+pub fn Bpe.unk_id(w: Bpe) -> i64 { w.unk_id }
+pub fn Bpe.token_to_id(w: Bpe, token: str) -> Option<i64> { w.vocab.lookup_str(token) }
+pub fn Bpe.id_to_token(w: Bpe, id: i64) -> Option<str> { w.id_to_token.lookup(id) }
+
+fn bpe_added_at(w: Bpe, text: str, at: u64) -> Option<(str, i64, u64)> {
+    // Added tokens are usually few; pick the longest exact match at `at`.
+    let best_len: u64 = 0u64
+    let best_id = 0i64
+    let best_tok: str = ""
+    w.added.for_each { tok, id => {
+        let tl = tok.len()
+        if tl > best_len && at + tl <= text.len && text[at..at + tl] == tok {
+            best_len = tl
+            best_id = id
+            best_tok = tok.clone()
+        }
+    } }
+    if best_len == 0u64 { Option.None } else { Option.Some((best_tok, best_id, best_len)) }
+}
+
+pub fn Bpe.encode(w: Bpe, text: str, max_length: u64) -> bonnx_wordpiece.Encoding {
+    let limit = if max_length == 0u64 { w.opts.max_length } else { max_length }
+    let reserve = w.prefix_special.len() + w.suffix_special.len()
+    let body_limit = if limit > reserve { limit - reserve } else { 0u64 }
+    let ids: Vec<i64> = Vec.new<i64>()
+    let tokens: Vec<str> = Vec.new<str>()
+    for pair in w.prefix_special {
+        let (tok, id) = pair
+        if ids.len() < limit {
+            ids.push(id)
+            tokens.push(tok.clone())
+        }
+    }
+    let body_target = ids.len() + body_limit
+    let normal: str = ""
+    let at = 0u64
+    while at < text.len && ids.len() < body_target {
+        if bpe_added_at(w, text, at) is .Some(found) {
+            let (tok, id, len) = found
+            if normal.len() > 0u64 {
+                for chunk in bpe_pretokenize(normal) {
+                    bpe_encode_chunk(w, chunk, body_target, mut ids, mut tokens)
+                }
+                normal.clear()
+            }
+            if ids.len() < body_target {
+                ids.push(id)
+                tokens.push(tok)
+            }
+            at += len
+        } else {
+            let d: std.text.Decoded = std.text.decode_char(text, at)
+            normal.push(text[at..at + d.len])
+            at += d.len
+        }
+    }
+    if normal.len() > 0u64 && ids.len() < body_target {
+        for chunk in bpe_pretokenize(normal) {
+            bpe_encode_chunk(w, chunk, body_target, mut ids, mut tokens)
+        }
+    }
+    for pair in w.suffix_special {
+        let (tok, id) = pair
+        if ids.len() < limit {
+            ids.push(id)
+            tokens.push(tok.clone())
+        }
+    }
+    let n = ids.len()
+    bonnx_wordpiece.Encoding {
+        ids,
+        type_ids: Vec.filled(n, 0i64),
+        attention_mask: Vec.filled(n, 1i64),
+        tokens,
+    }
+}
+
+pub fn Bpe.encode_default(w: Bpe, text: str) -> bonnx_wordpiece.Encoding { w.encode(text, w.opts.max_length) }
+
+/// Sentence-pair encoding with segment 0 for `text_a` and 1 for `text_b`,
+/// truncating the longer segment first to stay within `max_length`. Passing
+/// `0` uses the configured `max_length` from `tokenizer.json`.
+pub fn Bpe.encode_pair(w: Bpe, text_a: str, text_b: str, max_length: u64) -> bonnx_wordpiece.Encoding {
+    let limit = if max_length == 0u64 { w.opts.max_length } else { max_length }
+    let a = w.encode(text_a, limit)
+    let b = w.encode(text_b, limit)
+    let len_a = a.ids.len()
+    let len_b = b.ids.len()
+    while len_a + len_b > limit {
+        if len_a >= len_b && len_a > 0u64 { len_a -= 1u64 }
+        else if len_b > 0u64 { len_b -= 1u64 }
+        else { break }
+    }
+    let total = len_a + len_b
+    let ids: Vec<i64> = Vec.with_capacity(total)
+    let tokens: Vec<str> = Vec.with_capacity(total)
+    let types: Vec<i64> = Vec.with_capacity(total)
+    let mask: Vec<i64> = Vec.with_capacity(total)
+    for i in 0..len_a {
+        ids.push(a.ids[i])
+        tokens.push(a.tokens[i].clone())
+        types.push(0i64)
+        mask.push(1i64)
+    }
+    for i in 0..len_b {
+        ids.push(b.ids[i])
+        tokens.push(b.tokens[i].clone())
+        types.push(1i64)
+        mask.push(1i64)
+    }
+    bonnx_wordpiece.Encoding { ids, type_ids: types, attention_mask: mask, tokens }
+}
+
+priv fn parse_hex_nibble(c: u8) -> Option<u8> {
+    if c >= 48u8 && c <= 57u8 { Option.Some(c - 48u8) }
+    else if c >= 65u8 && c <= 70u8 { Option.Some(c - 55u8) }
+    else if c >= 97u8 && c <= 102u8 { Option.Some(c - 87u8) }
+    else { Option.None }
+}
+
+priv fn parse_byte_fallback(tok: str) -> Option<u8> {
+    if tok.len() != 6u64 { return Option.None }
+    if tok.byte(0u64) != 60u8 || tok.byte(1u64) != 48u8 || tok.byte(2u64) != 120u8 || tok.byte(5u64) != 62u8 {
+        return Option.None
+    }
+    let hi = parse_hex_nibble(tok.byte(3u64))?
+    let lo = parse_hex_nibble(tok.byte(4u64))?
+    Option.Some((hi << 4u8) | lo)
+}
+
+pub fn Bpe.decode(w: Bpe, ids: [i64], skip_special: bool) -> str {
+    let bytes = std.bytes.Bytes.new()
+    let saw_metaspace = false
+    for id in ids {
+        let tok: str = w.id_to_token.lookup(id) ?? ""
+        let is_added = w.added.contains_str(tok)
+        if skip_special && is_added { continue }
+        if is_added {
+            bytes.push_str(tok)
+            continue
+        }
+        if parse_byte_fallback(tok) is .Some(raw_b) {
+            bytes.push_byte(raw_b)
+            continue
+        }
+        let at = 0u64
+        let ok = true
+        let tmp = std.bytes.Bytes.new()
+        while at < tok.len {
+            let d: std.text.Decoded = std.text.decode_char(tok, at)
+            at += d.len
+            if bpe_cp_byte(d.c) is .Some(b) { tmp.push_byte(b) } else { ok = false; break }
+        }
+        if ok {
+            bytes.push_bytes(tmp.view_of())
+        } else {
+            // SentencePiece Metaspace BPE (Llama-2, Mistral, Gemma, TinyLlama): map ▁ (U+2581) -> ' '
+            let pos = 0u64
+            while pos < tok.len {
+                let d: std.text.Decoded = std.text.decode_char(tok, pos)
+                if d.c == 0x2581u32 {
+                    saw_metaspace = true
+                    bytes.push_byte(32u8)
+                } else {
+                    bytes.push_str(tok[pos..pos + d.len])
+                }
+                pos += d.len
+            }
+        }
+    }
+    let v = bytes.view_of()
+    let start: u64 = if saw_metaspace && v.len() > 0u64 && v[0u64] == 32u8 { 1u64 } else { 0u64 }
+    std.text.from_utf8_slice(v[start..v.len()]) ?? ""
+}
+
+pub fn Bpe.pad(w: Bpe, move enc: bonnx_wordpiece.Encoding, length: u64) -> bonnx_wordpiece.Encoding {
+    enc.pad_to_sided(length, w.opts.pad_id, w.opts.pad_token, w.opts.pad_left)
+}
+
+pub fn Bpe.encode_batch(
+    w: Bpe,
+    texts: [str],
+    max_length: u64,
+    pad_to_longest: bool,
+) -> Vec<bonnx_wordpiece.Encoding> {
+    let out: Vec<bonnx_wordpiece.Encoding> = Vec.with_capacity(texts.len())
+    let longest: u64 = 0u64
+    for text in texts {
+        let enc = w.encode(text, max_length)
+        let len = enc.ids.len()
+        if len > longest { longest = len }
+        out.push(enc)
+    }
+    if pad_to_longest {
+        let target: u64 = if w.opts.pad_length > 0u64 { w.opts.pad_length } else { longest }
+        if w.opts.pad_to_multiple_of > 0u64 {
+            let mult = w.opts.pad_to_multiple_of
+            let rem = target % mult
+            if rem != 0u64 { target += mult - rem }
+        }
+        for i in 0..out.len() {
+            let enc = out[i].clone()
+            out[i] = w.pad(move enc, target)
+        }
+    }
+    out
+}
+
+/// Unified tokenizer wrapper dispatching bonnx_wordpiece.WordPiece, byte-level BPE, or Unigram.
+pub enum Tokenizer {
+    WordPiece(bonnx_wordpiece.WordPiece)
+    Bpe(Bpe)
+    Unigram(Unigram)
+}
+
+/// Load a HuggingFace `tokenizer.json` document into the matching tokenizer variant.
+pub fn Tokenizer.from_tokenizer_json(text: str, max_length: u64) -> Tokenizer fails { bonnx_wordpiece.Error, std.json.Bad } {
+    let model_type = tokenizer_model_type(text)?
+    if model_type == "BPE" {
+        Tokenizer.Bpe(Bpe.from_tokenizer_json(text, max_length)?)
+    } else if model_type == "Unigram" {
+        Tokenizer.Unigram(Unigram.from_tokenizer_json(text, max_length)?)
+    } else if model_type == "WordPiece" || model_type == "" {
+        Tokenizer.WordPiece(bonnx_wordpiece.WordPiece.from_tokenizer_json(text, max_length)?)
+    } else {
+        fail bonnx_wordpiece.Error.InvalidTokenizerJson { what: "unsupported tokenizer model type '${model_type}'" }
+    }
+}
+
+pub fn Tokenizer.vocab_size(t: Tokenizer) -> u64 {
+    match t {
+        .WordPiece(w) => w.vocab_size(),
+        .Bpe(b) => b.vocab_size(),
+        .Unigram(u) => u.vocab_size(),
+    }
+}
+
+pub fn Tokenizer.encode(t: Tokenizer, text: str, max_length: u64) -> bonnx_wordpiece.Encoding {
+    match t {
+        .WordPiece(w) => w.encode(text, max_length),
+        .Bpe(b) => b.encode(text, max_length),
+        .Unigram(u) => u.encode(text, max_length),
+    }
+}
+
+pub fn Tokenizer.encode_pair(t: Tokenizer, text_a: str, text_b: str, max_length: u64) -> bonnx_wordpiece.Encoding {
+    match t {
+        .WordPiece(w) => w.encode_pair(text_a, text_b, max_length),
+        .Bpe(b) => b.encode_pair(text_a, text_b, max_length),
+        .Unigram(u) => u.encode_pair(text_a, text_b, max_length),
+    }
+}
+
+pub fn Tokenizer.decode(t: Tokenizer, ids: [i64], skip_special: bool) -> str {
+    match t {
+        .WordPiece(w) => w.decode(ids, skip_special),
+        .Bpe(b) => b.decode(ids, skip_special),
+        .Unigram(u) => u.decode(ids, skip_special),
+    }
+}

@@ -1,0 +1,215 @@
+---
+title: "Reranker Adapters"
+description: "Optional cross-encoder query/document scoring helpers and one-shot reranking calls."
+---
+
+<Callout type="info">
+**7** exported C functions (`bonnx.h`, **v0.1.0**).
+</Callout>
+
+## `bonnx_rerank_f32` [#c-bonnx-rerank-f32]
+
+<ApiFunction name="bonnx_rerank_f32" badge="export" label="extern C">
+
+```c
+int32_t bonnx_rerank_f32(
+  const uint8_t *model_bytes_ptr,
+  size_t model_bytes_len,
+  const uint8_t *tok_json_ptr,
+  size_t tok_json_len,
+  const uint8_t *query_ptr,
+  size_t query_len,
+  const uint8_t *doc_ptr,
+  size_t doc_len,
+  uint32_t max_len,
+  float *out_score_ptr,
+  size_t out_score_len
+);
+```
+
+Run an in-memory cross-encoder reranker on `(query, doc)` and write the sigmoid probability to `out_score[0]`. Returns `0` on success, or negative.
+
+<div>
+<ApiParam name="model_bytes_ptr" type="const uint8_t *" />
+<ApiParam name="model_bytes_len" type="size_t" />
+<ApiParam name="tok_json_ptr" type="const uint8_t *" />
+<ApiParam name="tok_json_len" type="size_t" />
+<ApiParam name="query_ptr" type="const uint8_t *" />
+<ApiParam name="query_len" type="size_t" />
+<ApiParam name="doc_ptr" type="const uint8_t *" />
+<ApiParam name="doc_len" type="size_t" />
+<ApiParam name="max_len" type="uint32_t" />
+<ApiParam name="out_score_ptr" type="float *" />
+<ApiParam name="out_score_len" type="size_t" />
+</div>
+
+<ApiReturn type="int32_t" />
+</ApiFunction>
+
+## `bonnx_reranker_free` [#c-bonnx-reranker-free]
+
+<ApiFunction name="bonnx_reranker_free" badge="export" label="extern C">
+
+```c
+int32_t bonnx_reranker_free(uint64_t handle);
+```
+
+Destroy a handle returned by `bonnx_reranker_open`. Returns `0` on success or `ERR_BAD_HANDLE` (`-8`) if invalid or already freed.
+
+<div>
+<ApiParam name="handle" type="uint64_t" />
+</div>
+
+<ApiReturn type="int32_t" />
+</ApiFunction>
+
+## `bonnx_reranker_open` [#c-bonnx-reranker-open]
+
+<ApiFunction name="bonnx_reranker_open" badge="export" label="extern C">
+
+```c
+uint64_t bonnx_reranker_open(
+  const uint8_t *model_bytes_ptr,
+  size_t model_bytes_len,
+  const uint8_t *tok_json_ptr,
+  size_t tok_json_len,
+  uint32_t max_len
+);
+```
+
+Open a reusable cross-encoder reranker session. Returns an opaque handle (`\> 0`), or `0` on failure. Release with `bonnx_reranker_free`.
+
+<div>
+<ApiParam name="model_bytes_ptr" type="const uint8_t *" />
+<ApiParam name="model_bytes_len" type="size_t" />
+<ApiParam name="tok_json_ptr" type="const uint8_t *" />
+<ApiParam name="tok_json_len" type="size_t" />
+<ApiParam name="max_len" type="uint32_t" />
+</div>
+
+<ApiReturn type="uint64_t" />
+</ApiFunction>
+
+## `bonnx_reranker_open_bundle` [#c-bonnx-reranker-open-bundle]
+
+<ApiFunction name="bonnx_reranker_open_bundle" badge="export" label="extern C">
+
+```c
+uint64_t bonnx_reranker_open_bundle(
+  const uint8_t *bundle_bytes_ptr,
+  size_t bundle_bytes_len,
+  uint32_t max_len_override
+);
+```
+
+Open a reusable reranker session from a `.bonnx` bundle.
+
+<div>
+<ApiParam name="bundle_bytes_ptr" type="const uint8_t *" />
+<ApiParam name="bundle_bytes_len" type="size_t" />
+<ApiParam name="max_len_override" type="uint32_t" />
+</div>
+
+<ApiReturn type="uint64_t" />
+</ApiFunction>
+
+## `bonnx_reranker_open_external` [#c-bonnx-reranker-open-external]
+
+<ApiFunction name="bonnx_reranker_open_external" badge="export" label="extern C">
+
+```c
+uint64_t bonnx_reranker_open_external(
+  const uint8_t *model_bytes_ptr,
+  size_t model_bytes_len,
+  const uint8_t *ext_name_ptr,
+  size_t ext_name_len,
+  const uint8_t *ext_bytes_ptr,
+  size_t ext_bytes_len,
+  const uint8_t *tok_json_ptr,
+  size_t tok_json_len,
+  uint32_t max_len
+);
+```
+
+Open a reusable reranker session from an ONNX model plus one external blob.
+
+<div>
+<ApiParam name="model_bytes_ptr" type="const uint8_t *" />
+<ApiParam name="model_bytes_len" type="size_t" />
+<ApiParam name="ext_name_ptr" type="const uint8_t *" />
+<ApiParam name="ext_name_len" type="size_t" />
+<ApiParam name="ext_bytes_ptr" type="const uint8_t *" />
+<ApiParam name="ext_bytes_len" type="size_t" />
+<ApiParam name="tok_json_ptr" type="const uint8_t *" />
+<ApiParam name="tok_json_len" type="size_t" />
+<ApiParam name="max_len" type="uint32_t" />
+</div>
+
+<ApiReturn type="uint64_t" />
+</ApiFunction>
+
+## `bonnx_reranker_score_batch_f32` [#c-bonnx-reranker-score-batch-f32]
+
+<ApiFunction name="bonnx_reranker_score_batch_f32" badge="export" label="extern C">
+
+```c
+int64_t bonnx_reranker_score_batch_f32(
+  uint64_t handle,
+  const uint8_t *query_ptr,
+  size_t query_len,
+  const uint8_t *docs_blob_ptr,
+  size_t docs_blob_len,
+  const uint32_t *lengths_ptr,
+  size_t lengths_len,
+  float *out_scores_ptr,
+  size_t out_scores_len
+);
+```
+
+Score a batch of `(query, doc)` pairs in one call. Documents are concatenated inside `docs_blob` with byte lengths in `lengths`. Returns scores written.
+
+<div>
+<ApiParam name="handle" type="uint64_t" />
+<ApiParam name="query_ptr" type="const uint8_t *" />
+<ApiParam name="query_len" type="size_t" />
+<ApiParam name="docs_blob_ptr" type="const uint8_t *" />
+<ApiParam name="docs_blob_len" type="size_t" />
+<ApiParam name="lengths_ptr" type="const uint32_t *" />
+<ApiParam name="lengths_len" type="size_t" />
+<ApiParam name="out_scores_ptr" type="float *" />
+<ApiParam name="out_scores_len" type="size_t" />
+</div>
+
+<ApiReturn type="int64_t" />
+</ApiFunction>
+
+## `bonnx_reranker_score_f32` [#c-bonnx-reranker-score-f32]
+
+<ApiFunction name="bonnx_reranker_score_f32" badge="export" label="extern C">
+
+```c
+int32_t bonnx_reranker_score_f32(
+  uint64_t handle,
+  const uint8_t *query_ptr,
+  size_t query_len,
+  const uint8_t *doc_ptr,
+  size_t doc_len,
+  float *out_score_ptr,
+  size_t out_score_len
+);
+```
+
+Score `(query, doc)` using a previously opened `bonnx_reranker_open` handle. Returns `0` on success, or a negative error code.
+
+<div>
+<ApiParam name="handle" type="uint64_t" />
+<ApiParam name="query_ptr" type="const uint8_t *" />
+<ApiParam name="query_len" type="size_t" />
+<ApiParam name="doc_ptr" type="const uint8_t *" />
+<ApiParam name="doc_len" type="size_t" />
+<ApiParam name="out_score_ptr" type="float *" />
+<ApiParam name="out_score_len" type="size_t" />
+</div>
+
+<ApiReturn type="int32_t" />
+</ApiFunction>

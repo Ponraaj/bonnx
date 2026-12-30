@@ -1,0 +1,305 @@
+namespace bonnx_tools
+
+priv struct InferredType {
+    elem_type: i32,
+    dims: Vec<i64>,
+    known_dims: bool,
+}
+
+priv fn make_value_info(move name: str, it: InferredType) -> bonnx_model.ValueInfo {
+    let shape_dims: Vec<bonnx_model.Dim> = Vec.with_capacity(it.dims.len())
+    if it.known_dims {
+        for d in it.dims {
+            if d >= 0i64 { shape_dims.push(bonnx_model.Dim { value: Option.Some(d) }) }
+            else { shape_dims.push(bonnx_model.Dim {}) }
+        }
+    }
+    bonnx_model.ValueInfo {
+        name,
+        elem_type: Option.Some(it.elem_type),
+        shape: bonnx_model.TensorShape {
+            dims: shape_dims,
+            unknown_rank: !it.known_dims,
+            present: it.known_dims,
+        },
+    }
+}
+
+priv fn extract_value_info_type(vi: bonnx_model.ValueInfo) -> Option<InferredType> {
+    if vi.elem_type is .Some(elem_type) {
+        if !vi.shape.present || vi.shape.unknown_rank {
+            return Option.Some(InferredType { elem_type, dims: [], known_dims: false })
+        }
+        let dims: Vec<i64> = Vec.with_capacity(vi.shape.dims.len())
+        for d in vi.shape.dims {
+            dims.push(d.value ?? -1i64)
+        }
+        return Option.Some(InferredType { elem_type, dims, known_dims: true })
+    }
+    Option.None
+}
+
+priv fn broadcast_dims(a: [i64], b: [i64]) -> Vec<i64> {
+    let ra = a.len()
+    let rb = b.len()
+    let r = if ra > rb { ra } else { rb }
+    let out: Vec<i64> = Vec.with_capacity(r)
+    for i in 0..r {
+        let da = if i + ra >= r { a[i + ra - r] } else { 1i64 }
+        let db = if i + rb >= r { b[i + rb - r] } else { 1i64 }
+        if da == db { out.push(da) }
+        else if da == 1i64 { out.push(db) }
+        else if db == 1i64 { out.push(da) }
+        else if da < 0i64 || db < 0i64 { out.push(-1i64) }
+        else { out.push(da) }
+    }
+    out
+}
+
+priv fn tensor_int64_values(t: bonnx_model.Tensor) -> Option<Vec<i64>> {
+    if t.data_type != 7i32 { return Option.None }
+    if t.int64_data.len() > 0u64 {
+        let out: Vec<i64> = Vec.with_capacity(t.int64_data.len())
+        for v in t.int64_data { out.push(v) }
+        return Option.Some(out)
+    }
+    if t.raw_data.len() > 0u64 && t.raw_data.len() % 8u64 == 0u64 {
+        let count = t.raw_data.len() / 8u64
+        let out: Vec<i64> = Vec.with_capacity(count)
+        let rb = t.raw_data.view_of()
+        for i in 0..count {
+            let v: u64 = 0u64
+            for s in 0..8u64 {
+                v = v | (rb[i * 8u64 + s].to_u64() << (s * 8u64))
+            }
+            out.push(v.to_i64())
+        }
+        return Option.Some(out)
+    }
+    Option.None
+}
+
+priv fn attr_int_opt(attrs: [bonnx_model.Attribute], name: str) -> Option<i64> {
+    for a in attrs {
+        if a.name == name { return a.i }
+    }
+    Option.None
+}
+
+priv fn attr_ints_opt(attrs: [bonnx_model.Attribute], name: str) -> Option<Vec<i64>> {
+    for a in attrs {
+        if a.name == name && a.ints.len() > 0u64 {
+            let out: Vec<i64> = Vec.with_capacity(a.ints.len())
+            for v in a.ints { out.push(v) }
+            return Option.Some(out)
+        }
+    }
+    Option.None
+}
+
+/// Forward-propagate tensor element types and shapes through a graph's main
+/// node list, populating missing `value_info` entries. Returns the updated
+/// graph and the number of newly inferred intermediate tensors.
+pub fn infer_graph_shapes(move g: bonnx_model.Graph) -> (bonnx_model.Graph, u64) {
+    let known: Map<str, InferredType> = Map.new<str, InferredType>()
+    let existing_vi: Map<str, bool> = Map.new<str, bool>()
+    let existing_io: Map<str, bool> = Map.new<str, bool>()
+    let const_i64: Map<str, Vec<i64>> = Map.new<str, Vec<i64>>()
+
+    for inp in g.inputs {
+        if inp.name.len() > 0u64 {
+            existing_io.insert(inp.name.clone(), true)
+            if extract_value_info_type(inp) is .Some(it) { known.insert(inp.name.clone(), it) }
+        }
+    }
+    for out in g.outputs {
+        if out.name.len() > 0u64 { existing_io.insert(out.name.clone(), true) }
+    }
+    for vi in g.value_info {
+        if vi.name.len() > 0u64 {
+            existing_vi.insert(vi.name.clone(), true)
+            if extract_value_info_type(vi) is .Some(it) { known.insert(vi.name.clone(), it) }
+        }
+    }
+    for t in g.initializers {
+        if t.name.len() > 0u64 && t.data_type > 0i32 {
+            let dims: Vec<i64> = Vec.with_capacity(t.dims.len())
+            for d in t.dims { dims.push(d) }
+            known.insert(t.name.clone(), InferredType { elem_type: t.data_type, dims, known_dims: true })
+            if tensor_int64_values(t) is .Some(iv) {
+                const_i64.insert(t.name.clone(), iv)
+            }
+        }
+    }
+
+    let added_vi: Vec<bonnx_model.ValueInfo> = Vec.new<bonnx_model.ValueInfo>()
+    let inferred_count: u64 = 0u64
+
+    for node in g.nodes {
+        let op = node.op_type
+        if node.outputs.len() == 0u64 { continue }
+        let out0 = node.outputs[0]
+        let out_type: Option<InferredType> = Option.None
+
+        if op == "Add" || op == "Sub" || op == "Mul" || op == "Div" || op == "Pow" || op == "Max" || op == "Min" {
+            if node.inputs.len() >= 2u64 {
+                if known.lookup_str(node.inputs[0]) is .Some(a) && known.lookup_str(node.inputs[1]) is .Some(b) {
+                    if a.known_dims && b.known_dims {
+                        out_type = Option.Some(InferredType {
+                            elem_type: a.elem_type,
+                            dims: broadcast_dims(a.dims.view_of(), b.dims.view_of()),
+                            known_dims: true,
+                        })
+                    } else {
+                        out_type = Option.Some(InferredType { elem_type: a.elem_type, dims: [], known_dims: false })
+                    }
+                }
+            }
+        } else if op == "Relu" || op == "Erf" || op == "Sqrt" || op == "Exp" || op == "Tanh" || op == "Abs" || op == "Neg"
+            || op == "Softmax" || op == "LogSoftmax" || op == "LayerNormalization" || op == "Dropout"
+            || op == "Identity" || op == "DequantizeLinear" {
+            if node.inputs.len() >= 1u64 {
+                if known.lookup_str(node.inputs[0]) is .Some(a) {
+                    let et = if op == "DequantizeLinear" { 1i32 } else { a.elem_type }
+                    out_type = Option.Some(InferredType { elem_type: et, dims: a.dims.clone(), known_dims: a.known_dims })
+                }
+            }
+        } else if op == "Cast" {
+            if node.inputs.len() >= 1u64 {
+                if attr_int_opt(node.attributes, "to") is .Some(to_dt) {
+                    if known.lookup_str(node.inputs[0]) is .Some(a) {
+                        out_type = Option.Some(InferredType { elem_type: to_dt.to_i32(), dims: a.dims.clone(), known_dims: a.known_dims })
+                    }
+                }
+            }
+        } else if op == "MatMul" || op == "MatMulInteger" {
+            if node.inputs.len() >= 2u64 {
+                if known.lookup_str(node.inputs[0]) is .Some(a) && known.lookup_str(node.inputs[1]) is .Some(b) {
+                    let et = if op == "MatMulInteger" { 6i32 } else { a.elem_type }
+                    if a.known_dims && b.known_dims && a.dims.len() >= 2u64 && b.dims.len() >= 2u64 {
+                        let ar = a.dims.len()
+                        let br = b.dims.len()
+                        let ab: Vec<i64> = Vec.with_capacity(ar - 2u64)
+                        for i in 0..ar - 2u64 { ab.push(a.dims[i]) }
+                        let bb: Vec<i64> = Vec.with_capacity(br - 2u64)
+                        for i in 0..br - 2u64 { bb.push(b.dims[i]) }
+                        let dims = broadcast_dims(ab.view_of(), bb.view_of())
+                        dims.push(a.dims[ar - 2u64])
+                        dims.push(b.dims[br - 1u64])
+                        out_type = Option.Some(InferredType { elem_type: et, dims, known_dims: true })
+                    } else {
+                        out_type = Option.Some(InferredType { elem_type: et, dims: [], known_dims: false })
+                    }
+                }
+            }
+        } else if op == "Transpose" {
+            if node.inputs.len() >= 1u64 {
+                if known.lookup_str(node.inputs[0]) is .Some(a) && a.known_dims {
+                    let r = a.dims.len()
+                    let dims: Vec<i64> = Vec.with_capacity(r)
+                    if attr_ints_opt(node.attributes, "perm") is .Some(perm) && perm.len() == r {
+                        for p in perm {
+                            let idx = if p < 0i64 { (p + r.to_i64()).to_u64() } else { p.to_u64() }
+                            if idx < r { dims.push(a.dims[idx]) } else { dims.push(-1i64) }
+                        }
+                    } else {
+                        let k = r
+                        while k > 0u64 { k -= 1u64; dims.push(a.dims[k]) }
+                    }
+                    out_type = Option.Some(InferredType { elem_type: a.elem_type, dims, known_dims: true })
+                }
+            }
+        } else if op == "Shape" {
+            if node.inputs.len() >= 1u64 {
+                if known.lookup_str(node.inputs[0]) is .Some(a) && a.known_dims {
+                    let rank = a.dims.len().to_i64()
+                    out_type = Option.Some(InferredType { elem_type: 7i32, dims: [rank], known_dims: true })
+                }
+            }
+        } else if op == "ReduceMean" || op == "ReduceSum" {
+            if node.inputs.len() >= 1u64 {
+                if known.lookup_str(node.inputs[0]) is .Some(a) {
+                    out_type = Option.Some(InferredType { elem_type: a.elem_type, dims: [], known_dims: false })
+                }
+            }
+        } else if op == "Reshape" {
+            if node.inputs.len() >= 2u64 {
+                if known.lookup_str(node.inputs[0]) is .Some(a) {
+                    if const_i64.lookup_str(node.inputs[1]) is .Some(target) {
+                        out_type = Option.Some(InferredType { elem_type: a.elem_type, dims: target, known_dims: true })
+                    } else {
+                        out_type = Option.Some(InferredType { elem_type: a.elem_type, dims: [], known_dims: false })
+                    }
+                }
+            }
+        } else if op == "DynamicQuantizeLinear" {
+            if node.inputs.len() >= 1u64 && node.outputs.len() >= 3u64 {
+                if known.lookup_str(node.inputs[0]) is .Some(a) {
+                    let q_t = InferredType { elem_type: 2i32, dims: a.dims.clone(), known_dims: a.known_dims }
+                    let s_t = InferredType { elem_type: 1i32, dims: [], known_dims: true }
+                    let z_t = InferredType { elem_type: 2i32, dims: [], known_dims: true }
+                    let types = [q_t, s_t, z_t]
+                    for oi in 0..3u64 {
+                        let nm = node.outputs[oi]
+                        if nm.len() > 0u64 && !known.contains_str(nm) {
+                            known.insert(nm.clone(), types[oi].clone())
+                            if !existing_vi.contains_str(nm) && !existing_io.contains_str(nm) {
+                                added_vi.push(make_value_info(nm.clone(), types[oi].clone()))
+                                existing_vi.insert(nm.clone(), true)
+                                inferred_count += 1u64
+                            }
+                        }
+                    }
+                }
+            }
+            continue
+        }
+
+        if out0.len() > 0u64 && out_type is .Some(it) {
+            if !known.contains_str(out0) {
+                known.insert(out0.clone(), it.clone())
+                if !existing_vi.contains_str(out0) && !existing_io.contains_str(out0) {
+                    added_vi.push(make_value_info(out0.clone(), it))
+                    existing_vi.insert(out0.clone(), true)
+                    inferred_count += 1u64
+                }
+            }
+        }
+    }
+
+    let value_info = g.value_info
+    for vi in move added_vi { value_info.push(vi) }
+    let out_graph = bonnx_model.Graph {
+        name: g.name,
+        nodes: g.nodes,
+        initializers: g.initializers,
+        sparse_initializers: g.sparse_initializers,
+        inputs: g.inputs,
+        outputs: g.outputs,
+        value_info,
+        quantization_annotations: g.quantization_annotations,
+        metadata_props: g.metadata_props,
+        doc_string: g.doc_string,
+    }
+    (out_graph, inferred_count)
+}
+
+/// Infer missing `value_info` tensor types and shapes in a model's main graph.
+pub fn infer_model_shapes(move m: bonnx_model.Model) -> (bonnx_model.Model, u64) {
+    let (graph, count) = infer_graph_shapes(m.graph)
+    let model = bonnx_model.Model {
+        ir_version: m.ir_version,
+        opsets: m.opsets,
+        producer_name: m.producer_name,
+        producer_version: m.producer_version,
+        domain: m.domain,
+        model_version: m.model_version,
+        doc_string: m.doc_string,
+        graph,
+        metadata: m.metadata,
+        training_info: m.training_info,
+        functions: m.functions,
+        configurations: m.configurations,
+    }
+    (model, count)
+}

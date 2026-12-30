@@ -1,0 +1,403 @@
+namespace bonnx_tools
+
+priv fn tiny_model_bytes() -> Vec<u8> {
+    [
+        8u8, 6, 18, 10, 98, 111, 110, 110, 120, 45, 116, 101, 115, 116, 26, 5, 48, 46, 49,
+        46, 48, 58, 89, 10, 20, 10, 1, 120, 10, 1, 98, 18, 1, 121, 26, 4, 97, 100, 100,
+        48, 34, 3, 65, 100, 100, 18, 4, 116, 105, 110, 121, 42, 17, 8, 2, 16, 1, 66, 1,
+        98, 74, 8, 0, 0, 128, 63, 0, 0, 0, 64, 90, 19, 10, 1, 120, 18, 14, 10, 12, 8, 1,
+        18, 8, 10, 2, 8, 1, 10, 2, 8, 2, 98, 19, 10, 1, 121, 18, 14, 10, 12, 8, 1, 18, 8,
+        10, 2, 8, 1, 10, 2, 8, 2, 66, 2, 16, 11,
+    ]
+}
+
+test "decode a minimal ONNX model and its graph/initializer" {
+    let m = bonnx_model.Model.decode(tiny_model_bytes())?
+    assert m.ir_version == 6i64
+    assert m.producer_name == "bonnx-test"
+    assert m.producer_version == "0.1.0"
+    assert m.opset_version("") == Option.Some(11i64)
+    assert m.opset_version("custom") == Option.None
+    assert m.graph.name == "tiny"
+    assert m.graph.nodes.len() == 1u64
+    assert m.graph.node_count("Add") == 1u64
+    assert m.graph.ops() == ["Add"]
+    assert m.graph.inputs.len() == 1u64
+    assert m.graph.outputs.len() == 1u64
+    let x = m.graph.inputs[0]
+    assert x.name == "x"
+    assert x.elem_type == Option.Some(1i32)
+    assert x.shape.dims.len() == 2u64
+    assert x.shape.dims[0].value == Option.Some(1i64)
+    assert x.shape.dims[1].value == Option.Some(2i64)
+    assert x.shape_string() == "[1,2]"
+    let y = m.graph.outputs[0]
+    assert y.name == "y" && y.elem_type == Option.Some(1i32)
+    let node = m.graph.nodes[0]
+    assert node.name == "add0"
+    assert node.op_type == "Add"
+    assert node.inputs == ["x", "b"]
+    assert node.outputs == ["y"]
+    let b = m.initializer("b") ?? bonnx_model.Tensor {}
+    assert b.name == "b"
+    assert b.data_type == 1i32
+    assert b.dims == [2i64]
+    assert b.raw_data.len() == 8u64
+    assert b.raw_data[0] == 0u8 && b.raw_data[2] == 128u8 && b.raw_data[3] == 63u8
+    assert m.initializer("missing") == Option.None
+    let summary = m.summarize()
+    assert summary.contains("nodes=1 initializers=1")
+    assert summary.contains("ops=Add")
+    assert summary.contains("x:1[1,2]")
+}
+
+test "missing graph and malformed input fail cleanly" {
+    let no_graph: Vec<u8> = [8u8, 6]
+    assert try { let _ = bonnx_model.Model.decode(no_graph)?; false } catch {
+        bonnx_model.Error.MissingGraph => true
+        _ => ?
+    }
+    let malformed: Vec<u8> = [8u8, 255]
+    assert try { let _ = bonnx_model.Model.decode(malformed)?; false } catch {
+        proto.Error { .. } => true
+        _ => ?
+    }
+}
+
+test "decode gzip and zstd compressed models and reject corrupt compression" {
+    let raw = tiny_model_bytes()
+    let gz = std.compress.gzip.compress(raw)
+    let mz = bonnx_model.Model.decode(gz)?
+    assert mz.producer_name == "bonnx-test"
+    assert mz.graph.ops() == ["Add"]
+    let zs = std.compress.zstd.compress(raw)
+    let ms = bonnx_model.Model.decode(zs)?
+    assert ms.ir_version == 6i64
+    assert ms.graph.node_count("Add") == 1u64
+    let corrupt: Vec<u8> = [0x1fu8, 0x8bu8, 0u8, 0u8, 0u8, 0u8]
+    assert try { let _ = bonnx_model.Model.decode(corrupt)?; false } catch {
+        bonnx_model.Error.DecompressFailed { .. } => true
+        _ => ?
+    }
+}
+
+test "operator registry and model validation cover full ONNX schema" {
+    assert operator_count() == 235u64
+    assert find_operator("", "Add") is .Some(_)
+    assert find_operator("ai.onnx", "LayerNormalization") is .Some(_)
+    assert find_operator("ai.onnx.ml", "TreeEnsemble") is .Some(_)
+    assert find_operator("ai.onnx.preview.training", "Adam") is .Some(_)
+    assert find_operator("ai.onnx", "DefinitelyNotAnOp") is .None
+    let m = bonnx_model.Model.decode(tiny_model_bytes())?
+    let report = validate(m, ["Add"])
+    assert report.ok
+    assert report.node_count == 1u64 && report.implemented_nodes == 1u64
+    assert report.unsupported_nodes == 0u64 && report.unknown_nodes == 0u64
+    let partial = validate(m, [])
+    assert !partial.ok && partial.unsupported_nodes == 1u64
+}
+
+test "model check rejects opset mismatch, duplicates, bad initializers, and subgraph faults" {
+    // 1. Opset since_version mismatch (LayerNormalization needs opset >= 17).
+    let opset_bad = bonnx_model.Model {
+        ir_version: 8i64,
+        opsets: [bonnx_model.OpsetImport { domain: "", version: 11i64 }],
+        graph: bonnx_model.Graph {
+            name: "opset_bad",
+            nodes: [bonnx_model.Node { op_type: "LayerNormalization", inputs: ["x", "s", "b"], outputs: ["y"] }],
+            inputs: [bonnx_model.ValueInfo { name: "x" }, bonnx_model.ValueInfo { name: "s" }, bonnx_model.ValueInfo { name: "b" }],
+            outputs: [bonnx_model.ValueInfo { name: "y" }],
+        },
+    }
+    let r_opset = validate(opset_bad, ["LayerNormalization"])
+    assert !r_opset.ok
+    assert r_opset.errors.len() > 0u64
+
+    // 2. Duplicate graph input, output, and initializer.
+    let dup = bonnx_model.Model {
+        ir_version: 8i64,
+        opsets: [bonnx_model.OpsetImport { domain: "", version: 17i64 }],
+        graph: bonnx_model.Graph {
+            name: "dup",
+            nodes: [bonnx_model.Node { op_type: "Add", inputs: ["x", "w"], outputs: ["y"] }],
+            initializers: [
+                bonnx_model.Tensor { name: "w", dims: [1i64], data_type: 1i32, float_data: [1.0f32] },
+                bonnx_model.Tensor { name: "w", dims: [1i64], data_type: 1i32, float_data: [2.0f32] },
+            ],
+            inputs: [bonnx_model.ValueInfo { name: "x" }, bonnx_model.ValueInfo { name: "x" }],
+            outputs: [bonnx_model.ValueInfo { name: "y" }, bonnx_model.ValueInfo { name: "y" }],
+        },
+    }
+    let r_dup = validate(dup, ["Add"])
+    assert !r_dup.ok
+    assert r_dup.errors.len() >= 3u64
+
+    // 3. Initializer integrity: unknown dtype, negative dim, raw_data byte mismatch, missing payload.
+    let bad_init = bonnx_model.Model {
+        ir_version: 8i64,
+        opsets: [bonnx_model.OpsetImport { domain: "", version: 17i64 }],
+        graph: bonnx_model.Graph {
+            name: "bad_init",
+            initializers: [
+                bonnx_model.Tensor { name: "unk", dims: [1i64], data_type: 999i32, raw_data: [0u8] },
+                bonnx_model.Tensor { name: "neg", dims: [-2i64], data_type: 1i32, raw_data: [0u8, 0u8, 0u8, 0u8] },
+                bonnx_model.Tensor { name: "short", dims: [2i64], data_type: 1i32, raw_data: [0u8, 0u8, 0u8, 0u8] },
+                bonnx_model.Tensor { name: "empty", dims: [2i64], data_type: 1i32 },
+            ],
+            outputs: [bonnx_model.ValueInfo { name: "short" }],
+        },
+    }
+    let r_init = validate(bad_init, [])
+    assert !r_init.ok
+    assert r_init.errors.len() == 4u64
+
+    // 4. Bool initializer (1 byte/elem in ONNX) and stripped snapshot tensor pass cleanly.
+    let good_init = bonnx_model.Model {
+        ir_version: 8i64,
+        opsets: [bonnx_model.OpsetImport { domain: "", version: 17i64 }],
+        graph: bonnx_model.Graph {
+            name: "good_init",
+            initializers: [
+                bonnx_model.Tensor { name: "flag", dims: [3i64], data_type: 9i32, raw_data: [1u8, 0u8, 1u8] },
+                bonnx_model.Tensor {
+                    name: "snap_w",
+                    dims: [2i64, 2i64],
+                    data_type: 3i32,
+                    external_data: [bonnx_model.StringEntry { key: "bonnx_snapshot", value: "1" }],
+                },
+            ],
+            outputs: [bonnx_model.ValueInfo { name: "flag" }],
+        },
+    }
+    let r_good = validate(good_init, [])
+    assert r_good.ok
+
+    // 5. Recursive control-flow subgraph validation catches unsupported/unknown ops inside If.then_branch.
+    let then_g = bonnx_model.Graph {
+        name: "then",
+        nodes: [bonnx_model.Node { op_type: "FakeSubgraphOp", inputs: ["x"], outputs: ["z"] }],
+        outputs: [bonnx_model.ValueInfo { name: "z" }],
+    }
+    let sub_model = bonnx_model.Model {
+        ir_version: 8i64,
+        opsets: [bonnx_model.OpsetImport { domain: "", version: 17i64 }],
+        graph: bonnx_model.Graph {
+            name: "sub",
+            nodes: [
+                bonnx_model.Node {
+                    op_type: "If",
+                    inputs: ["c"],
+                    outputs: ["y"],
+                    attributes: [bonnx_model.Attribute { name: "then_branch", graph: .Some(Box.new(move then_g)) }],
+                },
+            ],
+            inputs: [bonnx_model.ValueInfo { name: "c" }, bonnx_model.ValueInfo { name: "x" }],
+            outputs: [bonnx_model.ValueInfo { name: "y" }],
+        },
+    }
+    let r_sub = validate(sub_model, ["If"])
+    assert !r_sub.ok
+    assert r_sub.unknown_nodes == 1u64
+}
+
+test "encode round-trips a decoded model and compressed encoding" {
+    let m = bonnx_model.Model.decode(tiny_model_bytes())?
+    let encoded = encode_model(m)
+    let back = bonnx_model.Model.decode(encoded)?
+    assert back.ir_version == m.ir_version
+    assert back.producer_name == m.producer_name
+    assert back.graph.name == m.graph.name
+    assert back.graph.nodes.len() == 1u64
+    assert back.graph.nodes[0].op_type == "Add"
+    assert back.graph.nodes[0].inputs == ["x", "b"]
+    assert back.graph.nodes[0].outputs == ["y"]
+    assert back.graph.inputs[0].shape_string() == "[1,2]"
+    let b = back.initializer("b") ?? bonnx_model.Tensor {}
+    assert b.data_type == 1i32 && b.dims == [2i64]
+    assert b.raw_data == (m.initializer("b") ?? bonnx_model.Tensor {}).raw_data
+    let zipped = encode_model_compressed(m)
+    let from_zip = bonnx_model.Model.decode(zipped)?
+    assert from_zip.graph.ops() == ["Add"]
+}
+
+test "prune_unused removes dead nodes and unused initializers" {
+    let model = bonnx_model.Model {
+        ir_version: 8i64,
+        graph: bonnx_model.Graph {
+            name: "prune",
+            nodes: [
+                bonnx_model.Node { op_type: "Add", inputs: ["x", "used"], outputs: ["y"] },
+                bonnx_model.Node { op_type: "Mul", inputs: ["x", "dead"], outputs: ["unused"] },
+            ],
+            initializers: [
+                bonnx_model.Tensor { name: "used", dims: [], data_type: 1i32, float_data: [2.0f32] },
+                bonnx_model.Tensor { name: "dead", dims: [], data_type: 1i32, float_data: [3.0f32] },
+            ],
+            inputs: [bonnx_model.ValueInfo { name: "x" }],
+            outputs: [bonnx_model.ValueInfo { name: "y" }],
+        },
+    }
+    let pruned = model.prune_unused()
+    assert pruned.graph.nodes.len() == 1u64
+    assert pruned.graph.nodes[0].op_type == "Add"
+    assert pruned.graph.initializers.len() == 1u64
+    assert pruned.graph.initializers[0].name == "used"
+    assert pruned.graph.outputs[0].name == "y"
+}
+
+test "bonnx_model.Model.pack_external moves large initializers into aligned external blob" {
+    let big: Vec<u8> = Vec.filled(16u64, 7u8)
+    let small: Vec<u8> = Vec.filled(4u64, 3u8)
+    let model = bonnx_model.Model {
+        ir_version: 9i64,
+        opsets: [bonnx_model.OpsetImport { domain: "", version: 17i64 }],
+        graph: bonnx_model.Graph {
+            name: "ext",
+            initializers: [
+                bonnx_model.Tensor { name: "small", dims: [4i64], data_type: 2i32, raw_data: small },
+                bonnx_model.Tensor { name: "big", dims: [4i64], data_type: 1i32, raw_data: big },
+            ],
+            outputs: [bonnx_model.ValueInfo { name: "big" }],
+        },
+    }
+    let (packed, blob) = model.pack_external("weights.data", 8u64)
+    assert packed.graph.initializers[0].data_location == 0i32
+    assert packed.graph.initializers[0].raw_data.len() == 4u64
+    assert packed.graph.initializers[1].data_location == 1i32
+    assert packed.graph.initializers[1].raw_data.len() == 0u64
+    assert packed.graph.initializers[1].external_data.len() == 3u64
+    assert packed.graph.initializers[1].external_data[0].value == "weights.data"
+    assert packed.graph.initializers[1].external_data[1].value == "0"
+    assert packed.graph.initializers[1].external_data[2].value == "16"
+    assert blob.len() == 16u64
+}
+
+test "bonnx_model.Model.quantize_dynamic quantizes 2-D f32 MatMul weights to symmetric i8 [-64, 64] and shares DQ" {
+    let model = bonnx_model.Model {
+        ir_version: 9i64,
+        opsets: [bonnx_model.OpsetImport { domain: "", version: 17i64 }],
+        graph: bonnx_model.Graph {
+            name: "qd",
+            nodes: [
+                bonnx_model.Node { op_type: "MatMul", inputs: ["x", "w1"], outputs: ["q"] },
+                bonnx_model.Node { op_type: "MatMul", inputs: ["x", "w2"], outputs: ["k"] },
+                bonnx_model.Node { op_type: "Add", inputs: ["q", "k"], outputs: ["y"] },
+            ],
+            initializers: [
+                bonnx_model.Tensor { name: "w1", dims: [2i64, 2i64], data_type: 1i32, float_data: [1.0f32, -2.0f32, 0.5f32, 0.0f32] },
+                bonnx_model.Tensor { name: "w2", dims: [2i64, 2i64], data_type: 1i32, float_data: [0.0f32, 4.0f32, -4.0f32, 2.0f32] },
+            ],
+            inputs: [bonnx_model.ValueInfo { name: "x" }],
+            outputs: [bonnx_model.ValueInfo { name: "y" }],
+        },
+    }
+    let qm = model.quantize_dynamic()
+    let dq_count = 0u64
+    let mmi_count = 0u64
+    for node in qm.graph.nodes {
+        if node.op_type == "DynamicQuantizeLinear" { dq_count += 1u64 }
+        if node.op_type == "MatMulInteger" { mmi_count += 1u64 }
+    }
+    // Shared activation input "x" reuses a single DynamicQuantizeLinear node.
+    assert dq_count == 1u64
+    assert mmi_count == 2u64
+    // Original f32 initializers are pruned; only i8 weights, scales and zero points remain.
+    for t in qm.graph.initializers {
+        assert !(t.name == "w1" || t.name == "w2")
+        if t.data_type == 3i32 && t.dims.len() == 2u64 {
+            for b in t.raw_data {
+                let s = b.to_i8().to_i32()
+                assert s >= -64i32 && s <= 64i32
+            }
+        }
+    }
+}
+
+test "bonnx_model.Model.quantize_dynamic quantizes large 2-D f32 Gather embedding tables" {
+    let table: Vec<f32> = Vec.filled(4096u64, 0.5f32)
+    table[0] = -1.0f32
+    table[1] = 1.0f32
+    let model = bonnx_model.Model {
+        ir_version: 9i64,
+        opsets: [bonnx_model.OpsetImport { domain: "", version: 17i64 }],
+        graph: bonnx_model.Graph {
+            name: "qgather",
+            nodes: [
+                bonnx_model.Node { op_type: "Gather", inputs: ["emb", "ids"], outputs: ["y"] },
+            ],
+            initializers: [
+                bonnx_model.Tensor { name: "emb", dims: [128i64, 32i64], data_type: 1i32, float_data: table },
+            ],
+            inputs: [bonnx_model.ValueInfo { name: "ids" }],
+            outputs: [bonnx_model.ValueInfo { name: "y" }],
+        },
+    }
+    let qm = model.quantize_dynamic()
+    assert qm.graph.nodes.len() == 2u64
+    assert qm.graph.nodes[0].op_type == "Gather"
+    assert qm.graph.nodes[1].op_type == "DequantizeLinear"
+    for t in qm.graph.initializers {
+        assert t.name != "emb"
+    }
+}
+
+test "Model.infer_shapes propagates element types and shapes" {
+    let model = bonnx_model.Model {
+        ir_version: 9i64,
+        opsets: [bonnx_model.OpsetImport { domain: "", version: 17i64 }],
+        graph: bonnx_model.Graph {
+            name: "infer",
+            nodes: [
+                bonnx_model.Node { op_type: "MatMul", inputs: ["x", "w"], outputs: ["mm"] },
+                bonnx_model.Node { op_type: "Add", inputs: ["mm", "b"], outputs: ["sum"] },
+                bonnx_model.Node { op_type: "Transpose", inputs: ["sum"], outputs: ["tr"], attributes: [bonnx_model.Attribute { name: "perm", ints: [1i64, 0i64] }] },
+                bonnx_model.Node { op_type: "Cast", inputs: ["tr"], outputs: ["ci"], attributes: [bonnx_model.Attribute { name: "to", i: Option.Some(7i64) }] },
+                bonnx_model.Node { op_type: "Shape", inputs: ["tr"], outputs: ["sh"] },
+                bonnx_model.Node { op_type: "DynamicQuantizeLinear", inputs: ["sum"], outputs: ["yq", "ys", "yz"] },
+            ],
+            initializers: [
+                bonnx_model.Tensor { name: "w", dims: [4i64, 3i64], data_type: 1i32, float_data: Vec.filled(12u64, 1.0f32) },
+                bonnx_model.Tensor { name: "b", dims: [1i64, 3i64], data_type: 1i32, float_data: Vec.filled(3u64, 0.0f32) },
+            ],
+            inputs: [
+                bonnx_model.ValueInfo {
+                    name: "x",
+                    elem_type: Option.Some(1i32),
+                    shape: bonnx_model.TensorShape { dims: [bonnx_model.Dim { value: Option.Some(2i64) }, bonnx_model.Dim { value: Option.Some(4i64) }] },
+                },
+            ],
+            outputs: [bonnx_model.ValueInfo { name: "ci" }, bonnx_model.ValueInfo { name: "sh" }, bonnx_model.ValueInfo { name: "yq" }],
+        },
+    }
+    let (im, count) = infer_model_shapes(model)
+    // Intermediates added to value_info: mm, sum, tr, ys, yz (ci, sh, yq are graph outputs).
+    assert count == 5u64
+    assert im.graph.value_info.len() == 5u64
+    let found_mm = false
+    let found_tr = false
+    let found_ys = false
+    let found_yz = false
+    for vi in im.graph.value_info {
+        if vi.name == "mm" {
+            found_mm = true
+            assert vi.elem_type == Option.Some(1i32)
+            assert vi.shape.dims.len() == 2u64
+            assert vi.shape.dims[0].value == Option.Some(2i64)
+            assert vi.shape.dims[1].value == Option.Some(3i64)
+        } else if vi.name == "tr" {
+            found_tr = true
+            assert vi.elem_type == Option.Some(1i32)
+            assert vi.shape.dims[0].value == Option.Some(3i64)
+            assert vi.shape.dims[1].value == Option.Some(2i64)
+        } else if vi.name == "ys" {
+            found_ys = true
+            assert vi.elem_type == Option.Some(1i32)
+            assert vi.shape.dims.len() == 0u64
+        } else if vi.name == "yz" {
+            found_yz = true
+            assert vi.elem_type == Option.Some(2i32)
+            assert vi.shape.dims.len() == 0u64
+        }
+    }
+    assert found_mm && found_tr && found_ys && found_yz
+}

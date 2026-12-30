@@ -1,0 +1,501 @@
+namespace bonnx_core
+
+/// Single-precision complex number (`ONNX COMPLEX64`).
+@derive(Copy, Eq, Show)
+pub struct C64 {
+    pub re: f32
+    pub im: f32
+}
+
+/// Double-precision complex number (`ONNX COMPLEX128`).
+@derive(Copy, Eq, Show)
+pub struct C128 {
+    pub re: f64
+    pub im: f64
+}
+
+/// Packed dense storage. New dtypes are added here with explicit
+/// constructors and accessors so every runtime crate can pattern-match
+/// without unsafe casts.
+pub enum Storage {
+    F32 { data: Vec<f32> }
+    F64 { data: Vec<f64> }
+    F16 { data: Vec<u16> }
+    BF16 { data: Vec<u16> }
+    F8E4M3FN { data: Vec<u8> }
+    F8E4M3FNUZ { data: Vec<u8> }
+    F8E5M2 { data: Vec<u8> }
+    F8E5M2FNUZ { data: Vec<u8> }
+    F8E8M0 { data: Vec<u8> }
+    F6E2M3 { data: Vec<u8> }
+    F6E3M2 { data: Vec<u8> }
+    F4E2M1 { data: Vec<u8> }
+    Complex64 { data: Vec<C64> }
+    Complex128 { data: Vec<C128> }
+    String { data: Vec<str> }
+    I64 { data: Vec<i64> }
+    I32 { data: Vec<i32> }
+    I16 { data: Vec<i16> }
+    I8 { data: Vec<i8> }
+    I4 { data: Vec<i8> }
+    I2 { data: Vec<i8> }
+    U64 { data: Vec<u64> }
+    U32 { data: Vec<u32> }
+    U16 { data: Vec<u16> }
+    U8 { data: Vec<u8> }
+    U4 { data: Vec<u8> }
+    U2 { data: Vec<u8> }
+    Bool { data: Vec<bool> }
+}
+
+/// A dense row-major tensor. `shape.numel()` equals the storage length.
+pub struct Tensor {
+    pub shape: Shape
+    pub storage: Storage
+}
+
+fn checked(move t: Tensor) -> Tensor fails { Error } {
+    let n = t.shape.numel() ?? 0
+    let len = match t.storage {
+        .F32 { data } => data.len(),
+        .F64 { data } => data.len(),
+        .F16 { data } => data.len(),
+        .BF16 { data } => data.len(),
+        .F8E4M3FN { data } => data.len(),
+        .F8E4M3FNUZ { data } => data.len(),
+        .F8E5M2 { data } => data.len(),
+        .F8E5M2FNUZ { data } => data.len(),
+        .F8E8M0 { data } => data.len(),
+        .F6E2M3 { data } => data.len(),
+        .F6E3M2 { data } => data.len(),
+        .F4E2M1 { data } => data.len(),
+        .Complex64 { data } => data.len(),
+        .Complex128 { data } => data.len(),
+        .String { data } => data.len(),
+        .I64 { data } => data.len(),
+        .I32 { data } => data.len(),
+        .I16 { data } => data.len(),
+        .I8 { data } => data.len(),
+        .I4 { data } => data.len(),
+        .I2 { data } => data.len(),
+        .U64 { data } => data.len(),
+        .U32 { data } => data.len(),
+        .U16 { data } => data.len(),
+        .U8 { data } => data.len(),
+        .U4 { data } => data.len(),
+        .U2 { data } => data.len(),
+        .Bool { data } => data.len(),
+    }
+    if n != len { fail Error.LengthMismatch { expected: n, actual: len } }
+    t
+}
+
+pub fn Tensor.f32(move shape: Shape, move data: Vec<f32>) -> Tensor fails { Error } {
+    checked(Tensor { shape, storage: .F32 { data } })?
+}
+
+pub fn Tensor.f64(move shape: Shape, move data: Vec<f64>) -> Tensor fails { Error } {
+    checked(Tensor { shape, storage: .F64 { data } })?
+}
+
+pub fn Tensor.f16(move shape: Shape, move data: Vec<u16>) -> Tensor fails { Error } {
+    checked(Tensor { shape, storage: .F16 { data } })?
+}
+
+pub fn Tensor.bf16(move shape: Shape, move data: Vec<u16>) -> Tensor fails { Error } {
+    checked(Tensor { shape, storage: .BF16 { data } })?
+}
+
+pub fn Tensor.f8e4m3fn(move shape: Shape, move data: Vec<u8>) -> Tensor fails { Error } {
+    checked(Tensor { shape, storage: .F8E4M3FN { data } })?
+}
+
+pub fn Tensor.f8e4m3fnuz(move shape: Shape, move data: Vec<u8>) -> Tensor fails { Error } {
+    checked(Tensor { shape, storage: .F8E4M3FNUZ { data } })?
+}
+
+pub fn Tensor.f8e5m2(move shape: Shape, move data: Vec<u8>) -> Tensor fails { Error } {
+    checked(Tensor { shape, storage: .F8E5M2 { data } })?
+}
+
+pub fn Tensor.f8e5m2fnuz(move shape: Shape, move data: Vec<u8>) -> Tensor fails { Error } {
+    checked(Tensor { shape, storage: .F8E5M2FNUZ { data } })?
+}
+
+pub fn Tensor.f8e8m0(move shape: Shape, move data: Vec<u8>) -> Tensor fails { Error } {
+    checked(Tensor { shape, storage: .F8E8M0 { data } })?
+}
+
+pub fn Tensor.f6e2m3(move shape: Shape, move data: Vec<u8>) -> Tensor fails { Error } {
+    checked(Tensor { shape, storage: .F6E2M3 { data } })?
+}
+
+pub fn Tensor.f6e3m2(move shape: Shape, move data: Vec<u8>) -> Tensor fails { Error } {
+    checked(Tensor { shape, storage: .F6E3M2 { data } })?
+}
+
+pub fn Tensor.f4e2m1(move shape: Shape, move data: Vec<u8>) -> Tensor fails { Error } {
+    checked(Tensor { shape, storage: .F4E2M1 { data } })?
+}
+
+pub fn Tensor.complex64(move shape: Shape, move data: Vec<C64>) -> Tensor fails { Error } {
+    checked(Tensor { shape, storage: .Complex64 { data } })?
+}
+
+pub fn Tensor.complex128(move shape: Shape, move data: Vec<C128>) -> Tensor fails { Error } {
+    checked(Tensor { shape, storage: .Complex128 { data } })?
+}
+
+pub fn Tensor.string(move shape: Shape, move data: Vec<str>) -> Tensor fails { Error } {
+    checked(Tensor { shape, storage: .String { data } })?
+}
+
+pub fn Tensor.i64(move shape: Shape, move data: Vec<i64>) -> Tensor fails { Error } {
+    checked(Tensor { shape, storage: .I64 { data } })?
+}
+
+pub fn Tensor.i32(move shape: Shape, move data: Vec<i32>) -> Tensor fails { Error } {
+    checked(Tensor { shape, storage: .I32 { data } })?
+}
+
+pub fn Tensor.i16(move shape: Shape, move data: Vec<i16>) -> Tensor fails { Error } {
+    checked(Tensor { shape, storage: .I16 { data } })?
+}
+
+pub fn Tensor.i8(move shape: Shape, move data: Vec<i8>) -> Tensor fails { Error } {
+    checked(Tensor { shape, storage: .I8 { data } })?
+}
+
+pub fn Tensor.i4(move shape: Shape, move data: Vec<i8>) -> Tensor fails { Error } {
+    checked(Tensor { shape, storage: .I4 { data } })?
+}
+
+pub fn Tensor.i2(move shape: Shape, move data: Vec<i8>) -> Tensor fails { Error } {
+    checked(Tensor { shape, storage: .I2 { data } })?
+}
+
+pub fn Tensor.u64(move shape: Shape, move data: Vec<u64>) -> Tensor fails { Error } {
+    checked(Tensor { shape, storage: .U64 { data } })?
+}
+
+pub fn Tensor.u32(move shape: Shape, move data: Vec<u32>) -> Tensor fails { Error } {
+    checked(Tensor { shape, storage: .U32 { data } })?
+}
+
+pub fn Tensor.u16(move shape: Shape, move data: Vec<u16>) -> Tensor fails { Error } {
+    checked(Tensor { shape, storage: .U16 { data } })?
+}
+
+pub fn Tensor.u8(move shape: Shape, move data: Vec<u8>) -> Tensor fails { Error } {
+    checked(Tensor { shape, storage: .U8 { data } })?
+}
+
+pub fn Tensor.u4(move shape: Shape, move data: Vec<u8>) -> Tensor fails { Error } {
+    checked(Tensor { shape, storage: .U4 { data } })?
+}
+
+pub fn Tensor.u2(move shape: Shape, move data: Vec<u8>) -> Tensor fails { Error } {
+    checked(Tensor { shape, storage: .U2 { data } })?
+}
+
+pub fn Tensor.bool(move shape: Shape, move data: Vec<bool>) -> Tensor fails { Error } {
+    checked(Tensor { shape, storage: .Bool { data } })?
+}
+
+pub fn Tensor.dtype(t: Tensor) -> DType {
+    match t.storage {
+        .F32 { .. } => .F32,
+        .F64 { .. } => .F64,
+        .F16 { .. } => .F16,
+        .BF16 { .. } => .BF16,
+        .F8E4M3FN { .. } => .F8E4M3FN,
+        .F8E4M3FNUZ { .. } => .F8E4M3FNUZ,
+        .F8E5M2 { .. } => .F8E5M2,
+        .F8E5M2FNUZ { .. } => .F8E5M2FNUZ,
+        .F8E8M0 { .. } => .F8E8M0,
+        .F6E2M3 { .. } => .F6E2M3,
+        .F6E3M2 { .. } => .F6E3M2,
+        .F4E2M1 { .. } => .F4E2M1,
+        .Complex64 { .. } => .Complex64,
+        .Complex128 { .. } => .Complex128,
+        .String { .. } => .String,
+        .I64 { .. } => .I64,
+        .I32 { .. } => .I32,
+        .I16 { .. } => .I16,
+        .I8 { .. } => .I8,
+        .I4 { .. } => .I4,
+        .I2 { .. } => .I2,
+        .U64 { .. } => .U64,
+        .U32 { .. } => .U32,
+        .U16 { .. } => .U16,
+        .U8 { .. } => .U8,
+        .U4 { .. } => .U4,
+        .U2 { .. } => .U2,
+        .Bool { .. } => .Bool,
+    }
+}
+
+pub fn Tensor.numel(t: Tensor) -> u64 {
+    match t.storage {
+        .F32 { data } => data.len(),
+        .F64 { data } => data.len(),
+        .F16 { data } => data.len(),
+        .BF16 { data } => data.len(),
+        .F8E4M3FN { data } => data.len(),
+        .F8E4M3FNUZ { data } => data.len(),
+        .F8E5M2 { data } => data.len(),
+        .F8E5M2FNUZ { data } => data.len(),
+        .F8E8M0 { data } => data.len(),
+        .F6E2M3 { data } => data.len(),
+        .F6E3M2 { data } => data.len(),
+        .F4E2M1 { data } => data.len(),
+        .Complex64 { data } => data.len(),
+        .Complex128 { data } => data.len(),
+        .String { data } => data.len(),
+        .I64 { data } => data.len(),
+        .I32 { data } => data.len(),
+        .I16 { data } => data.len(),
+        .I8 { data } => data.len(),
+        .I4 { data } => data.len(),
+        .I2 { data } => data.len(),
+        .U64 { data } => data.len(),
+        .U32 { data } => data.len(),
+        .U16 { data } => data.len(),
+        .U8 { data } => data.len(),
+        .U4 { data } => data.len(),
+        .U2 { data } => data.len(),
+        .Bool { data } => data.len(),
+    }
+}
+
+pub fn Tensor.rank(t: Tensor) -> u64 { t.shape.rank() }
+
+pub fn Tensor.f32_view(t: Tensor) -> Option<[f32]> {
+    match t.storage {
+        .F32 { data } => .Some(data.view_of()),
+        _ => .None,
+    }
+}
+
+pub fn Tensor.i64_view(t: Tensor) -> Option<[i64]> {
+    match t.storage {
+        .I64 { data } => .Some(data.view_of()),
+        _ => .None,
+    }
+}
+
+pub fn Tensor.i32_view(t: Tensor) -> Option<[i32]> {
+    match t.storage {
+        .I32 { data } => .Some(data.view_of()),
+        _ => .None,
+    }
+}
+
+pub fn Tensor.i16_view(t: Tensor) -> Option<[i16]> {
+    match t.storage {
+        .I16 { data } => .Some(data.view_of()),
+        _ => .None,
+    }
+}
+
+pub fn Tensor.i8_view(t: Tensor) -> Option<[i8]> {
+    match t.storage {
+        .I8 { data } => .Some(data.view_of()),
+        _ => .None,
+    }
+}
+
+pub fn Tensor.i4_view(t: Tensor) -> Option<[i8]> {
+    match t.storage {
+        .I4 { data } => .Some(data.view_of()),
+        _ => .None,
+    }
+}
+
+pub fn Tensor.i2_view(t: Tensor) -> Option<[i8]> {
+    match t.storage {
+        .I2 { data } => .Some(data.view_of()),
+        _ => .None,
+    }
+}
+
+pub fn Tensor.f64_view(t: Tensor) -> Option<[f64]> {
+    match t.storage {
+        .F64 { data } => .Some(data.view_of()),
+        _ => .None,
+    }
+}
+
+pub fn Tensor.f16_view(t: Tensor) -> Option<[u16]> {
+    match t.storage {
+        .F16 { data } => .Some(data.view_of()),
+        _ => .None,
+    }
+}
+
+pub fn Tensor.bf16_view(t: Tensor) -> Option<[u16]> {
+    match t.storage {
+        .BF16 { data } => .Some(data.view_of()),
+        _ => .None,
+    }
+}
+
+pub fn Tensor.f8e4m3fn_view(t: Tensor) -> Option<[u8]> {
+    match t.storage {
+        .F8E4M3FN { data } => .Some(data.view_of()),
+        _ => .None,
+    }
+}
+
+pub fn Tensor.f8e4m3fnuz_view(t: Tensor) -> Option<[u8]> {
+    match t.storage {
+        .F8E4M3FNUZ { data } => .Some(data.view_of()),
+        _ => .None,
+    }
+}
+
+pub fn Tensor.f8e5m2_view(t: Tensor) -> Option<[u8]> {
+    match t.storage {
+        .F8E5M2 { data } => .Some(data.view_of()),
+        _ => .None,
+    }
+}
+
+pub fn Tensor.f8e5m2fnuz_view(t: Tensor) -> Option<[u8]> {
+    match t.storage {
+        .F8E5M2FNUZ { data } => .Some(data.view_of()),
+        _ => .None,
+    }
+}
+
+pub fn Tensor.f8e8m0_view(t: Tensor) -> Option<[u8]> {
+    match t.storage {
+        .F8E8M0 { data } => .Some(data.view_of()),
+        _ => .None,
+    }
+}
+
+pub fn Tensor.f6e2m3_view(t: Tensor) -> Option<[u8]> {
+    match t.storage {
+        .F6E2M3 { data } => .Some(data.view_of()),
+        _ => .None,
+    }
+}
+
+pub fn Tensor.f6e3m2_view(t: Tensor) -> Option<[u8]> {
+    match t.storage {
+        .F6E3M2 { data } => .Some(data.view_of()),
+        _ => .None,
+    }
+}
+
+pub fn Tensor.f4e2m1_view(t: Tensor) -> Option<[u8]> {
+    match t.storage {
+        .F4E2M1 { data } => .Some(data.view_of()),
+        _ => .None,
+    }
+}
+
+pub fn Tensor.complex64_view(t: Tensor) -> Option<[C64]> {
+    match t.storage {
+        .Complex64 { data } => .Some(data.view_of()),
+        _ => .None,
+    }
+}
+
+pub fn Tensor.complex128_view(t: Tensor) -> Option<[C128]> {
+    match t.storage {
+        .Complex128 { data } => .Some(data.view_of()),
+        _ => .None,
+    }
+}
+
+pub fn Tensor.string_view(t: Tensor) -> Option<[str]> {
+    match t.storage {
+        .String { data } => .Some(data.view_of()),
+        _ => .None,
+    }
+}
+
+pub fn Tensor.bool_view(t: Tensor) -> Option<[bool]> {
+    match t.storage {
+        .Bool { data } => .Some(data.view_of()),
+        _ => .None,
+    }
+}
+
+pub fn Tensor.u8_view(t: Tensor) -> Option<[u8]> {
+    match t.storage {
+        .U8 { data } => .Some(data.view_of()),
+        _ => .None,
+    }
+}
+
+pub fn Tensor.u16_view(t: Tensor) -> Option<[u16]> {
+    match t.storage {
+        .U16 { data } => .Some(data.view_of()),
+        _ => .None,
+    }
+}
+
+pub fn Tensor.u32_view(t: Tensor) -> Option<[u32]> {
+    match t.storage {
+        .U32 { data } => .Some(data.view_of()),
+        _ => .None,
+    }
+}
+
+pub fn Tensor.u64_view(t: Tensor) -> Option<[u64]> {
+    match t.storage {
+        .U64 { data } => .Some(data.view_of()),
+        _ => .None,
+    }
+}
+
+pub fn Tensor.u4_view(t: Tensor) -> Option<[u8]> {
+    match t.storage {
+        .U4 { data } => .Some(data.view_of()),
+        _ => .None,
+    }
+}
+
+pub fn Tensor.u2_view(t: Tensor) -> Option<[u8]> {
+    match t.storage {
+        .U2 { data } => .Some(data.view_of()),
+        _ => .None,
+    }
+}
+
+/// Make a fresh contiguous tensor with the same shape, dtype and zeroed data.
+pub fn Tensor.zeros_like(t: Tensor) -> Tensor {
+    match t.storage {
+        .F32 { data } => Tensor { shape: t.shape.clone(), storage: .F32 { data: Vec.filled(data.len(), 0.0f32) } },
+        .F64 { data } => Tensor { shape: t.shape.clone(), storage: .F64 { data: Vec.filled(data.len(), 0.0f64) } },
+        .F16 { data } => Tensor { shape: t.shape.clone(), storage: .F16 { data: Vec.filled(data.len(), 0u16) } },
+        .BF16 { data } => Tensor { shape: t.shape.clone(), storage: .BF16 { data: Vec.filled(data.len(), 0u16) } },
+        .F8E4M3FN { data } => Tensor { shape: t.shape.clone(), storage: .F8E4M3FN { data: Vec.filled(data.len(), 0u8) } },
+        .F8E4M3FNUZ { data } => Tensor { shape: t.shape.clone(), storage: .F8E4M3FNUZ { data: Vec.filled(data.len(), 0u8) } },
+        .F8E5M2 { data } => Tensor { shape: t.shape.clone(), storage: .F8E5M2 { data: Vec.filled(data.len(), 0u8) } },
+        .F8E5M2FNUZ { data } => Tensor { shape: t.shape.clone(), storage: .F8E5M2FNUZ { data: Vec.filled(data.len(), 0u8) } },
+        .F8E8M0 { data } => Tensor { shape: t.shape.clone(), storage: .F8E8M0 { data: Vec.filled(data.len(), 0u8) } },
+        .F6E2M3 { data } => Tensor { shape: t.shape.clone(), storage: .F6E2M3 { data: Vec.filled(data.len(), 0u8) } },
+        .F6E3M2 { data } => Tensor { shape: t.shape.clone(), storage: .F6E3M2 { data: Vec.filled(data.len(), 0u8) } },
+        .F4E2M1 { data } => Tensor { shape: t.shape.clone(), storage: .F4E2M1 { data: Vec.filled(data.len(), 0u8) } },
+        .Complex64 { data } => Tensor { shape: t.shape.clone(), storage: .Complex64 { data: Vec.filled(data.len(), C64 { re: 0.0f32, im: 0.0f32 }) } },
+        .Complex128 { data } => Tensor { shape: t.shape.clone(), storage: .Complex128 { data: Vec.filled(data.len(), C128 { re: 0.0f64, im: 0.0f64 }) } },
+        .String { data } => Tensor { shape: t.shape.clone(), storage: .String { data: Vec.filled(data.len(), "") } },
+        .I64 { data } => Tensor { shape: t.shape.clone(), storage: .I64 { data: Vec.filled(data.len(), 0i64) } },
+        .I32 { data } => Tensor { shape: t.shape.clone(), storage: .I32 { data: Vec.filled(data.len(), 0i32) } },
+        .I16 { data } => Tensor { shape: t.shape.clone(), storage: .I16 { data: Vec.filled(data.len(), 0i16) } },
+        .I8 { data } => Tensor { shape: t.shape.clone(), storage: .I8 { data: Vec.filled(data.len(), 0i8) } },
+        .I4 { data } => Tensor { shape: t.shape.clone(), storage: .I4 { data: Vec.filled(data.len(), 0i8) } },
+        .I2 { data } => Tensor { shape: t.shape.clone(), storage: .I2 { data: Vec.filled(data.len(), 0i8) } },
+        .U64 { data } => Tensor { shape: t.shape.clone(), storage: .U64 { data: Vec.filled(data.len(), 0u64) } },
+        .U32 { data } => Tensor { shape: t.shape.clone(), storage: .U32 { data: Vec.filled(data.len(), 0u32) } },
+        .U16 { data } => Tensor { shape: t.shape.clone(), storage: .U16 { data: Vec.filled(data.len(), 0u16) } },
+        .U8 { data } => Tensor { shape: t.shape.clone(), storage: .U8 { data: Vec.filled(data.len(), 0u8) } },
+        .U4 { data } => Tensor { shape: t.shape.clone(), storage: .U4 { data: Vec.filled(data.len(), 0u8) } },
+        .U2 { data } => Tensor { shape: t.shape.clone(), storage: .U2 { data: Vec.filled(data.len(), 0u8) } },
+        .Bool { data } => Tensor { shape: t.shape.clone(), storage: .Bool { data: Vec.filled(data.len(), false) } },
+    }
+}

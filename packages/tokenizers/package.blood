@@ -1,0 +1,9 @@
+/// Full tokenizer suite (BPE, Unigram, SentencePiece) plus unified WordPiece dispatch.
+Package {
+    name: "bonnx_tokenizers"
+    caps: []
+    deps: [
+        Dep { name: "bonnx_wordpiece" }
+        Dep { name: "proto", source: .Blood }
+    ]
+}

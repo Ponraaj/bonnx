@@ -1,0 +1,170 @@
+namespace bonnx_runtime
+
+@inline
+priv fn half_to_f32(bits: u16) -> f32 {
+    bonnx_core.f16_bits_to_f32(bits)
+}
+
+@inline
+priv fn block_u16(data: [u8], off: u64) -> u16 {
+    data[off].to_u16() | (data[off + 1u64].to_u16() << 8u8)
+}
+
+@inline
+priv fn block_u32(data: [u8], off: u64) -> u32 {
+    data[off].to_u32() | (data[off + 1u64].to_u32() << 8u8) | (data[off + 2u64].to_u32() << 16u8) | (data[off + 3u64].to_u32() << 24u8)
+}
+
+@inline
+priv fn block_f32(data: [u8], off: u64) -> f32 {
+    std.f32.from_bits(block_u32(data, off))
+}
+
+@inline
+priv fn iq4_value(q: u32) -> f32 {
+    let table: [f32; 16] = [-127.0f32, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0, 1.0, 13.0, 25.0, 38.0, 53.0, 69.0, 89.0, 113.0]
+    table[q & 15u32]
+}
+
+fn dequantize_block(data: [u8], off: u64, format: str, block_size: u64, mut out: [f64]) fails { bonnx_engine.Error } {
+    if format == "gguf:q4_0" {
+        let d = half_to_f32(block_u16(data, off)).to_f64()
+        for j in 0..16u64 {
+            let b = data[off + 2u64 + j]
+            out[j] = d * ((b & 15u8).to_i32() - 8i32).to_f64()
+            out[16u64 + j] = d * ((b >> 4u8).to_i32() - 8i32).to_f64()
+        }
+        return
+    }
+    if format == "gguf:q4_1" {
+        let d = half_to_f32(block_u16(data, off)).to_f64()
+        let m = half_to_f32(block_u16(data, off + 2u64)).to_f64()
+        for j in 0..16u64 {
+            let b = data[off + 4u64 + j]
+            out[j] = d * (b & 15u8).to_f64() + m
+            out[16u64 + j] = d * (b >> 4u8).to_f64() + m
+        }
+        return
+    }
+    if format == "gguf:q5_0" {
+        let d = half_to_f32(block_u16(data, off)).to_f64()
+        let high = block_u32(data, off + 2u64)
+        for j in 0..16u64 {
+            let b = data[off + 6u64 + j]
+            let qlo = ((b & 15u8).to_u32() | (((high >> j.to_u32()) & 1u32) << 4u32)).to_i32() - 16i32
+            let qhi = ((b >> 4u8).to_u32() | (((high >> (j + 16u64).to_u32()) & 1u32) << 4u32)).to_i32() - 16i32
+            out[j] = d * qlo.to_f64()
+            out[16u64 + j] = d * qhi.to_f64()
+        }
+        return
+    }
+    if format == "gguf:q5_1" {
+        let d = half_to_f32(block_u16(data, off)).to_f64()
+        let m = half_to_f32(block_u16(data, off + 2u64)).to_f64()
+        let high = block_u32(data, off + 4u64)
+        for j in 0..16u64 {
+            let b = data[off + 8u64 + j]
+            let qlo = (b & 15u8).to_u32() | (((high >> j.to_u32()) & 1u32) << 4u32)
+            let qhi = (b >> 4u8).to_u32() | (((high >> (j + 16u64).to_u32()) & 1u32) << 4u32)
+            out[j] = d * qlo.to_f64() + m
+            out[16u64 + j] = d * qhi.to_f64() + m
+        }
+        return
+    }
+    if format == "gguf:q8_0" || format == "gguf:q8_1" {
+        let d = half_to_f32(block_u16(data, off)).to_f64()
+        let start: u64 = if format == "gguf:q8_0" { off + 2u64 } else { off + 4u64 }
+        for j in 0..32u64 {
+            out[j] = d * data[start + j].to_i8().to_f64()
+        }
+        return
+    }
+    if format == "gguf:q2_0" {
+        let d = half_to_f32(block_u16(data, off)).to_f64()
+        for j in 0..16u64 {
+            let b = data[off + 2u64 + j]
+            out[j * 4u64] = d * ((b & 3u8).to_i32() - 1i32).to_f64()
+            out[j * 4u64 + 1u64] = d * (((b >> 2u8) & 3u8).to_i32() - 1i32).to_f64()
+            out[j * 4u64 + 2u64] = d * (((b >> 4u8) & 3u8).to_i32() - 1i32).to_f64()
+            out[j * 4u64 + 3u64] = d * (((b >> 6u8) & 3u8).to_i32() - 1i32).to_f64()
+        }
+        return
+    }
+    if format == "gguf:q1_0" {
+        let d = half_to_f32(block_u16(data, off)).to_f64()
+        for j in 0..16u64 {
+            let b = data[off + 2u64 + j]
+            for bit in 0..8u64 {
+                let q = (b >> bit.to_u8()) & 1u8
+                out[j * 8u64 + bit] = if q != 0u8 { d } else { -d }
+            }
+        }
+        return
+    }
+    if format == "gguf:iq4_nl" {
+        let d = half_to_f32(block_u16(data, off)).to_f64()
+        for j in 0..16u64 {
+            let b = data[off + 2u64 + j]
+            out[j] = d * iq4_value((b & 15u8).to_u32()).to_f64()
+            out[16u64 + j] = d * iq4_value((b >> 4u8).to_u32()).to_f64()
+        }
+        return
+    }
+    fail bonnx_engine.Error.InvalidAttribute { name: "format" }
+}
+
+pub fn dequantize_packed_tensor(
+    x: bonnx_core.Tensor,
+    format: str,
+    shape_vals: [i64],
+    output_dtype: bonnx_core.DType,
+) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    if x.dtype() != bonnx_core.DType.U8 || x.rank() != 1u64 {
+        fail bonnx_engine.Error.InvalidNode { what: "DequantizePacked expects 1-D uint8 input" }
+    }
+    let block_size: u64 = if format == "gguf:q1_0" { 128u64 }
+        else if format == "gguf:q2_0" || format == "gguf:q8_0" || format == "gguf:q8_1" || format == "gguf:q4_0" || format == "gguf:q4_1" || format == "gguf:q5_0" || format == "gguf:q5_1" || format == "gguf:iq4_nl" { if format == "gguf:q2_0" { 64u64 } else { 32u64 } }
+        else { fail bonnx_engine.Error.InvalidAttribute { name: "format" } }
+    let block_bytes: u64 = if format == "gguf:q4_0" { 18u64 }
+        else if format == "gguf:q4_1" { 20u64 }
+        else if format == "gguf:q5_0" { 22u64 }
+        else if format == "gguf:q5_1" { 24u64 }
+        else if format == "gguf:q8_0" { 34u64 }
+        else if format == "gguf:q8_1" { 36u64 }
+        else if format == "gguf:q2_0" { 18u64 }
+        else if format == "gguf:q1_0" { 18u64 }
+        else if format == "gguf:iq4_nl" { 18u64 }
+        else { 0u64 }
+    if shape_vals.len() == 0u64 { fail bonnx_engine.Error.InvalidNode { what: "DequantizePacked shape must be non-empty" } }
+    let dims: Vec<u64> = Vec.with_capacity(shape_vals.len())
+    for i in 0..shape_vals.len() {
+        if shape_vals[i] < 0i64 { fail bonnx_engine.Error.InvalidNode { what: "DequantizePacked negative shape" } }
+        dims.push(shape_vals[i].to_u64())
+    }
+    let last_dim = dims[dims.len() - 1u64]
+    if last_dim % block_size != 0u64 {
+        fail bonnx_engine.Error.InvalidNode { what: "DequantizePacked last dimension must be a multiple of block size" }
+    }
+    let count = bonnx_engine.product_dims(dims.view_of(), 0u64, dims.len())
+    let blocks = count / block_size
+    if x.numel() != blocks * block_bytes {
+        fail bonnx_engine.Error.InvalidNode { what: "DequantizePacked input byte count mismatch" }
+    }
+    let data = x.u8_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing u8 view" }
+    let out_f64: Vec<f64> = Vec.with_capacity(count)
+    let block_scratch: Vec<f64> = Vec.filled(block_size, 0.0f64)
+    for bi in 0..blocks {
+        dequantize_block(data, bi * block_bytes, format, block_size, mut block_scratch.view_of_mut())?
+        for j in 0..block_size { out_f64.push(block_scratch[j]) }
+    }
+    let out_shape = bonnx_core.Shape.new(dims)
+    if output_dtype == bonnx_core.DType.F32 {
+        let out: Vec<f32> = Vec.with_capacity(count)
+        for v in out_f64 { out.push(v.to_f32()) }
+        return bonnx_core.Tensor.f32(out_shape, out)?
+    }
+    if output_dtype == bonnx_core.DType.F64 {
+        return bonnx_core.Tensor.f64(out_shape, out_f64)?
+    }
+    fail bonnx_engine.Error.UnsupportedDType { dtype: output_dtype.to_onnx() }
+}

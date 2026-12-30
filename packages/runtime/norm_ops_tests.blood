@@ -1,0 +1,88 @@
+namespace bonnx_runtime
+
+test "RMSNormalization normalizes trailing axes and applies scale" {
+    let x = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.of_2(2u64, 2u64),
+        [1.0f32, 2.0, 3.0, 4.0],
+    )?
+    let scale = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(2u64), [1.0f32, 2.0])?
+    let y = bonnx_engine.rms_normalization_tensor(x, scale, -1i64, 0.0f32)?
+    let inv0 = 1.0f32 / std.f32.sqrt(2.5f32)
+    let inv1 = 1.0f32 / std.f32.sqrt(12.5f32)
+    let v = y.f32_view() ?? []
+    assert std.f32.abs(v[0] - 1.0f32 * inv0) < 0.00001f32
+    assert std.f32.abs(v[1] - 2.0f32 * inv0 * 2.0f32) < 0.00001f32
+    assert std.f32.abs(v[2] - 3.0f32 * inv1) < 0.00001f32
+    assert std.f32.abs(v[3] - 4.0f32 * inv1 * 2.0f32) < 0.00001f32
+}
+
+test "GroupNormalization groups channels over spatial dims" {
+    let x = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.new([1u64, 4u64, 2u64]),
+        [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
+    )?
+    let scale = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.of_1(4u64),
+        [1.0f32, 1.0, 1.0, 1.0],
+    )?
+    let bias = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.of_1(4u64),
+        [0.0f32, 0.0, 10.0, 10.0],
+    )?
+    let y = bonnx_engine.group_normalization_tensor(x, scale, bias, 2u64, 0.0f32)?
+    let inv = 1.0f32 / std.f32.sqrt(1.25f32)
+    let expected = [-1.5f32 * inv, -0.5f32 * inv, 0.5f32 * inv, 1.5f32 * inv]
+    let v = y.f32_view() ?? []
+    for i in 0..4u64 {
+        assert std.f32.abs(v[i] - expected[i]) < 0.00001f32
+        assert std.f32.abs(v[4u64 + i] - (expected[i] + 10.0f32)) < 0.00001f32
+    }
+}
+
+test "MeanVarianceNormalization and LpNormalization normalize along selected axes" {
+    let x = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.of_2(2u64, 3u64),
+        [1.0f32, 2.0, 3.0, 3.0, 4.0, 5.0],
+    )?
+    let mvn = bonnx_engine.mean_variance_normalization_tensor(x, [0i64], 0.0f32)?
+    assert mvn.f32_view() == Option.Some([-1.0f32, -1.0, -1.0, 1.0, 1.0, 1.0])
+    let lp_x = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.of_2(2u64, 2u64),
+        [3.0f32, 4.0, 0.0, 0.0],
+    )?
+    let lp2 = bonnx_engine.lp_normalization_tensor(lp_x, 2i64, 1i64)?
+    let lv = lp2.f32_view() ?? []
+    assert std.f32.abs(lv[0] - 0.6f32) < 0.00001f32
+    assert std.f32.abs(lv[1] - 0.8f32) < 0.00001f32
+    assert lv[2] == 0.0f32 && lv[3] == 0.0f32
+    let lp1_x = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.of_2(2u64, 2u64),
+        [1.0f32, 3.0, 2.0, 2.0],
+    )?
+    let lp1 = bonnx_engine.lp_normalization_tensor(lp1_x, 1i64, 1i64)?
+    assert lp1.f32_view() == Option.Some([0.25f32, 0.75, 0.5, 0.5])
+}
+
+test "LRN and GlobalLpPool kernels" {
+    let x = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.new([1u64, 3u64, 1u64]),
+        [1.0f32, 2.0, 3.0],
+    )?
+    let y = bonnx_engine.lrn_tensor(x, 3u64, 0.0003f32, 0.75f32, 1.0f32)?
+    let v = y.f32_view() ?? []
+    let expected0 = 1.0f32 / std.f32.pow(1.0f32 + 0.0001f32 * 5.0f32, 0.75f32)
+    let expected1 = 2.0f32 / std.f32.pow(1.0f32 + 0.0001f32 * 14.0f32, 0.75f32)
+    let expected2 = 3.0f32 / std.f32.pow(1.0f32 + 0.0001f32 * 13.0f32, 0.75f32)
+    assert std.f32.abs(v[0] - expected0) < 0.00001f32
+    assert std.f32.abs(v[1] - expected1) < 0.00001f32
+    assert std.f32.abs(v[2] - expected2) < 0.00001f32
+    let pool = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.new([1u64, 2u64, 2u64, 2u64]),
+        [3.0f32, 0.0, 0.0, 0.0, 1.0, 2.0, 2.0, 4.0],
+    )?
+    let g2 = bonnx_engine.global_lp_pool_tensor(pool, 2i64)?
+    assert g2.shape == bonnx_core.Shape.new([1u64, 2u64, 1u64, 1u64])
+    assert g2.f32_view() == Option.Some([3.0f32, 5.0])
+    let g1 = bonnx_engine.global_lp_pool_tensor(pool, 1i64)?
+    assert g1.f32_view() == Option.Some([3.0f32, 9.0])
+}

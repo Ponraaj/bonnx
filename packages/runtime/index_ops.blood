@@ -1,0 +1,1036 @@
+namespace bonnx_runtime
+
+@derive(Copy, Eq, Show)
+pub enum ScatterReduction { None, Add, Mul, Min, Max }
+
+@inline
+priv fn scatter_apply_f32(x: f32, y: f32, reduction: ScatterReduction) -> f32 {
+    match reduction {
+        .None => y,
+        .Add => x + y,
+        .Mul => x * y,
+        .Min => if x < y { x } else { y },
+        .Max => if x > y { x } else { y },
+    }
+}
+
+@inline
+priv fn scatter_apply_f64(x: f64, y: f64, reduction: ScatterReduction) -> f64 {
+    match reduction {
+        .None => y,
+        .Add => x + y,
+        .Mul => x * y,
+        .Min => if x < y { x } else { y },
+        .Max => if x > y { x } else { y },
+    }
+}
+
+priv fn scatter_apply_f16(x: u16, y: u16, reduction: ScatterReduction) -> u16 {
+    let xf = bonnx_core.f16_bits_to_f32(x)
+    let yf = bonnx_core.f16_bits_to_f32(y)
+    let r = match reduction {
+        .None => yf,
+        .Add => xf + yf,
+        .Mul => xf * yf,
+        .Min => if xf < yf { xf } else { yf },
+        .Max => if xf > yf { xf } else { yf },
+    }
+    bonnx_core.f32_to_f16_bits(r)
+}
+
+priv fn scatter_apply_bf16(x: u16, y: u16, reduction: ScatterReduction) -> u16 {
+    let xf = bonnx_core.bf16_to_f32(x)
+    let yf = bonnx_core.bf16_to_f32(y)
+    let r = match reduction {
+        .None => yf,
+        .Add => xf + yf,
+        .Mul => xf * yf,
+        .Min => if xf < yf { xf } else { yf },
+        .Max => if xf > yf { xf } else { yf },
+    }
+    bonnx_core.f32_to_bf16(r)
+}
+
+priv fn scatter_apply_f8e4m3fn(x: u8, y: u8, reduction: ScatterReduction) -> u8 {
+    let xf = bonnx_core.f8e4m3fn_to_f32(x)
+    let yf = bonnx_core.f8e4m3fn_to_f32(y)
+    let r = match reduction {
+        .None => yf,
+        .Add => xf + yf,
+        .Mul => xf * yf,
+        .Min => if xf < yf { xf } else { yf },
+        .Max => if xf > yf { xf } else { yf },
+    }
+    bonnx_core.f32_to_f8e4m3fn(r)
+}
+
+priv fn scatter_apply_f8e5m2(x: u8, y: u8, reduction: ScatterReduction) -> u8 {
+    let xf = bonnx_core.f8e5m2_to_f32(x)
+    let yf = bonnx_core.f8e5m2_to_f32(y)
+    let r = match reduction {
+        .None => yf,
+        .Add => xf + yf,
+        .Mul => xf * yf,
+        .Min => if xf < yf { xf } else { yf },
+        .Max => if xf > yf { xf } else { yf },
+    }
+    bonnx_core.f32_to_f8e5m2(r)
+}
+
+priv fn scatter_apply_f8e4m3fnuz(x: u8, y: u8, reduction: ScatterReduction) -> u8 {
+    let xf = bonnx_core.f8e4m3fnuz_to_f32(x)
+    let yf = bonnx_core.f8e4m3fnuz_to_f32(y)
+    let r = match reduction {
+        .None => yf,
+        .Add => xf + yf,
+        .Mul => xf * yf,
+        .Min => if xf < yf { xf } else { yf },
+        .Max => if xf > yf { xf } else { yf },
+    }
+    bonnx_core.f32_to_f8e4m3fnuz(r)
+}
+
+priv fn scatter_apply_f8e5m2fnuz(x: u8, y: u8, reduction: ScatterReduction) -> u8 {
+    let xf = bonnx_core.f8e5m2fnuz_to_f32(x)
+    let yf = bonnx_core.f8e5m2fnuz_to_f32(y)
+    let r = match reduction {
+        .None => yf,
+        .Add => xf + yf,
+        .Mul => xf * yf,
+        .Min => if xf < yf { xf } else { yf },
+        .Max => if xf > yf { xf } else { yf },
+    }
+    bonnx_core.f32_to_f8e5m2fnuz(r)
+}
+
+priv fn scatter_apply_f8e8m0(x: u8, y: u8, reduction: ScatterReduction) -> u8 {
+    let xf = bonnx_core.f8e8m0_to_f32(x)
+    let yf = bonnx_core.f8e8m0_to_f32(y)
+    let r = match reduction {
+        .None => yf,
+        .Add => xf + yf,
+        .Mul => xf * yf,
+        .Min => if xf < yf { xf } else { yf },
+        .Max => if xf > yf { xf } else { yf },
+    }
+    bonnx_core.f32_to_f8e8m0(r)
+}
+
+priv fn scatter_apply_f4e2m1(x: u8, y: u8, reduction: ScatterReduction) -> u8 {
+    let xf = bonnx_core.f4e2m1_to_f32(x)
+    let yf = bonnx_core.f4e2m1_to_f32(y)
+    let r = match reduction {
+        .None => yf,
+        .Add => xf + yf,
+        .Mul => xf * yf,
+        .Min => if xf < yf { xf } else { yf },
+        .Max => if xf > yf { xf } else { yf },
+    }
+    bonnx_core.f32_to_f4e2m1(r)
+}
+
+priv fn scatter_apply_f6e2m3(x: u8, y: u8, reduction: ScatterReduction) -> u8 {
+    let xf = bonnx_core.f6e2m3_to_f32(x)
+    let yf = bonnx_core.f6e2m3_to_f32(y)
+    let r = match reduction {
+        .None => yf,
+        .Add => xf + yf,
+        .Mul => xf * yf,
+        .Min => if xf < yf { xf } else { yf },
+        .Max => if xf > yf { xf } else { yf },
+    }
+    bonnx_core.f32_to_f6e2m3(r)
+}
+
+priv fn scatter_apply_f6e3m2(x: u8, y: u8, reduction: ScatterReduction) -> u8 {
+    let xf = bonnx_core.f6e3m2_to_f32(x)
+    let yf = bonnx_core.f6e3m2_to_f32(y)
+    let r = match reduction {
+        .None => yf,
+        .Add => xf + yf,
+        .Mul => xf * yf,
+        .Min => if xf < yf { xf } else { yf },
+        .Max => if xf > yf { xf } else { yf },
+    }
+    bonnx_core.f32_to_f6e3m2(r)
+}
+
+priv fn scatter_apply_c64(x: bonnx_core.C64, y: bonnx_core.C64, reduction: ScatterReduction) -> bonnx_core.C64 {
+    match reduction {
+        .None => y,
+        .Add => bonnx_core.C64 { re: x.re + y.re, im: x.im + y.im },
+        .Mul => bonnx_core.C64 { re: x.re * y.re - x.im * y.im, im: x.re * y.im + x.im * y.re },
+        .Min => y,
+        .Max => y,
+    }
+}
+
+priv fn scatter_apply_c128(x: bonnx_core.C128, y: bonnx_core.C128, reduction: ScatterReduction) -> bonnx_core.C128 {
+    match reduction {
+        .None => y,
+        .Add => bonnx_core.C128 { re: x.re + y.re, im: x.im + y.im },
+        .Mul => bonnx_core.C128 { re: x.re * y.re - x.im * y.im, im: x.re * y.im + x.im * y.re },
+        .Min => y,
+        .Max => y,
+    }
+}
+
+priv fn scatter_apply_str(_x: str, y: str, _reduction: ScatterReduction) -> str {
+    y.clone()
+}
+
+@inline
+priv fn scatter_apply_i64(x: i64, y: i64, reduction: ScatterReduction) -> i64 {
+    match reduction {
+        .None => y,
+        .Add => x + y,
+        .Mul => x * y,
+        .Min => if x < y { x } else { y },
+        .Max => if x > y { x } else { y },
+    }
+}
+
+@inline
+priv fn scatter_apply_i32(x: i32, y: i32, reduction: ScatterReduction) -> i32 {
+    match reduction {
+        .None => y,
+        .Add => x + y,
+        .Mul => x * y,
+        .Min => if x < y { x } else { y },
+        .Max => if x > y { x } else { y },
+    }
+}
+
+@inline
+priv fn scatter_apply_i16(x: i16, y: i16, reduction: ScatterReduction) -> i16 {
+    match reduction {
+        .None => y,
+        .Add => (x.to_i32() + y.to_i32()).to_i16(),
+        .Mul => (x.to_i32() * y.to_i32()).to_i16(),
+        .Min => if x < y { x } else { y },
+        .Max => if x > y { x } else { y },
+    }
+}
+
+@inline
+priv fn scatter_apply_u64(x: u64, y: u64, reduction: ScatterReduction) -> u64 {
+    match reduction {
+        .None => y,
+        .Add => x + y,
+        .Mul => x * y,
+        .Min => if x < y { x } else { y },
+        .Max => if x > y { x } else { y },
+    }
+}
+
+@inline
+priv fn scatter_apply_u32(x: u32, y: u32, reduction: ScatterReduction) -> u32 {
+    match reduction {
+        .None => y,
+        .Add => x + y,
+        .Mul => x * y,
+        .Min => if x < y { x } else { y },
+        .Max => if x > y { x } else { y },
+    }
+}
+
+@inline
+priv fn scatter_apply_u16(x: u16, y: u16, reduction: ScatterReduction) -> u16 {
+    match reduction {
+        .None => y,
+        .Add => (x.to_u32() + y.to_u32()).to_u16(),
+        .Mul => (x.to_u32() * y.to_u32()).to_u16(),
+        .Min => if x < y { x } else { y },
+        .Max => if x > y { x } else { y },
+    }
+}
+
+@inline
+priv fn scatter_apply_i8(x: i8, y: i8, reduction: ScatterReduction) -> i8 {
+    match reduction {
+        .None => y,
+        .Add => (x.to_i32() + y.to_i32()).to_i8(),
+        .Mul => (x.to_i32() * y.to_i32()).to_i8(),
+        .Min => if x < y { x } else { y },
+        .Max => if x > y { x } else { y },
+    }
+}
+
+@inline
+priv fn scatter_apply_u8(x: u8, y: u8, reduction: ScatterReduction) -> u8 {
+    match reduction {
+        .None => y,
+        .Add => x + y,
+        .Mul => x * y,
+        .Min => if x < y { x } else { y },
+        .Max => if x > y { x } else { y },
+    }
+}
+
+@inline
+priv fn scatter_apply_bool(x: bool, y: bool, reduction: ScatterReduction) -> bool {
+    match reduction {
+        .None => y,
+        .Add => x || y,
+        .Mul => x && y,
+        .Min => x && y,
+        .Max => x || y,
+    }
+}
+
+@inline
+priv fn gather_nd_generic<T: std.Clone, I: std.Copy>(
+    src: [T],
+    idx: [I],
+    data_dims: [u64],
+    data_strides: [u64],
+    idx_dims: [u64],
+    batch_dims: u64,
+    out_count: u64,
+    to_i64: I -> i64 from {},
+) -> Vec<T> fails { bonnx_engine.Error } {
+    let rank = data_dims.len()
+    let idx_rank = idx_dims.len()
+    let k = idx_dims[idx_rank - 1u64]
+    let batch_count = bonnx_engine.product_dims(data_dims, 0u64, batch_dims)
+    let batch_data_stride = bonnx_engine.product_dims(data_dims, batch_dims, rank)
+    let batch_idx_stride = bonnx_engine.product_dims(idx_dims, batch_dims, idx_rank - 1u64)
+    let slice_size = bonnx_engine.product_dims(data_dims, batch_dims + k, rank)
+    let out: Vec<T> = Vec.with_capacity(out_count)
+    for b in 0..batch_count {
+        let data_batch_base = b * batch_data_stride
+        for q in 0..batch_idx_stride {
+            let idx_base = (b * batch_idx_stride + q) * k
+            let src_off = data_batch_base
+            for d in 0..k {
+                let raw = to_i64(idx[idx_base + d].clone())
+                let dim_index = batch_dims + d
+                let dim = data_dims[dim_index]
+                let adjusted = if raw < 0i64 { raw + dim.to_i64() } else { raw }
+                if adjusted < 0i64 || adjusted >= dim.to_i64() {
+                    fail bonnx_engine.Error.InvalidNode { what: "GatherND index out of range" }
+                }
+                src_off += adjusted.to_u64() * data_strides[dim_index]
+            }
+            for s in 0..slice_size { out.push(src[src_off + s].clone()) }
+        }
+    }
+    out
+}
+
+priv fn gather_nd_data<T: std.Clone>(
+    src: [T],
+    indices: bonnx_core.Tensor,
+    data_dims: [u64],
+    data_strides: [u64],
+    idx_dims: [u64],
+    batch_dims: u64,
+    out_count: u64,
+) -> Vec<T> fails { bonnx_engine.Error } {
+    match indices.storage {
+        .I64 { data: idx } => {
+            gather_nd_generic<T, i64>(src, idx.view_of(), data_dims, data_strides, idx_dims, batch_dims, out_count, { v => v })?
+        },
+        .I32 { data: idx } => {
+            gather_nd_generic<T, i32>(src, idx.view_of(), data_dims, data_strides, idx_dims, batch_dims, out_count, { v: i32 => v.to_i64() })?
+        },
+        _ => fail bonnx_engine.Error.UnsupportedDType { dtype: indices.dtype().to_onnx() },
+    }
+}
+
+pub fn gather_nd_tensor(
+    data: bonnx_core.Tensor,
+    indices: bonnx_core.Tensor,
+    batch_dims: i64,
+) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    let ddims = data.shape.dims()
+    let idims = indices.shape.dims()
+    let drank = ddims.len()
+    let irank = idims.len()
+    if irank < 1u64 { fail bonnx_engine.Error.InvalidNode { what: "GatherND indices need rank >= 1" } }
+    if batch_dims < 0i64 { fail bonnx_engine.Error.InvalidNode { what: "GatherND batch_dims must be non-negative" } }
+    let b = batch_dims.to_u64()
+    if b >= drank || b >= irank { fail bonnx_engine.Error.InvalidNode { what: "GatherND batch_dims out of range" } }
+    let k = idims[irank - 1u64]
+    if k == 0u64 || b + k > drank { fail bonnx_engine.Error.InvalidNode { what: "GatherND index depth out of range" } }
+    let out_dims: Vec<u64> = Vec.with_capacity(drank + irank - 2u64 * b - k)
+    for d in 0..b { out_dims.push(ddims[d]) }
+    for d in b..irank - 1u64 { out_dims.push(idims[d]) }
+    for d in b + k..drank { out_dims.push(ddims[d]) }
+    let out_shape = bonnx_core.Shape.new(out_dims)
+    let out_count = out_shape.numel() ?? 0u64
+    let d_strides = data.shape.strides()
+    match data.storage {
+        .F32 { data: src } => bonnx_core.Tensor.f32(out_shape, gather_nd_data(src.view_of(), indices, ddims, d_strides, idims, b, out_count))?,
+        .F64 { data: src } => bonnx_core.Tensor.f64(out_shape, gather_nd_data(src.view_of(), indices, ddims, d_strides, idims, b, out_count))?,
+        .F16 { data: src } => bonnx_core.Tensor.f16(out_shape, gather_nd_data(src.view_of(), indices, ddims, d_strides, idims, b, out_count))?,
+        .BF16 { data: src } => bonnx_core.Tensor.bf16(out_shape, gather_nd_data(src.view_of(), indices, ddims, d_strides, idims, b, out_count))?,
+        .F8E4M3FN { data: src } => bonnx_core.Tensor.f8e4m3fn(out_shape, gather_nd_data(src.view_of(), indices, ddims, d_strides, idims, b, out_count))?,
+        .F8E4M3FNUZ { data: src } => bonnx_core.Tensor.f8e4m3fnuz(out_shape, gather_nd_data(src.view_of(), indices, ddims, d_strides, idims, b, out_count))?,
+        .F8E5M2 { data: src } => bonnx_core.Tensor.f8e5m2(out_shape, gather_nd_data(src.view_of(), indices, ddims, d_strides, idims, b, out_count))?,
+        .F8E5M2FNUZ { data: src } => bonnx_core.Tensor.f8e5m2fnuz(out_shape, gather_nd_data(src.view_of(), indices, ddims, d_strides, idims, b, out_count))?,
+        .F8E8M0 { data: src } => bonnx_core.Tensor.f8e8m0(out_shape, gather_nd_data(src.view_of(), indices, ddims, d_strides, idims, b, out_count))?,
+        .F6E2M3 { data: src } => bonnx_core.Tensor.f6e2m3(out_shape, gather_nd_data(src.view_of(), indices, ddims, d_strides, idims, b, out_count))?,
+        .F6E3M2 { data: src } => bonnx_core.Tensor.f6e3m2(out_shape, gather_nd_data(src.view_of(), indices, ddims, d_strides, idims, b, out_count))?,
+        .F4E2M1 { data: src } => bonnx_core.Tensor.f4e2m1(out_shape, gather_nd_data(src.view_of(), indices, ddims, d_strides, idims, b, out_count))?,
+        .Complex64 { data: src } => bonnx_core.Tensor.complex64(out_shape, gather_nd_data(src.view_of(), indices, ddims, d_strides, idims, b, out_count))?,
+        .Complex128 { data: src } => bonnx_core.Tensor.complex128(out_shape, gather_nd_data(src.view_of(), indices, ddims, d_strides, idims, b, out_count))?,
+        .String { data: src } => bonnx_core.Tensor.string(out_shape, gather_nd_data(src.view_of(), indices, ddims, d_strides, idims, b, out_count))?,
+        .I64 { data: src } => bonnx_core.Tensor.i64(out_shape, gather_nd_data(src.view_of(), indices, ddims, d_strides, idims, b, out_count))?,
+        .I32 { data: src } => bonnx_core.Tensor.i32(out_shape, gather_nd_data(src.view_of(), indices, ddims, d_strides, idims, b, out_count))?,
+        .I16 { data: src } => bonnx_core.Tensor.i16(out_shape, gather_nd_data(src.view_of(), indices, ddims, d_strides, idims, b, out_count))?,
+        .U64 { data: src } => bonnx_core.Tensor.u64(out_shape, gather_nd_data(src.view_of(), indices, ddims, d_strides, idims, b, out_count))?,
+        .U32 { data: src } => bonnx_core.Tensor.u32(out_shape, gather_nd_data(src.view_of(), indices, ddims, d_strides, idims, b, out_count))?,
+        .U16 { data: src } => bonnx_core.Tensor.u16(out_shape, gather_nd_data(src.view_of(), indices, ddims, d_strides, idims, b, out_count))?,
+        .I8 { data: src } => bonnx_core.Tensor.i8(out_shape, gather_nd_data(src.view_of(), indices, ddims, d_strides, idims, b, out_count))?,
+        .I4 { data: src } => bonnx_core.Tensor.i4(out_shape, gather_nd_data(src.view_of(), indices, ddims, d_strides, idims, b, out_count))?,
+        .I2 { data: src } => bonnx_core.Tensor.i2(out_shape, gather_nd_data(src.view_of(), indices, ddims, d_strides, idims, b, out_count))?,
+        .U8 { data: src } => bonnx_core.Tensor.u8(out_shape, gather_nd_data(src.view_of(), indices, ddims, d_strides, idims, b, out_count))?,
+        .U4 { data: src } => bonnx_core.Tensor.u4(out_shape, gather_nd_data(src.view_of(), indices, ddims, d_strides, idims, b, out_count))?,
+        .U2 { data: src } => bonnx_core.Tensor.u2(out_shape, gather_nd_data(src.view_of(), indices, ddims, d_strides, idims, b, out_count))?,
+        .Bool { data: src } => bonnx_core.Tensor.bool(out_shape, gather_nd_data(src.view_of(), indices, ddims, d_strides, idims, b, out_count))?,
+    }
+}
+
+@inline
+priv fn scatter_elements_generic<T: std.Clone, I: std.Copy>(
+    src: [T],
+    updates: [T],
+    idx: [I],
+    data_dims: [u64],
+    data_strides: [u64],
+    idx_dims: [u64],
+    idx_strides: [u64],
+    axis: u64,
+    reduction: ScatterReduction,
+    combine: (T, T, ScatterReduction) -> T from {},
+    to_i64: I -> i64 from {},
+) -> Vec<T> fails { bonnx_engine.Error } {
+    let out: Vec<T> = Vec.with_capacity(src.len())
+    for item in src { out.push(item.clone()) }
+    let rank = data_dims.len()
+    for k in 0..updates.len() {
+        let out_idx = 0u64
+        for d in 0..rank {
+            let coord = (k / idx_strides[d]) % idx_dims[d]
+            if d == axis {
+                let raw = to_i64(idx[k].clone())
+                let dim = data_dims[d]
+                let adjusted = if raw < 0i64 { raw + dim.to_i64() } else { raw }
+                if adjusted < 0i64 || adjusted >= dim.to_i64() {
+                    fail bonnx_engine.Error.InvalidNode { what: "ScatterElements index out of range" }
+                }
+                coord = adjusted.to_u64()
+            }
+            out_idx += coord * data_strides[d]
+        }
+        out[out_idx] = combine(out[out_idx].clone(), updates[k].clone(), reduction)
+    }
+    out
+}
+
+pub fn scatter_elements_tensor(
+    data: bonnx_core.Tensor,
+    indices: bonnx_core.Tensor,
+    updates: bonnx_core.Tensor,
+    axis: i64,
+    reduction: ScatterReduction,
+) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    let ddims = data.shape.dims()
+    let idims = indices.shape.dims()
+    if ddims.len() != idims.len() || indices.shape != updates.shape {
+        fail bonnx_engine.Error.InvalidNode { what: "ScatterElements data/indices/updates shape mismatch" }
+    }
+    if data.dtype() != updates.dtype() {
+        fail bonnx_engine.Error.UnsupportedCast { from: updates.dtype(), to: data.dtype() }
+    }
+    let ax = data.shape.axis(axis) ?? fail bonnx_engine.Error.InvalidNode { what: "ScatterElements axis out of range" }
+    let d_strides = data.shape.strides()
+    let i_strides = indices.shape.strides()
+    let shape = data.shape.clone()
+    match data.storage {
+        .F32 { data: src } => {
+            let up = updates.f32_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: updates.dtype(), to: data.dtype() }
+            let out: Vec<f32> = match indices.storage {
+                .I64 { data: idx } => scatter_elements_generic<f32, i64>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, i_strides, ax, reduction, { x, y, r => scatter_apply_f32(x, y, r) }, { v => v })?,
+                .I32 { data: idx } => scatter_elements_generic<f32, i32>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, i_strides, ax, reduction, { x, y, r => scatter_apply_f32(x, y, r) }, { v: i32 => v.to_i64() })?,
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: indices.dtype().to_onnx() },
+            }
+            bonnx_core.Tensor.f32(shape, out)?
+        },
+        .F64 { data: src } => {
+            let up = updates.f64_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: updates.dtype(), to: data.dtype() }
+            let out: Vec<f64> = match indices.storage {
+                .I64 { data: idx } => scatter_elements_generic<f64, i64>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, i_strides, ax, reduction, { x, y, r => scatter_apply_f64(x, y, r) }, { v => v })?,
+                .I32 { data: idx } => scatter_elements_generic<f64, i32>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, i_strides, ax, reduction, { x, y, r => scatter_apply_f64(x, y, r) }, { v: i32 => v.to_i64() })?,
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: indices.dtype().to_onnx() },
+            }
+            bonnx_core.Tensor.f64(shape, out)?
+        },
+        .F16 { data: src } => {
+            let up = updates.f16_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: updates.dtype(), to: data.dtype() }
+            let out: Vec<u16> = match indices.storage {
+                .I64 { data: idx } => scatter_elements_generic<u16, i64>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, i_strides, ax, reduction, { x, y, r => scatter_apply_f16(x, y, r) }, { v => v })?,
+                .I32 { data: idx } => scatter_elements_generic<u16, i32>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, i_strides, ax, reduction, { x, y, r => scatter_apply_f16(x, y, r) }, { v: i32 => v.to_i64() })?,
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: indices.dtype().to_onnx() },
+            }
+            bonnx_core.Tensor.f16(shape, out)?
+        },
+        .BF16 { data: src } => {
+            let up = updates.bf16_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: updates.dtype(), to: data.dtype() }
+            let out: Vec<u16> = match indices.storage {
+                .I64 { data: idx } => scatter_elements_generic<u16, i64>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, i_strides, ax, reduction, { x, y, r => scatter_apply_bf16(x, y, r) }, { v => v })?,
+                .I32 { data: idx } => scatter_elements_generic<u16, i32>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, i_strides, ax, reduction, { x, y, r => scatter_apply_bf16(x, y, r) }, { v: i32 => v.to_i64() })?,
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: indices.dtype().to_onnx() },
+            }
+            bonnx_core.Tensor.bf16(shape, out)?
+        },
+        .F8E4M3FN { data: src } => {
+            let up = updates.f8e4m3fn_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: updates.dtype(), to: data.dtype() }
+            let out: Vec<u8> = match indices.storage {
+                .I64 { data: idx } => scatter_elements_generic<u8, i64>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, i_strides, ax, reduction, { x, y, r => scatter_apply_f8e4m3fn(x, y, r) }, { v => v })?,
+                .I32 { data: idx } => scatter_elements_generic<u8, i32>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, i_strides, ax, reduction, { x, y, r => scatter_apply_f8e4m3fn(x, y, r) }, { v: i32 => v.to_i64() })?,
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: indices.dtype().to_onnx() },
+            }
+            bonnx_core.Tensor.f8e4m3fn(shape, out)?
+        },
+        .F8E4M3FNUZ { data: src } => {
+            let up = updates.f8e4m3fnuz_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: updates.dtype(), to: data.dtype() }
+            let out: Vec<u8> = match indices.storage {
+                .I64 { data: idx } => scatter_elements_generic<u8, i64>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, i_strides, ax, reduction, { x, y, r => scatter_apply_f8e4m3fnuz(x, y, r) }, { v => v })?,
+                .I32 { data: idx } => scatter_elements_generic<u8, i32>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, i_strides, ax, reduction, { x, y, r => scatter_apply_f8e4m3fnuz(x, y, r) }, { v: i32 => v.to_i64() })?,
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: indices.dtype().to_onnx() },
+            }
+            bonnx_core.Tensor.f8e4m3fnuz(shape, out)?
+        },
+        .F8E5M2 { data: src } => {
+            let up = updates.f8e5m2_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: updates.dtype(), to: data.dtype() }
+            let out: Vec<u8> = match indices.storage {
+                .I64 { data: idx } => scatter_elements_generic<u8, i64>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, i_strides, ax, reduction, { x, y, r => scatter_apply_f8e5m2(x, y, r) }, { v => v })?,
+                .I32 { data: idx } => scatter_elements_generic<u8, i32>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, i_strides, ax, reduction, { x, y, r => scatter_apply_f8e5m2(x, y, r) }, { v: i32 => v.to_i64() })?,
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: indices.dtype().to_onnx() },
+            }
+            bonnx_core.Tensor.f8e5m2(shape, out)?
+        },
+        .F8E5M2FNUZ { data: src } => {
+            let up = updates.f8e5m2fnuz_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: updates.dtype(), to: data.dtype() }
+            let out: Vec<u8> = match indices.storage {
+                .I64 { data: idx } => scatter_elements_generic<u8, i64>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, i_strides, ax, reduction, { x, y, r => scatter_apply_f8e5m2fnuz(x, y, r) }, { v => v })?,
+                .I32 { data: idx } => scatter_elements_generic<u8, i32>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, i_strides, ax, reduction, { x, y, r => scatter_apply_f8e5m2fnuz(x, y, r) }, { v: i32 => v.to_i64() })?,
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: indices.dtype().to_onnx() },
+            }
+            bonnx_core.Tensor.f8e5m2fnuz(shape, out)?
+        },
+        .F8E8M0 { data: src } => {
+            let up = updates.f8e8m0_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: updates.dtype(), to: data.dtype() }
+            let out: Vec<u8> = match indices.storage {
+                .I64 { data: idx } => scatter_elements_generic<u8, i64>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, i_strides, ax, reduction, { x, y, r => scatter_apply_f8e8m0(x, y, r) }, { v => v })?,
+                .I32 { data: idx } => scatter_elements_generic<u8, i32>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, i_strides, ax, reduction, { x, y, r => scatter_apply_f8e8m0(x, y, r) }, { v: i32 => v.to_i64() })?,
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: indices.dtype().to_onnx() },
+            }
+            bonnx_core.Tensor.f8e8m0(shape, out)?
+        },
+        .F4E2M1 { data: src } => {
+            let up = updates.f4e2m1_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: updates.dtype(), to: data.dtype() }
+            let out: Vec<u8> = match indices.storage {
+                .I64 { data: idx } => scatter_elements_generic<u8, i64>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, i_strides, ax, reduction, { x, y, r => scatter_apply_f4e2m1(x, y, r) }, { v => v })?,
+                .I32 { data: idx } => scatter_elements_generic<u8, i32>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, i_strides, ax, reduction, { x, y, r => scatter_apply_f4e2m1(x, y, r) }, { v: i32 => v.to_i64() })?,
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: indices.dtype().to_onnx() },
+            }
+            bonnx_core.Tensor.f4e2m1(shape, out)?
+        },
+        .F6E2M3 { data: src } => {
+            let up = updates.f6e2m3_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: updates.dtype(), to: data.dtype() }
+            let out: Vec<u8> = match indices.storage {
+                .I64 { data: idx } => scatter_elements_generic<u8, i64>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, i_strides, ax, reduction, { x, y, r => scatter_apply_f6e2m3(x, y, r) }, { v => v })?,
+                .I32 { data: idx } => scatter_elements_generic<u8, i32>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, i_strides, ax, reduction, { x, y, r => scatter_apply_f6e2m3(x, y, r) }, { v: i32 => v.to_i64() })?,
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: indices.dtype().to_onnx() },
+            }
+            bonnx_core.Tensor.f6e2m3(shape, out)?
+        },
+        .F6E3M2 { data: src } => {
+            let up = updates.f6e3m2_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: updates.dtype(), to: data.dtype() }
+            let out: Vec<u8> = match indices.storage {
+                .I64 { data: idx } => scatter_elements_generic<u8, i64>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, i_strides, ax, reduction, { x, y, r => scatter_apply_f6e3m2(x, y, r) }, { v => v })?,
+                .I32 { data: idx } => scatter_elements_generic<u8, i32>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, i_strides, ax, reduction, { x, y, r => scatter_apply_f6e3m2(x, y, r) }, { v: i32 => v.to_i64() })?,
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: indices.dtype().to_onnx() },
+            }
+            bonnx_core.Tensor.f6e3m2(shape, out)?
+        },
+        .Complex64 { data: src } => {
+            if !(reduction is .None) && !(reduction is .Add) && !(reduction is .Mul) {
+                fail bonnx_engine.Error.UnsupportedDType { dtype: data.dtype().to_onnx() }
+            }
+            let up = updates.complex64_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: updates.dtype(), to: data.dtype() }
+            let out: Vec<bonnx_core.C64> = match indices.storage {
+                .I64 { data: idx } => scatter_elements_generic<bonnx_core.C64, i64>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, i_strides, ax, reduction, { x, y, r => scatter_apply_c64(x, y, r) }, { v => v })?,
+                .I32 { data: idx } => scatter_elements_generic<bonnx_core.C64, i32>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, i_strides, ax, reduction, { x, y, r => scatter_apply_c64(x, y, r) }, { v: i32 => v.to_i64() })?,
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: indices.dtype().to_onnx() },
+            }
+            bonnx_core.Tensor.complex64(shape, out)?
+        },
+        .Complex128 { data: src } => {
+            if !(reduction is .None) && !(reduction is .Add) && !(reduction is .Mul) {
+                fail bonnx_engine.Error.UnsupportedDType { dtype: data.dtype().to_onnx() }
+            }
+            let up = updates.complex128_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: updates.dtype(), to: data.dtype() }
+            let out: Vec<bonnx_core.C128> = match indices.storage {
+                .I64 { data: idx } => scatter_elements_generic<bonnx_core.C128, i64>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, i_strides, ax, reduction, { x, y, r => scatter_apply_c128(x, y, r) }, { v => v })?,
+                .I32 { data: idx } => scatter_elements_generic<bonnx_core.C128, i32>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, i_strides, ax, reduction, { x, y, r => scatter_apply_c128(x, y, r) }, { v: i32 => v.to_i64() })?,
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: indices.dtype().to_onnx() },
+            }
+            bonnx_core.Tensor.complex128(shape, out)?
+        },
+        .String { data: src } => {
+            if !(reduction is .None) { fail bonnx_engine.Error.UnsupportedDType { dtype: data.dtype().to_onnx() } }
+            let up = updates.string_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: updates.dtype(), to: data.dtype() }
+            let out: Vec<str> = match indices.storage {
+                .I64 { data: idx } => scatter_elements_generic<str, i64>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, i_strides, ax, reduction, { x, y, r => scatter_apply_str(x, y, r) }, { v => v })?,
+                .I32 { data: idx } => scatter_elements_generic<str, i32>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, i_strides, ax, reduction, { x, y, r => scatter_apply_str(x, y, r) }, { v: i32 => v.to_i64() })?,
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: indices.dtype().to_onnx() },
+            }
+            bonnx_core.Tensor.string(shape, out)?
+        },
+        .I64 { data: src } => {
+            let up = updates.i64_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: updates.dtype(), to: data.dtype() }
+            let out: Vec<i64> = match indices.storage {
+                .I64 { data: idx } => scatter_elements_generic<i64, i64>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, i_strides, ax, reduction, { x, y, r => scatter_apply_i64(x, y, r) }, { v => v })?,
+                .I32 { data: idx } => scatter_elements_generic<i64, i32>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, i_strides, ax, reduction, { x, y, r => scatter_apply_i64(x, y, r) }, { v: i32 => v.to_i64() })?,
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: indices.dtype().to_onnx() },
+            }
+            bonnx_core.Tensor.i64(shape, out)?
+        },
+        .I32 { data: src } => {
+            let up = updates.i32_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: updates.dtype(), to: data.dtype() }
+            let out: Vec<i32> = match indices.storage {
+                .I64 { data: idx } => scatter_elements_generic<i32, i64>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, i_strides, ax, reduction, { x, y, r => scatter_apply_i32(x, y, r) }, { v => v })?,
+                .I32 { data: idx } => scatter_elements_generic<i32, i32>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, i_strides, ax, reduction, { x, y, r => scatter_apply_i32(x, y, r) }, { v: i32 => v.to_i64() })?,
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: indices.dtype().to_onnx() },
+            }
+            bonnx_core.Tensor.i32(shape, out)?
+        },
+        .I16 { data: src } => {
+            let up = updates.i16_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: updates.dtype(), to: data.dtype() }
+            let out: Vec<i16> = match indices.storage {
+                .I64 { data: idx } => scatter_elements_generic<i16, i64>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, i_strides, ax, reduction, { x, y, r => scatter_apply_i16(x, y, r) }, { v => v })?,
+                .I32 { data: idx } => scatter_elements_generic<i16, i32>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, i_strides, ax, reduction, { x, y, r => scatter_apply_i16(x, y, r) }, { v: i32 => v.to_i64() })?,
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: indices.dtype().to_onnx() },
+            }
+            bonnx_core.Tensor.i16(shape, out)?
+        },
+        .U64 { data: src } => {
+            let up = updates.u64_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: updates.dtype(), to: data.dtype() }
+            let out: Vec<u64> = match indices.storage {
+                .I64 { data: idx } => scatter_elements_generic<u64, i64>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, i_strides, ax, reduction, { x, y, r => scatter_apply_u64(x, y, r) }, { v => v })?,
+                .I32 { data: idx } => scatter_elements_generic<u64, i32>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, i_strides, ax, reduction, { x, y, r => scatter_apply_u64(x, y, r) }, { v: i32 => v.to_i64() })?,
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: indices.dtype().to_onnx() },
+            }
+            bonnx_core.Tensor.u64(shape, out)?
+        },
+        .U32 { data: src } => {
+            let up = updates.u32_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: updates.dtype(), to: data.dtype() }
+            let out: Vec<u32> = match indices.storage {
+                .I64 { data: idx } => scatter_elements_generic<u32, i64>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, i_strides, ax, reduction, { x, y, r => scatter_apply_u32(x, y, r) }, { v => v })?,
+                .I32 { data: idx } => scatter_elements_generic<u32, i32>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, i_strides, ax, reduction, { x, y, r => scatter_apply_u32(x, y, r) }, { v: i32 => v.to_i64() })?,
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: indices.dtype().to_onnx() },
+            }
+            bonnx_core.Tensor.u32(shape, out)?
+        },
+        .U16 { data: src } => {
+            let up = updates.u16_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: updates.dtype(), to: data.dtype() }
+            let out: Vec<u16> = match indices.storage {
+                .I64 { data: idx } => scatter_elements_generic<u16, i64>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, i_strides, ax, reduction, { x, y, r => scatter_apply_u16(x, y, r) }, { v => v })?,
+                .I32 { data: idx } => scatter_elements_generic<u16, i32>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, i_strides, ax, reduction, { x, y, r => scatter_apply_u16(x, y, r) }, { v: i32 => v.to_i64() })?,
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: indices.dtype().to_onnx() },
+            }
+            bonnx_core.Tensor.u16(shape, out)?
+        },
+        .I8 { data: src } => {
+            let up = updates.i8_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: updates.dtype(), to: data.dtype() }
+            let out: Vec<i8> = match indices.storage {
+                .I64 { data: idx } => scatter_elements_generic<i8, i64>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, i_strides, ax, reduction, { x, y, r => scatter_apply_i8(x, y, r) }, { v => v })?,
+                .I32 { data: idx } => scatter_elements_generic<i8, i32>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, i_strides, ax, reduction, { x, y, r => scatter_apply_i8(x, y, r) }, { v: i32 => v.to_i64() })?,
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: indices.dtype().to_onnx() },
+            }
+            bonnx_core.Tensor.i8(shape, out)?
+        },
+        .I4 { data: src } => {
+            let up = updates.i4_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: updates.dtype(), to: data.dtype() }
+            let out: Vec<i8> = match indices.storage {
+                .I64 { data: idx } => scatter_elements_generic<i8, i64>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, i_strides, ax, reduction, { x, y, r => scatter_apply_i8(x, y, r) }, { v => v })?,
+                .I32 { data: idx } => scatter_elements_generic<i8, i32>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, i_strides, ax, reduction, { x, y, r => scatter_apply_i8(x, y, r) }, { v: i32 => v.to_i64() })?,
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: indices.dtype().to_onnx() },
+            }
+            bonnx_core.Tensor.i4(shape, out)?
+        },
+        .I2 { data: src } => {
+            let up = updates.i2_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: updates.dtype(), to: data.dtype() }
+            let out: Vec<i8> = match indices.storage {
+                .I64 { data: idx } => scatter_elements_generic<i8, i64>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, i_strides, ax, reduction, { x, y, r => scatter_apply_i8(x, y, r) }, { v => v })?,
+                .I32 { data: idx } => scatter_elements_generic<i8, i32>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, i_strides, ax, reduction, { x, y, r => scatter_apply_i8(x, y, r) }, { v: i32 => v.to_i64() })?,
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: indices.dtype().to_onnx() },
+            }
+            bonnx_core.Tensor.i2(shape, out)?
+        },
+        .U8 { data: src } => {
+            let up = updates.u8_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: updates.dtype(), to: data.dtype() }
+            let out: Vec<u8> = match indices.storage {
+                .I64 { data: idx } => scatter_elements_generic<u8, i64>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, i_strides, ax, reduction, { x, y, r => scatter_apply_u8(x, y, r) }, { v => v })?,
+                .I32 { data: idx } => scatter_elements_generic<u8, i32>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, i_strides, ax, reduction, { x, y, r => scatter_apply_u8(x, y, r) }, { v: i32 => v.to_i64() })?,
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: indices.dtype().to_onnx() },
+            }
+            bonnx_core.Tensor.u8(shape, out)?
+        },
+        .U4 { data: src } => {
+            let up = updates.u4_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: updates.dtype(), to: data.dtype() }
+            let out: Vec<u8> = match indices.storage {
+                .I64 { data: idx } => scatter_elements_generic<u8, i64>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, i_strides, ax, reduction, { x, y, r => scatter_apply_u8(x, y, r) }, { v => v })?,
+                .I32 { data: idx } => scatter_elements_generic<u8, i32>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, i_strides, ax, reduction, { x, y, r => scatter_apply_u8(x, y, r) }, { v: i32 => v.to_i64() })?,
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: indices.dtype().to_onnx() },
+            }
+            bonnx_core.Tensor.u4(shape, out)?
+        },
+        .U2 { data: src } => {
+            let up = updates.u2_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: updates.dtype(), to: data.dtype() }
+            let out: Vec<u8> = match indices.storage {
+                .I64 { data: idx } => scatter_elements_generic<u8, i64>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, i_strides, ax, reduction, { x, y, r => scatter_apply_u8(x, y, r) }, { v => v })?,
+                .I32 { data: idx } => scatter_elements_generic<u8, i32>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, i_strides, ax, reduction, { x, y, r => scatter_apply_u8(x, y, r) }, { v: i32 => v.to_i64() })?,
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: indices.dtype().to_onnx() },
+            }
+            bonnx_core.Tensor.u2(shape, out)?
+        },
+        .Bool { data: src } => {
+            let up = updates.bool_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: updates.dtype(), to: data.dtype() }
+            let out: Vec<bool> = match indices.storage {
+                .I64 { data: idx } => scatter_elements_generic<bool, i64>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, i_strides, ax, reduction, { x, y, r => scatter_apply_bool(x, y, r) }, { v => v })?,
+                .I32 { data: idx } => scatter_elements_generic<bool, i32>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, i_strides, ax, reduction, { x, y, r => scatter_apply_bool(x, y, r) }, { v: i32 => v.to_i64() })?,
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: indices.dtype().to_onnx() },
+            }
+            bonnx_core.Tensor.bool(shape, out)?
+        },
+    }
+}
+
+@inline
+priv fn scatter_nd_generic<T: std.Clone, I: std.Copy>(
+    src: [T],
+    updates: [T],
+    idx: [I],
+    data_dims: [u64],
+    data_strides: [u64],
+    idx_dims: [u64],
+    reduction: ScatterReduction,
+    combine: (T, T, ScatterReduction) -> T from {},
+    to_i64: I -> i64 from {},
+) -> Vec<T> fails { bonnx_engine.Error } {
+    let out: Vec<T> = Vec.with_capacity(src.len())
+    for item in src { out.push(item.clone()) }
+    let rank = data_dims.len()
+    let idx_rank = idx_dims.len()
+    let k = idx_dims[idx_rank - 1u64]
+    let prefix_count = bonnx_engine.product_dims(idx_dims, 0u64, idx_rank - 1u64)
+    let slice_size = bonnx_engine.product_dims(data_dims, k, rank)
+    for q in 0..prefix_count {
+        let idx_base = q * k
+        let base_off = 0u64
+        for d in 0..k {
+            let raw = to_i64(idx[idx_base + d].clone())
+            let dim = data_dims[d]
+            let adjusted = if raw < 0i64 { raw + dim.to_i64() } else { raw }
+            if adjusted < 0i64 || adjusted >= dim.to_i64() {
+                fail bonnx_engine.Error.InvalidNode { what: "ScatterND index out of range" }
+            }
+            base_off += adjusted.to_u64() * data_strides[d]
+        }
+        for s in 0..slice_size {
+            let pos = base_off + s
+            let upd_idx = q * slice_size + s
+            out[pos] = combine(out[pos].clone(), updates[upd_idx].clone(), reduction)
+        }
+    }
+    out
+}
+
+pub fn scatter_nd_tensor(
+    data: bonnx_core.Tensor,
+    indices: bonnx_core.Tensor,
+    updates: bonnx_core.Tensor,
+    reduction: ScatterReduction,
+) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    let ddims = data.shape.dims()
+    let idims = indices.shape.dims()
+    if idims.len() < 1u64 { fail bonnx_engine.Error.InvalidNode { what: "ScatterND indices need rank >= 1" } }
+    let k = idims[idims.len() - 1u64]
+    if k == 0u64 || k > ddims.len() { fail bonnx_engine.Error.InvalidNode { what: "ScatterND index depth out of range" } }
+    let prefix_count = bonnx_engine.product_dims(idims, 0u64, idims.len() - 1u64)
+    let slice_size = bonnx_engine.product_dims(ddims, k, ddims.len())
+    if updates.numel() != prefix_count * slice_size {
+        fail bonnx_engine.Error.InvalidNode { what: "ScatterND updates size mismatch" }
+    }
+    if data.dtype() != updates.dtype() {
+        fail bonnx_engine.Error.UnsupportedCast { from: updates.dtype(), to: data.dtype() }
+    }
+    let d_strides = data.shape.strides()
+    let shape = data.shape.clone()
+    match data.storage {
+        .F32 { data: src } => {
+            let up = updates.f32_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: updates.dtype(), to: data.dtype() }
+            let out: Vec<f32> = match indices.storage {
+                .I64 { data: idx } => scatter_nd_generic<f32, i64>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, reduction, { x, y, r => scatter_apply_f32(x, y, r) }, { v => v })?,
+                .I32 { data: idx } => scatter_nd_generic<f32, i32>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, reduction, { x, y, r => scatter_apply_f32(x, y, r) }, { v: i32 => v.to_i64() })?,
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: indices.dtype().to_onnx() },
+            }
+            bonnx_core.Tensor.f32(shape, out)?
+        },
+        .F64 { data: src } => {
+            let up = updates.f64_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: updates.dtype(), to: data.dtype() }
+            let out: Vec<f64> = match indices.storage {
+                .I64 { data: idx } => scatter_nd_generic<f64, i64>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, reduction, { x, y, r => scatter_apply_f64(x, y, r) }, { v => v })?,
+                .I32 { data: idx } => scatter_nd_generic<f64, i32>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, reduction, { x, y, r => scatter_apply_f64(x, y, r) }, { v: i32 => v.to_i64() })?,
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: indices.dtype().to_onnx() },
+            }
+            bonnx_core.Tensor.f64(shape, out)?
+        },
+        .F16 { data: src } => {
+            let up = updates.f16_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: updates.dtype(), to: data.dtype() }
+            let out: Vec<u16> = match indices.storage {
+                .I64 { data: idx } => scatter_nd_generic<u16, i64>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, reduction, { x, y, r => scatter_apply_f16(x, y, r) }, { v => v })?,
+                .I32 { data: idx } => scatter_nd_generic<u16, i32>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, reduction, { x, y, r => scatter_apply_f16(x, y, r) }, { v: i32 => v.to_i64() })?,
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: indices.dtype().to_onnx() },
+            }
+            bonnx_core.Tensor.f16(shape, out)?
+        },
+        .BF16 { data: src } => {
+            let up = updates.bf16_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: updates.dtype(), to: data.dtype() }
+            let out: Vec<u16> = match indices.storage {
+                .I64 { data: idx } => scatter_nd_generic<u16, i64>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, reduction, { x, y, r => scatter_apply_bf16(x, y, r) }, { v => v })?,
+                .I32 { data: idx } => scatter_nd_generic<u16, i32>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, reduction, { x, y, r => scatter_apply_bf16(x, y, r) }, { v: i32 => v.to_i64() })?,
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: indices.dtype().to_onnx() },
+            }
+            bonnx_core.Tensor.bf16(shape, out)?
+        },
+        .F8E4M3FN { data: src } => {
+            let up = updates.f8e4m3fn_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: updates.dtype(), to: data.dtype() }
+            let out: Vec<u8> = match indices.storage {
+                .I64 { data: idx } => scatter_nd_generic<u8, i64>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, reduction, { x, y, r => scatter_apply_f8e4m3fn(x, y, r) }, { v => v })?,
+                .I32 { data: idx } => scatter_nd_generic<u8, i32>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, reduction, { x, y, r => scatter_apply_f8e4m3fn(x, y, r) }, { v: i32 => v.to_i64() })?,
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: indices.dtype().to_onnx() },
+            }
+            bonnx_core.Tensor.f8e4m3fn(shape, out)?
+        },
+        .F8E4M3FNUZ { data: src } => {
+            let up = updates.f8e4m3fnuz_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: updates.dtype(), to: data.dtype() }
+            let out: Vec<u8> = match indices.storage {
+                .I64 { data: idx } => scatter_nd_generic<u8, i64>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, reduction, { x, y, r => scatter_apply_f8e4m3fnuz(x, y, r) }, { v => v })?,
+                .I32 { data: idx } => scatter_nd_generic<u8, i32>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, reduction, { x, y, r => scatter_apply_f8e4m3fnuz(x, y, r) }, { v: i32 => v.to_i64() })?,
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: indices.dtype().to_onnx() },
+            }
+            bonnx_core.Tensor.f8e4m3fnuz(shape, out)?
+        },
+        .F8E5M2 { data: src } => {
+            let up = updates.f8e5m2_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: updates.dtype(), to: data.dtype() }
+            let out: Vec<u8> = match indices.storage {
+                .I64 { data: idx } => scatter_nd_generic<u8, i64>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, reduction, { x, y, r => scatter_apply_f8e5m2(x, y, r) }, { v => v })?,
+                .I32 { data: idx } => scatter_nd_generic<u8, i32>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, reduction, { x, y, r => scatter_apply_f8e5m2(x, y, r) }, { v: i32 => v.to_i64() })?,
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: indices.dtype().to_onnx() },
+            }
+            bonnx_core.Tensor.f8e5m2(shape, out)?
+        },
+        .F8E5M2FNUZ { data: src } => {
+            let up = updates.f8e5m2fnuz_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: updates.dtype(), to: data.dtype() }
+            let out: Vec<u8> = match indices.storage {
+                .I64 { data: idx } => scatter_nd_generic<u8, i64>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, reduction, { x, y, r => scatter_apply_f8e5m2fnuz(x, y, r) }, { v => v })?,
+                .I32 { data: idx } => scatter_nd_generic<u8, i32>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, reduction, { x, y, r => scatter_apply_f8e5m2fnuz(x, y, r) }, { v: i32 => v.to_i64() })?,
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: indices.dtype().to_onnx() },
+            }
+            bonnx_core.Tensor.f8e5m2fnuz(shape, out)?
+        },
+        .F8E8M0 { data: src } => {
+            let up = updates.f8e8m0_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: updates.dtype(), to: data.dtype() }
+            let out: Vec<u8> = match indices.storage {
+                .I64 { data: idx } => scatter_nd_generic<u8, i64>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, reduction, { x, y, r => scatter_apply_f8e8m0(x, y, r) }, { v => v })?,
+                .I32 { data: idx } => scatter_nd_generic<u8, i32>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, reduction, { x, y, r => scatter_apply_f8e8m0(x, y, r) }, { v: i32 => v.to_i64() })?,
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: indices.dtype().to_onnx() },
+            }
+            bonnx_core.Tensor.f8e8m0(shape, out)?
+        },
+        .F4E2M1 { data: src } => {
+            let up = updates.f4e2m1_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: updates.dtype(), to: data.dtype() }
+            let out: Vec<u8> = match indices.storage {
+                .I64 { data: idx } => scatter_nd_generic<u8, i64>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, reduction, { x, y, r => scatter_apply_f4e2m1(x, y, r) }, { v => v })?,
+                .I32 { data: idx } => scatter_nd_generic<u8, i32>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, reduction, { x, y, r => scatter_apply_f4e2m1(x, y, r) }, { v: i32 => v.to_i64() })?,
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: indices.dtype().to_onnx() },
+            }
+            bonnx_core.Tensor.f4e2m1(shape, out)?
+        },
+        .F6E2M3 { data: src } => {
+            let up = updates.f6e2m3_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: updates.dtype(), to: data.dtype() }
+            let out: Vec<u8> = match indices.storage {
+                .I64 { data: idx } => scatter_nd_generic<u8, i64>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, reduction, { x, y, r => scatter_apply_f6e2m3(x, y, r) }, { v => v })?,
+                .I32 { data: idx } => scatter_nd_generic<u8, i32>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, reduction, { x, y, r => scatter_apply_f6e2m3(x, y, r) }, { v: i32 => v.to_i64() })?,
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: indices.dtype().to_onnx() },
+            }
+            bonnx_core.Tensor.f6e2m3(shape, out)?
+        },
+        .F6E3M2 { data: src } => {
+            let up = updates.f6e3m2_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: updates.dtype(), to: data.dtype() }
+            let out: Vec<u8> = match indices.storage {
+                .I64 { data: idx } => scatter_nd_generic<u8, i64>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, reduction, { x, y, r => scatter_apply_f6e3m2(x, y, r) }, { v => v })?,
+                .I32 { data: idx } => scatter_nd_generic<u8, i32>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, reduction, { x, y, r => scatter_apply_f6e3m2(x, y, r) }, { v: i32 => v.to_i64() })?,
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: indices.dtype().to_onnx() },
+            }
+            bonnx_core.Tensor.f6e3m2(shape, out)?
+        },
+        .Complex64 { data: src } => {
+            if !(reduction is .None) && !(reduction is .Add) && !(reduction is .Mul) {
+                fail bonnx_engine.Error.UnsupportedDType { dtype: data.dtype().to_onnx() }
+            }
+            let up = updates.complex64_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: updates.dtype(), to: data.dtype() }
+            let out: Vec<bonnx_core.C64> = match indices.storage {
+                .I64 { data: idx } => scatter_nd_generic<bonnx_core.C64, i64>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, reduction, { x, y, r => scatter_apply_c64(x, y, r) }, { v => v })?,
+                .I32 { data: idx } => scatter_nd_generic<bonnx_core.C64, i32>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, reduction, { x, y, r => scatter_apply_c64(x, y, r) }, { v: i32 => v.to_i64() })?,
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: indices.dtype().to_onnx() },
+            }
+            bonnx_core.Tensor.complex64(shape, out)?
+        },
+        .Complex128 { data: src } => {
+            if !(reduction is .None) && !(reduction is .Add) && !(reduction is .Mul) {
+                fail bonnx_engine.Error.UnsupportedDType { dtype: data.dtype().to_onnx() }
+            }
+            let up = updates.complex128_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: updates.dtype(), to: data.dtype() }
+            let out: Vec<bonnx_core.C128> = match indices.storage {
+                .I64 { data: idx } => scatter_nd_generic<bonnx_core.C128, i64>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, reduction, { x, y, r => scatter_apply_c128(x, y, r) }, { v => v })?,
+                .I32 { data: idx } => scatter_nd_generic<bonnx_core.C128, i32>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, reduction, { x, y, r => scatter_apply_c128(x, y, r) }, { v: i32 => v.to_i64() })?,
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: indices.dtype().to_onnx() },
+            }
+            bonnx_core.Tensor.complex128(shape, out)?
+        },
+        .String { data: src } => {
+            if !(reduction is .None) { fail bonnx_engine.Error.UnsupportedDType { dtype: data.dtype().to_onnx() } }
+            let up = updates.string_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: updates.dtype(), to: data.dtype() }
+            let out: Vec<str> = match indices.storage {
+                .I64 { data: idx } => scatter_nd_generic<str, i64>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, reduction, { x, y, r => scatter_apply_str(x, y, r) }, { v => v })?,
+                .I32 { data: idx } => scatter_nd_generic<str, i32>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, reduction, { x, y, r => scatter_apply_str(x, y, r) }, { v: i32 => v.to_i64() })?,
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: indices.dtype().to_onnx() },
+            }
+            bonnx_core.Tensor.string(shape, out)?
+        },
+        .I64 { data: src } => {
+            let up = updates.i64_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: updates.dtype(), to: data.dtype() }
+            let out: Vec<i64> = match indices.storage {
+                .I64 { data: idx } => scatter_nd_generic<i64, i64>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, reduction, { x, y, r => scatter_apply_i64(x, y, r) }, { v => v })?,
+                .I32 { data: idx } => scatter_nd_generic<i64, i32>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, reduction, { x, y, r => scatter_apply_i64(x, y, r) }, { v: i32 => v.to_i64() })?,
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: indices.dtype().to_onnx() },
+            }
+            bonnx_core.Tensor.i64(shape, out)?
+        },
+        .I32 { data: src } => {
+            let up = updates.i32_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: updates.dtype(), to: data.dtype() }
+            let out: Vec<i32> = match indices.storage {
+                .I64 { data: idx } => scatter_nd_generic<i32, i64>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, reduction, { x, y, r => scatter_apply_i32(x, y, r) }, { v => v })?,
+                .I32 { data: idx } => scatter_nd_generic<i32, i32>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, reduction, { x, y, r => scatter_apply_i32(x, y, r) }, { v: i32 => v.to_i64() })?,
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: indices.dtype().to_onnx() },
+            }
+            bonnx_core.Tensor.i32(shape, out)?
+        },
+        .I16 { data: src } => {
+            let up = updates.i16_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: updates.dtype(), to: data.dtype() }
+            let out: Vec<i16> = match indices.storage {
+                .I64 { data: idx } => scatter_nd_generic<i16, i64>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, reduction, { x, y, r => scatter_apply_i16(x, y, r) }, { v => v })?,
+                .I32 { data: idx } => scatter_nd_generic<i16, i32>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, reduction, { x, y, r => scatter_apply_i16(x, y, r) }, { v: i32 => v.to_i64() })?,
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: indices.dtype().to_onnx() },
+            }
+            bonnx_core.Tensor.i16(shape, out)?
+        },
+        .U64 { data: src } => {
+            let up = updates.u64_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: updates.dtype(), to: data.dtype() }
+            let out: Vec<u64> = match indices.storage {
+                .I64 { data: idx } => scatter_nd_generic<u64, i64>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, reduction, { x, y, r => scatter_apply_u64(x, y, r) }, { v => v })?,
+                .I32 { data: idx } => scatter_nd_generic<u64, i32>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, reduction, { x, y, r => scatter_apply_u64(x, y, r) }, { v: i32 => v.to_i64() })?,
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: indices.dtype().to_onnx() },
+            }
+            bonnx_core.Tensor.u64(shape, out)?
+        },
+        .U32 { data: src } => {
+            let up = updates.u32_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: updates.dtype(), to: data.dtype() }
+            let out: Vec<u32> = match indices.storage {
+                .I64 { data: idx } => scatter_nd_generic<u32, i64>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, reduction, { x, y, r => scatter_apply_u32(x, y, r) }, { v => v })?,
+                .I32 { data: idx } => scatter_nd_generic<u32, i32>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, reduction, { x, y, r => scatter_apply_u32(x, y, r) }, { v: i32 => v.to_i64() })?,
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: indices.dtype().to_onnx() },
+            }
+            bonnx_core.Tensor.u32(shape, out)?
+        },
+        .U16 { data: src } => {
+            let up = updates.u16_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: updates.dtype(), to: data.dtype() }
+            let out: Vec<u16> = match indices.storage {
+                .I64 { data: idx } => scatter_nd_generic<u16, i64>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, reduction, { x, y, r => scatter_apply_u16(x, y, r) }, { v => v })?,
+                .I32 { data: idx } => scatter_nd_generic<u16, i32>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, reduction, { x, y, r => scatter_apply_u16(x, y, r) }, { v: i32 => v.to_i64() })?,
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: indices.dtype().to_onnx() },
+            }
+            bonnx_core.Tensor.u16(shape, out)?
+        },
+        .I8 { data: src } => {
+            let up = updates.i8_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: updates.dtype(), to: data.dtype() }
+            let out: Vec<i8> = match indices.storage {
+                .I64 { data: idx } => scatter_nd_generic<i8, i64>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, reduction, { x, y, r => scatter_apply_i8(x, y, r) }, { v => v })?,
+                .I32 { data: idx } => scatter_nd_generic<i8, i32>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, reduction, { x, y, r => scatter_apply_i8(x, y, r) }, { v: i32 => v.to_i64() })?,
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: indices.dtype().to_onnx() },
+            }
+            bonnx_core.Tensor.i8(shape, out)?
+        },
+        .I4 { data: src } => {
+            let up = updates.i4_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: updates.dtype(), to: data.dtype() }
+            let out: Vec<i8> = match indices.storage {
+                .I64 { data: idx } => scatter_nd_generic<i8, i64>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, reduction, { x, y, r => scatter_apply_i8(x, y, r) }, { v => v })?,
+                .I32 { data: idx } => scatter_nd_generic<i8, i32>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, reduction, { x, y, r => scatter_apply_i8(x, y, r) }, { v: i32 => v.to_i64() })?,
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: indices.dtype().to_onnx() },
+            }
+            bonnx_core.Tensor.i4(shape, out)?
+        },
+        .I2 { data: src } => {
+            let up = updates.i2_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: updates.dtype(), to: data.dtype() }
+            let out: Vec<i8> = match indices.storage {
+                .I64 { data: idx } => scatter_nd_generic<i8, i64>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, reduction, { x, y, r => scatter_apply_i8(x, y, r) }, { v => v })?,
+                .I32 { data: idx } => scatter_nd_generic<i8, i32>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, reduction, { x, y, r => scatter_apply_i8(x, y, r) }, { v: i32 => v.to_i64() })?,
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: indices.dtype().to_onnx() },
+            }
+            bonnx_core.Tensor.i2(shape, out)?
+        },
+        .U8 { data: src } => {
+            let up = updates.u8_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: updates.dtype(), to: data.dtype() }
+            let out: Vec<u8> = match indices.storage {
+                .I64 { data: idx } => scatter_nd_generic<u8, i64>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, reduction, { x, y, r => scatter_apply_u8(x, y, r) }, { v => v })?,
+                .I32 { data: idx } => scatter_nd_generic<u8, i32>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, reduction, { x, y, r => scatter_apply_u8(x, y, r) }, { v: i32 => v.to_i64() })?,
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: indices.dtype().to_onnx() },
+            }
+            bonnx_core.Tensor.u8(shape, out)?
+        },
+        .U4 { data: src } => {
+            let up = updates.u4_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: updates.dtype(), to: data.dtype() }
+            let out: Vec<u8> = match indices.storage {
+                .I64 { data: idx } => scatter_nd_generic<u8, i64>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, reduction, { x, y, r => scatter_apply_u8(x, y, r) }, { v => v })?,
+                .I32 { data: idx } => scatter_nd_generic<u8, i32>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, reduction, { x, y, r => scatter_apply_u8(x, y, r) }, { v: i32 => v.to_i64() })?,
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: indices.dtype().to_onnx() },
+            }
+            bonnx_core.Tensor.u4(shape, out)?
+        },
+        .U2 { data: src } => {
+            let up = updates.u2_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: updates.dtype(), to: data.dtype() }
+            let out: Vec<u8> = match indices.storage {
+                .I64 { data: idx } => scatter_nd_generic<u8, i64>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, reduction, { x, y, r => scatter_apply_u8(x, y, r) }, { v => v })?,
+                .I32 { data: idx } => scatter_nd_generic<u8, i32>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, reduction, { x, y, r => scatter_apply_u8(x, y, r) }, { v: i32 => v.to_i64() })?,
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: indices.dtype().to_onnx() },
+            }
+            bonnx_core.Tensor.u2(shape, out)?
+        },
+        .Bool { data: src } => {
+            let up = updates.bool_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: updates.dtype(), to: data.dtype() }
+            let out: Vec<bool> = match indices.storage {
+                .I64 { data: idx } => scatter_nd_generic<bool, i64>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, reduction, { x, y, r => scatter_apply_bool(x, y, r) }, { v => v })?,
+                .I32 { data: idx } => scatter_nd_generic<bool, i32>(src.view_of(), up, idx.view_of(), ddims, d_strides, idims, reduction, { x, y, r => scatter_apply_bool(x, y, r) }, { v: i32 => v.to_i64() })?,
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: indices.dtype().to_onnx() },
+            }
+            bonnx_core.Tensor.bool(shape, out)?
+        },
+    }
+}

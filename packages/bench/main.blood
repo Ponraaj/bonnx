@@ -1,0 +1,249 @@
+namespace bonnx_bench
+
+pub const VERSION: str = "0.1.0"
+
+priv fn lcg_next(state: u64) -> u64 {
+    state.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+}
+
+priv fn make_f32(n: u64, seed_in: u64) -> Vec<f32> {
+    let seed = seed_in
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n {
+        seed = lcg_next(seed)
+        let u = (seed >> 40u64).to_i32()
+        out.push(u.to_f32() / 65536.0f32 - 0.5f32)
+    }
+    out
+}
+
+priv fn fallback_tensor() -> bonnx_core.Tensor {
+    bonnx_core.Tensor {
+        shape: bonnx_core.Shape.scalar(),
+        storage: .F32 { data: Vec.filled(1u64, 0.0f32) },
+    }
+}
+
+priv fn scalar_matmul_ref(a: [f32], b: [f32], mut out: [f32], m: u64, k: u64, n: u64) {
+    for i in 0..m {
+        for j in 0..n {
+            let acc = 0.0f32
+            for p in 0..k { acc += a[i * k + p] * b[p * n + j] }
+            out[i * n + j] = acc
+        }
+    }
+}
+
+priv fn matmul_scalar_time(av: [f32], bv: [f32], m: u64, k: u64, n: u64, reps: u64) -> u64 {
+    let out: Vec<f32> = Vec.filled(m * n, 0.0f32)
+    let t0 = std.perf.now_ns()
+    let acc = 0.0f32
+    for r in 0..reps {
+        scalar_matmul_ref(av, bv, mut out.view_of_mut(), m, k, n)
+        acc += out[(r * 7919u64) % (m * n)]
+    }
+    let t1 = std.perf.now_ns()
+    let _ = std.f32.black_box(acc)
+    t1 - t0
+}
+
+priv fn matmul_runtime_time(a: bonnx_core.Tensor, b: bonnx_core.Tensor, m: u64, n: u64, reps: u64) -> u64 {
+    let fallback = fallback_tensor()
+    let t0 = std.perf.now_ns()
+    let acc = 0.0f32
+    for r in 0..reps {
+        let res = bonnx_engine.matmul_2d_f32(a, b) ?? fallback
+        let v = res.f32_view() ?? []
+        if v.len() > 0u64 { acc += v[(r * 7919u64) % (m * n)] }
+    }
+    let t1 = std.perf.now_ns()
+    let _ = std.f32.black_box(acc)
+    t1 - t0
+}
+
+priv fn matmul_parallel_time(a: bonnx_core.Tensor, b: bonnx_core.Tensor, m: u64, n: u64, reps: u64) -> u64 needs { std.tasks.Tasks } {
+    let fallback = fallback_tensor()
+    let t0 = std.perf.now_ns()
+    let acc = 0.0f32
+    for r in 0..reps {
+        let res = bonnx_engine.matmul_f32_parallel(a, b) ?? fallback
+        let v = res.f32_view() ?? []
+        if v.len() > 0u64 { acc += v[(r * 7919u64) % (m * n)] }
+    }
+    let t1 = std.perf.now_ns()
+    let _ = std.f32.black_box(acc)
+    t1 - t0
+}
+
+priv fn ms(ns: u64, reps: u64) -> str {
+    let v = ns.to_f64() / reps.to_f64() / 1_000_000.0f64
+    "${std.text.show(v)} ms/op"
+}
+
+priv fn matmul_integer_generic_time(a: bonnx_core.Tensor, b: bonnx_core.Tensor, azp: bonnx_core.Tensor, bzp: bonnx_core.Tensor, m: u64, n: u64, reps: u64) -> u64 {
+    let fallback = bonnx_core.Tensor {
+        shape: bonnx_core.Shape.scalar(),
+        storage: .I32 { data: Vec.filled(1u64, 0i32) },
+    }
+    let t0 = std.perf.now_ns()
+    let acc = 0i32
+    for r in 0..reps {
+        let res = bonnx_engine.matmul_integer_generic(a, b, Option.Some(azp.clone()), Option.Some(bzp.clone())) ?? fallback
+        let v = res.i32_view() ?? []
+        if v.len() > 0u64 { acc += v[(r * 7919u64) % (m * n)] }
+    }
+    let t1 = std.perf.now_ns()
+    let _ = std.i32.black_box(acc)
+    t1 - t0
+}
+
+priv fn matmul_integer_packed_parallel_time(a: bonnx_core.Tensor, b: bonnx_core.Tensor, azp: bonnx_core.Tensor, bzp: bonnx_core.Tensor, packed: bonnx_engine.PackedI8, m: u64, n: u64, reps: u64) -> u64 needs { std.tasks.Tasks } {
+    let fallback = bonnx_core.Tensor {
+        shape: bonnx_core.Shape.scalar(),
+        storage: .I32 { data: Vec.filled(1u64, 0i32) },
+    }
+    let t0 = std.perf.now_ns()
+    let acc = 0i32
+    for r in 0..reps {
+        let res = bonnx_engine.matmul_integer_packed_parallel(a, b, Option.Some(azp.clone()), Option.Some(bzp.clone()), packed) ?? fallback
+        let v = res.i32_view() ?? []
+        if v.len() > 0u64 { acc += v[(r * 7919u64) % (m * n)] }
+    }
+    let t1 = std.perf.now_ns()
+    let _ = std.i32.black_box(acc)
+    t1 - t0
+}
+
+priv fn matmul_integer_packed_time(a: bonnx_core.Tensor, b: bonnx_core.Tensor, azp: bonnx_core.Tensor, bzp: bonnx_core.Tensor, packed: bonnx_engine.PackedI8, m: u64, n: u64, reps: u64) -> u64 {
+    let fallback = bonnx_core.Tensor {
+        shape: bonnx_core.Shape.scalar(),
+        storage: .I32 { data: Vec.filled(1u64, 0i32) },
+    }
+    let t0 = std.perf.now_ns()
+    let acc = 0i32
+    for r in 0..reps {
+        let res = bonnx_engine.matmul_integer_packed(a, b, Option.Some(azp.clone()), Option.Some(bzp.clone()), packed) ?? fallback
+        let v = res.i32_view() ?? []
+        if v.len() > 0u64 { acc += v[(r * 7919u64) % (m * n)] }
+    }
+    let t1 = std.perf.now_ns()
+    let _ = std.i32.black_box(acc)
+    t1 - t0
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let out: str = "bonnx benchmark ${VERSION}\n"
+    let width = provide { std.tasks.PoolTasks } { std.tasks.Tasks.width() }
+    out.push("threads=${width}\n")
+
+    // f32 matmul: 256 x 384 x 384
+    {
+        let m = 256u64; let k = 384u64; let n = 384u64
+        let av = make_f32(m * k, 11u64)
+        let bv = make_f32(k * n, 22u64)
+        let a = bonnx_core.Tensor.f32(bonnx_core.Shape.of_2(m, k), av.clone()) ?? fallback_tensor()
+        let b = bonnx_core.Tensor.f32(bonnx_core.Shape.of_2(k, n), bv.clone()) ?? fallback_tensor()
+        let av_view = a.f32_view() ?? []
+        let bv_view = b.f32_view() ?? []
+        // warm up
+        let _ = matmul_runtime_time(a, b, m, n, 1u64)
+        let scalar_ns = matmul_scalar_time(av_view, bv_view, m, k, n, 2u64)
+        let simd_ns = matmul_runtime_time(a, b, m, n, 4u64)
+        let parallel_ns = provide { std.tasks.PoolTasks } { matmul_parallel_time(a, b, m, n, 4u64) }
+        out.push("matmul_f32 256x384x384:\n")
+        out.push("  scalar reference: ${ms(scalar_ns, 2u64)}\n")
+        out.push("  std.simd kernel:  ${ms(simd_ns, 4u64)}  speedup=${std.text.show((scalar_ns.to_f64() / 2.0f64) / (simd_ns.to_f64() / 4.0f64))}x\n")
+        out.push("  std.tasks kernel: ${ms(parallel_ns, 4u64)}  speedup_vs_serial=${std.text.show(simd_ns.to_f64() / parallel_ns.to_f64())}x\n")
+    }
+
+    // f32 matmul: 128 x 384 x 1536 (transformer MLP projection)
+    {
+        let m = 128u64; let k = 384u64; let n = 1536u64
+        let av = make_f32(m * k, 31u64)
+        let bv = make_f32(k * n, 42u64)
+        let a = bonnx_core.Tensor.f32(bonnx_core.Shape.of_2(m, k), av) ?? fallback_tensor()
+        let b = bonnx_core.Tensor.f32(bonnx_core.Shape.of_2(k, n), bv) ?? fallback_tensor()
+        let _ = matmul_runtime_time(a, b, m, n, 1u64)
+        let serial_ns = matmul_runtime_time(a, b, m, n, 3u64)
+        let parallel_ns = provide { std.tasks.PoolTasks } { matmul_parallel_time(a, b, m, n, 3u64) }
+        out.push("matmul_f32 128x384x1536:\n")
+        out.push("  std.simd kernel:  ${ms(serial_ns, 3u64)}\n")
+        out.push("  std.tasks kernel: ${ms(parallel_ns, 3u64)}  speedup=${std.text.show(serial_ns.to_f64() / parallel_ns.to_f64())}x\n")
+    }
+
+    // MatMulInteger: 16 x 384 x 1536
+    {
+        let m = 16u64; let k = 384u64; let n = 1536u64
+        let seed = 77u64
+        let au: Vec<u8> = Vec.with_capacity(m * k)
+        for _ in 0..m * k { seed = lcg_next(seed); au.push((seed >> 40u64).to_u8()) }
+        let bi: Vec<i8> = Vec.with_capacity(k * n)
+        for _ in 0..k * n { seed = lcg_next(seed); bi.push((((seed >> 40u64) % 255u64).to_i32() - 128i32).to_i8()) }
+        let a = bonnx_core.Tensor.u8(bonnx_core.Shape.of_2(m, k), au) ?? fallback_tensor()
+        let b = bonnx_core.Tensor.i8(bonnx_core.Shape.of_2(k, n), bi) ?? fallback_tensor()
+        let azp = bonnx_core.Tensor.u8(bonnx_core.Shape.scalar(), [12u8]) ?? fallback_tensor()
+        let bv: Vec<i8> = Vec.filled(n, 0i8)
+        let bzp = bonnx_core.Tensor.i8(bonnx_core.Shape.of_1(n), bv) ?? fallback_tensor()
+        let packed = bonnx_engine.pack_i8_weights(b) ?? bonnx_engine.PackedI8 { k: 0u64, n: 0u64, data: [], sum_b: [], shift: 0i32 }
+        let _ = matmul_integer_packed_time(a, b, azp, bzp, packed, m, n, 1u64)
+        let generic_ns = matmul_integer_generic_time(a, b, azp, bzp, m, n, 1u64)
+        let packed_ns = matmul_integer_packed_time(a, b, azp, bzp, packed, m, n, 5u64)
+        let parallel_raw = provide { std.tasks.PoolTasks } {
+            matmul_integer_packed_parallel_time(a, b, azp, bzp, packed, m, n, 5u64)
+        }
+        out.push("matmul_integer 16x384x1536 (u8 x i8):\n")
+        out.push("  generic scalar: ${ms(generic_ns, 1u64)}\n")
+        out.push("  packed USDOT:   ${ms(packed_ns, 5u64)}  speedup=${std.text.show((generic_ns.to_f64() / 1.0f64) / (packed_ns.to_f64() / 5.0f64))}x\n")
+        out.push("  packed parallel:${ms(parallel_raw, 5u64)}  serial_speedup=${std.text.show(packed_ns.to_f64() / parallel_raw.to_f64())}x\n")
+    }
+
+    // MatMulInteger: 64 x 384 x 1536 (batched transformer projection)
+    {
+        let m = 64u64; let k = 384u64; let n = 1536u64
+        let seed = 99u64
+        let au: Vec<u8> = Vec.with_capacity(m * k)
+        for _ in 0..m * k { seed = lcg_next(seed); au.push((seed >> 40u64).to_u8()) }
+        let bi: Vec<i8> = Vec.with_capacity(k * n)
+        for _ in 0..k * n { seed = lcg_next(seed); bi.push((((seed >> 40u64) % 255u64).to_i32() - 128i32).to_i8()) }
+        let a = bonnx_core.Tensor.u8(bonnx_core.Shape.of_2(m, k), au) ?? fallback_tensor()
+        let b = bonnx_core.Tensor.i8(bonnx_core.Shape.of_2(k, n), bi) ?? fallback_tensor()
+        let azp = bonnx_core.Tensor.u8(bonnx_core.Shape.scalar(), [12u8]) ?? fallback_tensor()
+        let bv: Vec<i8> = Vec.filled(n, 0i8)
+        let bzp = bonnx_core.Tensor.i8(bonnx_core.Shape.of_1(n), bv) ?? fallback_tensor()
+        let packed = bonnx_engine.pack_i8_weights(b) ?? bonnx_engine.PackedI8 { k: 0u64, n: 0u64, data: [], sum_b: [], shift: 0i32 }
+        let _ = matmul_integer_packed_time(a, b, azp, bzp, packed, m, n, 1u64)
+        let packed_ns = matmul_integer_packed_time(a, b, azp, bzp, packed, m, n, 5u64)
+        let parallel_ns = provide { std.tasks.PoolTasks } {
+            matmul_integer_packed_parallel_time(a, b, azp, bzp, packed, m, n, 5u64)
+        }
+        out.push("matmul_integer 64x384x1536 (u8 x i8):\n")
+        out.push("  packed USDOT:   ${ms(packed_ns, 5u64)}\n")
+        out.push("  packed parallel:${ms(parallel_ns, 5u64)}  serial_speedup=${std.text.show(packed_ns.to_f64() / parallel_ns.to_f64())}x\n")
+    }
+
+    // DequantizeLinear: 384 x 1536 scalar scale/zp
+    {
+        let n = 384u64 * 1536u64
+        let seed = 123u64
+        let qi: Vec<i8> = Vec.with_capacity(n)
+        for _ in 0..n { seed = lcg_next(seed); qi.push((((seed >> 40u64) % 255u64).to_i32() - 128i32).to_i8()) }
+        let q = bonnx_core.Tensor.i8(bonnx_core.Shape.of_2(384u64, 1536u64), qi) ?? fallback_tensor()
+        let scale = bonnx_core.Tensor.f32(bonnx_core.Shape.scalar(), [0.005f32]) ?? fallback_tensor()
+        let zp = bonnx_core.Tensor.i8(bonnx_core.Shape.scalar(), [0i8]) ?? fallback_tensor()
+        let fallback = fallback_tensor()
+        let t0 = std.perf.now_ns()
+        let acc = 0.0f32
+        for r in 0..5u64 {
+            let res = bonnx_engine.dequantize_linear_f32(q, scale, Option.Some(zp.clone()), 1i64) ?? fallback
+            let v = res.f32_view() ?? []
+            if v.len() > 0u64 { acc += v[(r * 7919u64) % n] }
+        }
+        let dq_ns = std.perf.now_ns() - t0
+        let _ = std.f32.black_box(acc)
+        out.push("dequantize_linear 384x1536 (i8 scalar):\n")
+        out.push("  runtime:        ${ms(dq_ns, 5u64)}\n")
+    }
+
+    let _ = std.sys.Stdio.write_out(out) ?? ()
+    0
+}

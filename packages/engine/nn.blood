@@ -1,0 +1,677 @@
+namespace bonnx_engine
+
+@derive(Copy, Eq, Show)
+pub struct GemmOptions {
+    pub alpha: f32 = 1.0f32
+    pub beta: f32 = 1.0f32
+    pub trans_a: bool = false
+    pub trans_b: bool = false
+}
+
+/// ONNX Gemm (Y = alpha * A' @ B' + beta * C) for f32 matrices.
+pub fn gemm_f32(
+    a: bonnx_core.Tensor,
+    b: bonnx_core.Tensor,
+    bias: Option<view bonnx_core.Tensor>,
+    options: GemmOptions,
+) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    let alpha = options.alpha
+    let beta = options.beta
+    let trans_a = options.trans_a
+    let trans_b = options.trans_b
+    if a.rank() != 2u64 || b.rank() != 2u64 { fail Error.InvalidNode { what: "Gemm expects 2-D A and B" } }
+    let ad = a.shape.dims()
+    let bd = b.shape.dims()
+    let m = if trans_a { ad[1] } else { ad[0] }
+    let k = if trans_a { ad[0] } else { ad[1] }
+    let k2 = if trans_b { bd[1] } else { bd[0] }
+    let n = if trans_b { bd[0] } else { bd[1] }
+    if k != k2 { fail Error.InvalidNode { what: "Gemm inner dimension mismatch" } }
+    let av = a.f32_view() ?? fail Error.UnsupportedDType { dtype: a.dtype().to_onnx() }
+    let bv = b.f32_view() ?? fail Error.UnsupportedDType { dtype: b.dtype().to_onnx() }
+    let out: Vec<f32> = Vec.filled(m * n, 0.0f32)
+    for i in 0..m {
+        for j in 0..n {
+            let acc = 0.0f32
+            for p in 0..k {
+                let x = if trans_a { av[p * m + i] } else { av[i * k + p] }
+                let y = if trans_b { bv[j * k + p] } else { bv[p * n + j] }
+                acc += x * y
+            }
+            out[i * n + j] = acc * alpha
+        }
+    }
+    let result = bonnx_core.Tensor.f32(bonnx_core.Shape.of_2(m, n), out)?
+    if bias is .Some(c) {
+        if beta == 1.0f32 {
+            return binary_f32(result, c, .Add)?
+        }
+        let cb = scale_f32(c, beta)?
+        return binary_f32(result, cb, .Add)?
+    }
+    result
+}
+
+/// ONNX LayerNormalization over axes `[axis..rank)`, returning Y only.
+pub fn layer_norm_f32_bias(
+    x: bonnx_core.Tensor,
+    scale: bonnx_core.Tensor,
+    bias: bonnx_core.Tensor,
+    axis: i64,
+    epsilon: f32,
+) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    let bv = bias.f32_view() ?? fail Error.UnsupportedDType { dtype: bias.dtype().to_onnx() }
+    layer_norm_f32_impl(x, scale, bv, true, axis, epsilon, Vec.new<f32>())?
+}
+
+pub fn layer_norm_f32_bias_into(
+    x: bonnx_core.Tensor,
+    scale: bonnx_core.Tensor,
+    bias: bonnx_core.Tensor,
+    axis: i64,
+    epsilon: f32,
+    move buf: Vec<f32>,
+) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    let bv = bias.f32_view() ?? fail Error.UnsupportedDType { dtype: bias.dtype().to_onnx() }
+    layer_norm_f32_impl(x, scale, bv, true, axis, epsilon, move buf)?
+}
+
+pub fn layer_norm_f32_into(
+    x: bonnx_core.Tensor,
+    scale: bonnx_core.Tensor,
+    bias: Option<view bonnx_core.Tensor>,
+    axis: i64,
+    epsilon: f32,
+    move buf: Vec<f32>,
+) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    let bv = match bias {
+        .Some(b) => b.f32_view() ?? fail Error.UnsupportedDType { dtype: b.dtype().to_onnx() },
+        .None => [],
+    }
+    let has_bias = bias is .Some(_)
+    layer_norm_f32_impl(x, scale, bv, has_bias, axis, epsilon, move buf)?
+}
+
+pub fn layer_norm_f32(
+    x: bonnx_core.Tensor,
+    scale: bonnx_core.Tensor,
+    bias: Option<view bonnx_core.Tensor>,
+    axis: i64,
+    epsilon: f32,
+) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    layer_norm_f32_into(x, scale, bias, axis, epsilon, Vec.new<f32>())?
+}
+
+priv fn layer_norm_f32_impl(
+    x: bonnx_core.Tensor,
+    scale: bonnx_core.Tensor,
+    bv: [f32],
+    has_bias: bool,
+    axis: i64,
+    epsilon: f32,
+    move buf: Vec<f32>,
+) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    let dims = x.shape.dims()
+    let rank = dims.len()
+    if rank == 0u64 { fail Error.InvalidNode { what: "LayerNormalization needs rank >= 1" } }
+    let ax = x.shape.axis(axis) ?? fail Error.InvalidNode { what: "LayerNormalization axis out of range" }
+    let xv = x.f32_view() ?? fail Error.UnsupportedDType { dtype: x.dtype().to_onnx() }
+    let sv = scale.f32_view() ?? fail Error.UnsupportedDType { dtype: scale.dtype().to_onnx() }
+    let outer = 1u64
+    for i in 0..ax { outer *= dims[i] }
+    let group = 1u64
+    for i in ax..rank { group *= dims[i] }
+    if group == 0u64 { fail Error.InvalidNode { what: "LayerNormalization empty normalized axis" } }
+    if scale.numel() != group { fail Error.InvalidNode { what: "LayerNormalization scale size mismatch" } }
+    if has_bias && bv.len() != group { fail Error.InvalidNode { what: "LayerNormalization bias size mismatch" } }
+    let need = x.numel()
+    let out: Vec<f32> = if buf.len() == need { buf } else { Vec.filled(need, 0.0f32) }
+    let ov = out.view_of_mut()
+    let inv_group = 1.0f32 / group.to_f32()
+    for o in 0..outer {
+        let base = o * group
+        let sum = 0.0f32
+        let j: u64 = 0u64
+        if group >= 8u64 {
+            let acc = std.simd.f32x8.splat(0.0f32)
+            while j + 8u64 <= group {
+                acc = std.simd.f32x8.add(acc, std.simd.f32x8.load_slice(xv, base + j))
+                j += 8u64
+            }
+            sum = std.simd.f32x8.reduce_add(acc)
+        }
+        while j < group { sum += xv[base + j]; j += 1u64 }
+        let mean = sum * inv_group
+        let mean_v = std.simd.f32x8.splat(mean)
+        let var_sum = 0.0f32
+        let k: u64 = 0u64
+        if group >= 8u64 {
+            let vacc = std.simd.f32x8.splat(0.0f32)
+            while k + 8u64 <= group {
+                let d = std.simd.f32x8.sub(std.simd.f32x8.load_slice(xv, base + k), mean_v)
+                vacc = std.simd.f32x8.fma(d, d, vacc)
+                k += 8u64
+            }
+            var_sum = std.simd.f32x8.reduce_add(vacc)
+        }
+        while k < group {
+            let d = xv[base + k] - mean
+            var_sum += d * d
+            k += 1u64
+        }
+        let inv = 1.0f32 / std.f32.sqrt(var_sum * inv_group + epsilon)
+        let inv_v = std.simd.f32x8.splat(inv)
+        let m: u64 = 0u64
+        if has_bias {
+            while m + 8u64 <= group {
+                let d = std.simd.f32x8.sub(std.simd.f32x8.load_slice(xv, base + m), mean_v)
+                let g = std.simd.f32x8.mul(std.simd.f32x8.load_slice(sv, m), inv_v)
+                let y = std.simd.f32x8.fma(d, g, std.simd.f32x8.load_slice(bv, m))
+                std.simd.f32x8.store_slice(y, mut ov, base + m)
+                m += 8u64
+            }
+            while m < group {
+                ov[base + m] = (xv[base + m] - mean) * inv * sv[m] + bv[m]
+                m += 1u64
+            }
+        } else {
+            while m + 8u64 <= group {
+                let d = std.simd.f32x8.sub(std.simd.f32x8.load_slice(xv, base + m), mean_v)
+                let g = std.simd.f32x8.mul(std.simd.f32x8.load_slice(sv, m), inv_v)
+                std.simd.f32x8.store_slice(std.simd.f32x8.mul(d, g), mut ov, base + m)
+                m += 8u64
+            }
+            while m < group {
+                ov[base + m] = (xv[base + m] - mean) * inv * sv[m]
+                m += 1u64
+            }
+        }
+    }
+    bonnx_core.Tensor.f32(x.shape.clone(), out)?
+}
+
+/// ONNX InstanceNormalization over spatial dims for NCHW (or [N,C,spatial...]).
+pub fn instance_norm_f32(
+    x: bonnx_core.Tensor,
+    scale: bonnx_core.Tensor,
+    bias: bonnx_core.Tensor,
+    epsilon: f32,
+) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    let dims = x.shape.dims()
+    if dims.len() < 3u64 { fail Error.InvalidNode { what: "InstanceNormalization expects rank >= 3" } }
+    let batch = dims[0]
+    let channels = dims[1]
+    let spatial = 1u64
+    for i in 2..dims.len() { spatial *= dims[i] }
+    if spatial == 0u64 { fail Error.InvalidNode { what: "InstanceNormalization empty spatial dims" } }
+    if scale.numel() != channels || bias.numel() != channels { fail Error.InvalidNode { what: "InstanceNormalization scale/bias mismatch" } }
+    let xv = x.f32_view() ?? fail Error.UnsupportedDType { dtype: x.dtype().to_onnx() }
+    let sv = scale.f32_view() ?? fail Error.UnsupportedDType { dtype: scale.dtype().to_onnx() }
+    let bv = bias.f32_view() ?? fail Error.UnsupportedDType { dtype: bias.dtype().to_onnx() }
+    let out: Vec<f32> = Vec.filled(x.numel(), 0.0f32)
+    for b in 0..batch {
+        for c in 0..channels {
+            let base = (b * channels + c) * spatial
+            let mean = 0.0f32
+            for j in 0..spatial { mean += xv[base + j] }
+            mean = mean / spatial.to_f32()
+            let var = 0.0f32
+            for j in 0..spatial {
+                let d = xv[base + j] - mean
+                var += d * d
+            }
+            let inv = 1.0f32 / std.f32.sqrt(var / spatial.to_f32() + epsilon)
+            for j in 0..spatial { out[base + j] = (xv[base + j] - mean) * inv * sv[c] + bv[c] }
+        }
+    }
+    bonnx_core.Tensor.f32(x.shape.clone(), out)?
+}
+
+/// ONNX BatchNormalization inference-mode for NCHW [N,C,spatial...].
+pub fn batch_norm_f32(
+    x: bonnx_core.Tensor,
+    scale: bonnx_core.Tensor,
+    bias: bonnx_core.Tensor,
+    mean: bonnx_core.Tensor,
+    var: bonnx_core.Tensor,
+    epsilon: f32,
+) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    let dims = x.shape.dims()
+    if dims.len() < 2u64 { fail Error.InvalidNode { what: "BatchNormalization expects rank >= 2" } }
+    let batch = dims[0]
+    let channels = dims[1]
+    let spatial = 1u64
+    for i in 2..dims.len() { spatial *= dims[i] }
+    if scale.numel() != channels || bias.numel() != channels || mean.numel() != channels || var.numel() != channels {
+        fail Error.InvalidNode { what: "BatchNormalization parameter size mismatch" }
+    }
+    let xv = x.f32_view() ?? fail Error.UnsupportedDType { dtype: x.dtype().to_onnx() }
+    let sv = scale.f32_view() ?? fail Error.UnsupportedDType { dtype: scale.dtype().to_onnx() }
+    let bv = bias.f32_view() ?? fail Error.UnsupportedDType { dtype: bias.dtype().to_onnx() }
+    let mv = mean.f32_view() ?? fail Error.UnsupportedDType { dtype: mean.dtype().to_onnx() }
+    let vv = var.f32_view() ?? fail Error.UnsupportedDType { dtype: var.dtype().to_onnx() }
+    let out: Vec<f32> = Vec.filled(x.numel(), 0.0f32)
+    for n in 0..batch {
+        for c in 0..channels {
+            let base = (n * channels + c) * spatial
+            let inv = 1.0f32 / std.f32.sqrt(vv[c] + epsilon)
+            let mul = sv[c] * inv
+            let add = bv[c] - mv[c] * mul
+            for j in 0..spatial { out[base + j] = xv[base + j] * mul + add }
+        }
+    }
+    bonnx_core.Tensor.f32(x.shape.clone(), out)?
+}
+
+/// Inference Dropout: returns (Y, mask). Mask is all true.
+pub fn dropout_f32(data: bonnx_core.Tensor, training_mode: bool) -> (bonnx_core.Tensor, bonnx_core.Tensor) fails { Error, bonnx_core.Error } {
+    if training_mode { fail Error.UnsupportedLayout { what: "Dropout training mode is not deterministic" } }
+    let y = with_shape(data, data.shape)?
+    let mask = bonnx_core.Tensor.bool(data.shape.clone(), Vec.filled(data.numel(), true))?
+    (y, mask)
+}
+
+pub fn conv_pad_for_axis(
+    in_dim: u64,
+    kernel: u64,
+    stride: u64,
+    dil: u64,
+    pad_begin_in: i64,
+    pad_end_in: i64,
+    auto_pad: str,
+) -> (u64, i64, i64) fails { Error } {
+    if stride == 0u64 || dil == 0u64 || kernel == 0u64 { fail Error.InvalidNode { what: "conv/pool invalid stride, dilation or kernel" } }
+    let eff = dil * (kernel - 1u64) + 1u64
+    if auto_pad == "SAME_UPPER" || auto_pad == "SAME_LOWER" {
+        let out = (in_dim + stride - 1u64) / stride
+        let total = std.num.max(0i64, ((out - 1u64) * stride + eff).to_i64() - in_dim.to_i64())
+        let begin = if auto_pad == "SAME_LOWER" { (total + 1i64) / 2i64 } else { total / 2i64 }
+        return (out, begin, total - begin)
+    }
+    let numer = in_dim.to_i64() + pad_begin_in + pad_end_in - eff.to_i64()
+    if numer < 0i64 { fail Error.InvalidNode { what: "conv/pool output dimension negative" } }
+    let out = numer.to_u64() / stride + 1u64
+    (out, pad_begin_in, pad_end_in)
+}
+
+@inline
+priv fn conv1d_dot_at_f32(
+    xv: [f32],
+    wv: [f32],
+    bval: f32,
+    ni: u64,
+    oc: u64,
+    g: u64,
+    cin: u64,
+    cin_g: u64,
+    wd_in: u64,
+    kw: u64,
+    pad_l: i64,
+    ox: u64,
+) -> f32 {
+    let acc = bval
+    let w_i64 = wd_in.to_i64()
+    for icg in 0..cin_g {
+        let ic = g * cin_g + icg
+        let xrow = (ni * cin + ic) * wd_in
+        let wrow = (oc * cin_g + icg) * kw
+        for kx in 0..kw {
+            let ix = ox.to_i64() + kx.to_i64() - pad_l
+            if ix >= 0i64 && ix < w_i64 {
+                acc += xv[xrow + ix.to_u64()] * wv[wrow + kx]
+            }
+        }
+    }
+    acc
+}
+
+/// 2-D convolution NCHW x OIHW with group/pads/strides/dilations.
+/// Also handles 3-D NCL x OIL by treating the height extent as 1.
+pub fn conv2d_f32(
+    x: bonnx_core.Tensor,
+    w: bonnx_core.Tensor,
+    bias: Option<view bonnx_core.Tensor>,
+    strides: [i64],
+    pads: [i64],
+    dilations: [i64],
+    group: u64,
+    auto_pad: str,
+) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    let is_3d = x.rank() == 3u64 && w.rank() == 3u64
+    if !is_3d && (x.rank() != 4u64 || w.rank() != 4u64) {
+        fail Error.UnsupportedLayout { what: "Conv supports 3-D NCL and 4-D NCHW tensors" }
+    }
+    let sh: u64 = 0u64
+    let sw: u64 = 0u64
+    let dh: u64 = 0u64
+    let dw: u64 = 0u64
+    let p_top: i64 = 0i64
+    let p_left: i64 = 0i64
+    let p_bottom: i64 = 0i64
+    let p_right: i64 = 0i64
+    if is_3d {
+        if strides.len() == 1u64 {
+            sh = 1u64
+            sw = strides[0].to_u64()
+        } else if strides.len() == 2u64 {
+            sh = strides[0].to_u64()
+            sw = strides[1].to_u64()
+        } else { fail Error.InvalidNode { what: "Conv attribute rank mismatch" } }
+        if dilations.len() == 1u64 {
+            dh = 1u64
+            dw = dilations[0].to_u64()
+        } else if dilations.len() == 2u64 {
+            dh = dilations[0].to_u64()
+            dw = dilations[1].to_u64()
+        } else { fail Error.InvalidNode { what: "Conv attribute rank mismatch" } }
+        if pads.len() == 2u64 {
+            p_top = 0i64
+            p_bottom = 0i64
+            p_left = pads[0]
+            p_right = pads[1]
+        } else if pads.len() == 4u64 {
+            p_top = pads[0]
+            p_left = pads[1]
+            p_bottom = pads[2]
+            p_right = pads[3]
+        } else { fail Error.InvalidNode { what: "Conv attribute rank mismatch" } }
+    } else {
+        if strides.len() != 2u64 || pads.len() != 4u64 || dilations.len() != 2u64 {
+            fail Error.InvalidNode { what: "Conv attribute rank mismatch" }
+        }
+        sh = strides[0].to_u64()
+        sw = strides[1].to_u64()
+        dh = dilations[0].to_u64()
+        dw = dilations[1].to_u64()
+        p_top = pads[0]
+        p_left = pads[1]
+        p_bottom = pads[2]
+        p_right = pads[3]
+    }
+    let xd = x.shape.dims()
+    let wd = w.shape.dims()
+    let n = xd[0]
+    let cin = xd[1]
+    let h: u64 = if is_3d { 1u64 } else { xd[2] }
+    let wd_in: u64 = if is_3d { xd[2] } else { xd[3] }
+    let cout = wd[0]
+    let cin_g = wd[1]
+    let kh: u64 = if is_3d { 1u64 } else { wd[2] }
+    let kw: u64 = if is_3d { wd[2] } else { wd[3] }
+    if group == 0u64 || cin != cin_g * group || cout % group != 0u64 {
+        fail Error.InvalidNode { what: "Conv group/channel mismatch" }
+    }
+    if bias is .Some(b) && b.numel() != cout { fail Error.InvalidNode { what: "Conv bias size mismatch" } }
+    let (oh, _p_top, _p_bottom) = conv_pad_for_axis(h, kh, sh, dh, p_top, p_bottom, auto_pad)?
+    let (ow, left_pad, _p_right) = conv_pad_for_axis(wd_in, kw, sw, dw, p_left, p_right, auto_pad)?
+    let xv = x.f32_view() ?? fail Error.UnsupportedDType { dtype: x.dtype().to_onnx() }
+    let wv = w.f32_view() ?? fail Error.UnsupportedDType { dtype: w.dtype().to_onnx() }
+    let bv = match bias {
+        .Some(b) => b.f32_view() ?? fail Error.UnsupportedDType { dtype: b.dtype().to_onnx() },
+        .None => [],
+    }
+    let has_bias = bias is .Some(_)
+    let cout_g = cout / group
+    if h == 1u64 && kh == 1u64 && sh == 1u64 && dh == 1u64 && p_top == 0i64 && _p_bottom == 0i64
+        && sw == 1u64 && dw == 1u64 && ow > 0u64 {
+        let out: Vec<f32> = Vec.filled(n * cout * oh * ow, 0.0f32)
+        let ov = out.view_of_mut()
+        let inner_lo_i = std.num.max(0i64, left_pad)
+        let inner_hi_i = std.num.min(ow.to_i64(), wd_in.to_i64() + left_pad - (kw.to_i64() - 1i64))
+        let inner_lo = if inner_lo_i > 0i64 { inner_lo_i.to_u64() } else { 0u64 }
+        let inner_hi = if inner_hi_i > inner_lo_i { inner_hi_i.to_u64() } else { inner_lo }
+        for ni in 0..n {
+            for oc in 0..cout {
+                let g = oc / cout_g
+                let obase = (ni * cout + oc) * oh * ow
+                let bval = if has_bias { bv[oc] } else { 0.0f32 }
+                for ox in 0..inner_lo {
+                    ov[obase + ox] = conv1d_dot_at_f32(xv, wv, bval, ni, oc, g, cin, cin_g, wd_in, kw, left_pad, ox)
+                }
+                let ox_i = inner_lo
+                while ox_i + 8u64 <= inner_hi {
+                    let acc = std.simd.f32x8.splat(bval)
+                    let oxv = ox_i.to_i64() - left_pad
+                    for icg in 0..cin_g {
+                        let ic = g * cin_g + icg
+                        let xrow = (ni * cin + ic) * wd_in
+                        let wrow = (oc * cin_g + icg) * kw
+                        for kx in 0..kw {
+                            let xidx = xrow + (oxv + kx.to_i64()).to_u64()
+                            let wv_k = wv[wrow + kx]
+                            acc = std.simd.f32x8.fma(
+                                std.simd.f32x8.load_slice(xv, xidx),
+                                std.simd.f32x8.splat(wv_k),
+                                acc,
+                            )
+                        }
+                    }
+                    std.simd.f32x8.store_slice(acc, mut ov, obase + ox_i)
+                    ox_i += 8u64
+                }
+                while ox_i < ow {
+                    ov[obase + ox_i] = conv1d_dot_at_f32(xv, wv, bval, ni, oc, g, cin, cin_g, wd_in, kw, left_pad, ox_i)
+                    ox_i += 1u64
+                }
+            }
+        }
+        let out_shape1 = if is_3d {
+            bonnx_core.Shape.new([n, cout, ow])
+        } else {
+            bonnx_core.Shape.new([n, cout, oh, ow])
+        }
+        return bonnx_core.Tensor.f32(out_shape1, out)?
+    }
+    let out: Vec<f32> = Vec.filled(n * cout * oh * ow, 0.0f32)
+    for ni in 0..n {
+        for oc in 0..cout {
+            let g = oc / cout_g
+            for oy in 0..oh {
+                for ox in 0..ow {
+                    let acc = if has_bias { bv[oc] } else { 0.0f32 }
+                    for icg in 0..cin_g {
+                        let ic = g * cin_g + icg
+                        for ky in 0..kh {
+                            let iy = oy.to_i64() * sh.to_i64() + ky.to_i64() * dh.to_i64() - _p_top
+                            if iy < 0i64 || iy >= h.to_i64() { continue }
+                            for kx in 0..kw {
+                                let ix = ox.to_i64() * sw.to_i64() + kx.to_i64() * dw.to_i64() - left_pad
+                                if ix < 0i64 || ix >= wd_in.to_i64() { continue }
+                                let x_off = ((ni * cin + ic) * h + iy.to_u64()) * wd_in + ix.to_u64()
+                                let w_off = ((oc * cin_g + icg) * kh + ky) * kw + kx
+                                acc += xv[x_off] * wv[w_off]
+                            }
+                        }
+                    }
+                    out[((ni * cout + oc) * oh + oy) * ow + ox] = acc
+                }
+            }
+        }
+    }
+    let _ = (_p_bottom, _p_right)
+    let out_shape = if is_3d {
+        bonnx_core.Shape.new([n, cout, ow])
+    } else {
+        bonnx_core.Shape.new([n, cout, oh, ow])
+    }
+    bonnx_core.Tensor.f32(out_shape, out)?
+}
+
+@derive(Copy, Eq, Show)
+pub enum PoolMode { Max, Average }
+
+@derive(Copy, Eq, Show)
+pub struct PoolOptions {
+    pub mode: PoolMode = .Max
+    pub ceil_mode: bool = false
+    pub count_include_pad: bool = false
+}
+
+/// 2-D pooling (max or average) for NCHW.
+pub fn pool2d_f32(
+    x: bonnx_core.Tensor,
+    kernel: [i64],
+    strides: [i64],
+    pads: [i64],
+    dilations: [i64],
+    options: PoolOptions,
+) -> (bonnx_core.Tensor, Option<bonnx_core.Tensor>) fails { Error, bonnx_core.Error } {
+    let ceil_mode = options.ceil_mode
+    let count_include_pad = options.count_include_pad
+    let is_max = options.mode is .Max
+    if x.rank() != 4u64 { fail Error.UnsupportedLayout { what: "pooling currently supports 4-D NCHW tensors" } }
+    if kernel.len() != 2u64 || strides.len() != 2u64 || pads.len() != 4u64 || dilations.len() != 2u64 {
+        fail Error.InvalidNode { what: "pool attribute rank mismatch" }
+    }
+    let xd = x.shape.dims()
+    let n = xd[0]
+    let c = xd[1]
+    let h = xd[2]
+    let w = xd[3]
+    let kh = kernel[0].to_u64()
+    let kw = kernel[1].to_u64()
+    let sh = strides[0].to_u64()
+    let sw = strides[1].to_u64()
+    let dh = dilations[0].to_u64()
+    let dw = dilations[1].to_u64()
+    if sh == 0u64 || sw == 0u64 || dh == 0u64 || dw == 0u64 || kh == 0u64 || kw == 0u64 {
+        fail Error.InvalidNode { what: "pool invalid kernel/stride/dilation" }
+    }
+    let p_top = pads[0]
+    let p_left = pads[1]
+    let p_bottom = pads[2]
+    let p_right = pads[3]
+    let compute_out = conv_pad_for_axis(h, kh, sh, dh, p_top, p_bottom, "NOTSET")?.0
+    let compute_out_w = conv_pad_for_axis(w, kw, sw, dw, p_left, p_right, "NOTSET")?.0
+    let _ = ceil_mode
+    let oh = compute_out
+    let ow = compute_out_w
+    let xv = x.f32_view() ?? fail Error.UnsupportedDType { dtype: x.dtype().to_onnx() }
+    let out: Vec<f32> = Vec.filled(n * c * oh * ow, 0.0f32)
+    let indices: Vec<i64> = Vec.filled(n * c * oh * ow, 0i64)
+    if !is_max && sw == 1u64 && dw == 1u64 && p_top == 0i64 && p_bottom == 0i64 && p_left == 0i64 && p_right == 0i64 && ow >= 8u64 {
+        let ov = out.view_of_mut()
+        let denom_f = (kh * kw).to_f32()
+        let denom_v = std.simd.f32x8.splat(denom_f)
+        for ni in 0..n {
+            for ci in 0..c {
+                let nc_in = (ni * c + ci) * h
+                let nc_out = (ni * c + ci) * oh
+                for oy in 0..oh {
+                    let out_row = (nc_out + oy) * ow
+                    let ox: u64 = 0u64
+                    while ox + 8u64 <= ow {
+                        let acc = std.simd.f32x8.splat(0.0f32)
+                        for ky in 0..kh {
+                            let in_row = (nc_in + oy * sh + ky * dh) * w + ox
+                            for kx in 0..kw {
+                                acc = std.simd.f32x8.add(acc, std.simd.f32x8.load_slice(xv, in_row + kx))
+                            }
+                        }
+                        std.simd.f32x8.store_slice(std.simd.f32x8.div(acc, denom_v), mut ov, out_row + ox)
+                        ox += 8u64
+                    }
+                    while ox < ow {
+                        let s: f32 = 0.0f32
+                        for ky in 0..kh {
+                            let in_row = (nc_in + oy * sh + ky * dh) * w + ox
+                            for kx in 0..kw { s += xv[in_row + kx] }
+                        }
+                        ov[out_row + ox] = s / denom_f
+                        ox += 1u64
+                    }
+                }
+            }
+        }
+        return (bonnx_core.Tensor.f32(bonnx_core.Shape.new([n, c, oh, ow]), out)?, Option.None)
+    }
+    for ni in 0..n {
+        for ci in 0..c {
+            for oy in 0..oh {
+                for ox in 0..ow {
+                    let acc: f32 = if is_max { std.f32.NEG_INFINITY } else { 0.0f32 }
+                    let count: u64 = 0u64
+                    let best_idx: i64 = 0i64
+                    for ky in 0..kh {
+                        let iy = oy.to_i64() * sh.to_i64() + ky.to_i64() * dh.to_i64() - p_top
+                        if iy < 0i64 || iy >= h.to_i64() { continue }
+                        for kx in 0..kw {
+                            let ix = ox.to_i64() * sw.to_i64() + kx.to_i64() * dw.to_i64() - p_left
+                            if ix < 0i64 || ix >= w.to_i64() { continue }
+                            let idx = ((ni * c + ci) * h + iy.to_u64()) * w + ix.to_u64()
+                            let v = xv[idx]
+                            if is_max {
+                                if v > acc { acc = v; best_idx = idx.to_i64() }
+                            } else { acc += v }
+                            count += 1u64
+                        }
+                    }
+                    let out_idx = ((ni * c + ci) * oh + oy) * ow + ox
+                    if is_max {
+                        out[out_idx] = acc
+                        indices[out_idx] = best_idx
+                    } else {
+                        let denom = if count_include_pad { (kh * kw).to_f32() } else { count.to_f32() }
+                        out[out_idx] = if denom > 0.0f32 { acc / denom } else { 0.0f32 }
+                    }
+                }
+            }
+        }
+    }
+    let shape = bonnx_core.Shape.new([n, c, oh, ow])
+    let y = bonnx_core.Tensor.f32(shape, out)?
+    if is_max {
+        return (y, Option.Some(bonnx_core.Tensor.i64(bonnx_core.Shape.new([n, c, oh, ow]), indices)?))
+    }
+    (y, Option.None)
+}
+
+pub fn global_pool_f32(x: bonnx_core.Tensor, is_max: bool) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    if x.rank() != 4u64 { fail Error.UnsupportedLayout { what: "global pool currently supports 4-D NCHW tensors" } }
+    let dims = x.shape.dims()
+    let n = dims[0]
+    let c = dims[1]
+    let spatial = dims[2] * dims[3]
+    if spatial == 0u64 { fail Error.InvalidNode { what: "global pool empty spatial dimension" } }
+    let xv = x.f32_view() ?? fail Error.UnsupportedDType { dtype: x.dtype().to_onnx() }
+    let planes = n * c
+    let out: Vec<f32> = Vec.filled(planes, 0.0f32)
+    let ov = out.view_of_mut()
+    let inv = 1.0f32 / spatial.to_f32()
+    for p in 0..planes {
+        let base = p * spatial
+        if is_max {
+            let best = xv[base]
+            let j: u64 = 0u64
+            if spatial >= 8u64 {
+                let acc = std.simd.f32x8.load_slice(xv, base)
+                j = 8u64
+                while j + 8u64 <= spatial {
+                    acc = std.simd.f32x8.max(acc, std.simd.f32x8.load_slice(xv, base + j))
+                    j += 8u64
+                }
+                best = std.simd.f32x8.reduce_max(acc)
+            }
+            while j < spatial {
+                let v = xv[base + j]
+                if v > best { best = v }
+                j += 1u64
+            }
+            ov[p] = best
+        } else {
+            let sum = 0.0f32
+            let j: u64 = 0u64
+            if spatial >= 8u64 {
+                let acc = std.simd.f32x8.splat(0.0f32)
+                while j + 8u64 <= spatial {
+                    acc = std.simd.f32x8.add(acc, std.simd.f32x8.load_slice(xv, base + j))
+                    j += 8u64
+                }
+                sum = std.simd.f32x8.reduce_add(acc)
+            }
+            while j < spatial { sum += xv[base + j]; j += 1u64 }
+            ov[p] = sum * inv
+        }
+    }
+    bonnx_core.Tensor.f32(bonnx_core.Shape.new([n, c, 1u64, 1u64]), out)?
+}

@@ -1,0 +1,408 @@
+namespace bonnx_runtime
+
+test "predicates, Size and NonZero" {
+    let x = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.of_2(2u64, 3u64),
+        [std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY, -0.0f32, 2.5f32, std.f32.NAN],
+    )?
+    let nan = is_nan_tensor(x)?
+    assert nan.bool_view() == Option.Some([true, false, false, false, false, true])
+    let inf = is_inf_tensor(x, IsInfOptions { detect_negative: true, detect_positive: true })?
+    assert inf.bool_view() == Option.Some([false, true, true, false, false, false])
+    let pos = is_inf_tensor(x, IsInfOptions { detect_negative: false, detect_positive: true })?
+    assert pos.bool_view() == Option.Some([false, true, false, false, false, false])
+    let size = size_tensor(x)?
+    assert size.i64_view() == Option.Some([6i64])
+    let data = bonnx_core.Tensor.i32(
+        bonnx_core.Shape.of_2(2u64, 3u64),
+        [1i32, 0, 2, 0, 3, 0],
+    )?
+    let nz = nonzero_tensor(data)?
+    assert nz.shape == bonnx_core.Shape.new([2u64, 3u64])
+    assert nz.i64_view() == Option.Some([0i64, 0, 1, 0, 2, 1])
+}
+
+test "EyeLike and Trilu layouts" {
+    let eye_src = bonnx_core.Tensor.f32(bonnx_core.Shape.of_2(2u64, 3u64), [0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0])?
+    let eye = eye_like_tensor(eye_src, Option.Some(7i32), 1i64)?
+    assert eye.dtype() == bonnx_core.DType.I64
+    assert eye.shape == bonnx_core.Shape.of_2(2u64, 3u64)
+    assert eye.i64_view() == Option.Some([0i64, 1, 0, 0, 0, 1])
+    let eye_neg = eye_like_tensor(eye_src, Option.None, -1i64)?
+    assert eye_neg.f32_view() == Option.Some([0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0])
+    let x = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.of_2(2u64, 3u64),
+        [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0],
+    )?
+    let upper = trilu_tensor(x, 1i64, true)?
+    assert upper.f32_view() == Option.Some([0.0f32, 2.0, 3.0, 0.0, 0.0, 6.0])
+    let lower = trilu_tensor(x, 0i64, false)?
+    assert lower.f32_view() == Option.Some([1.0f32, 0.0, 0.0, 4.0, 5.0, 0.0])
+}
+
+test "Mod, BitShift and Bitwise kernels" {
+    let a = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(2u64), [-5.5f32, 5.5])?
+    let b = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(2u64), [2.0f32, 2.0])?
+    let floor_mod = mod_tensor(a, b, false)?
+    assert floor_mod.f32_view() == Option.Some([0.5f32, 1.5])
+    let c_mod = mod_tensor(a, b, true)?
+    assert c_mod.f32_view() == Option.Some([-1.5f32, 1.5])
+    let ia = bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(2u64), [-5i64, 5])?
+    let ib = bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(2u64), [3i64, 3])?
+    assert mod_tensor(ia, ib, false)?.i64_view() == Option.Some([1i64, 2])
+
+    let shift_x = bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(2u64), [1i64, 2])?
+    let shift_y = bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(2u64), [1i64, 3])?
+    assert bitshift_tensor(shift_x, shift_y, true)?.i64_view() == Option.Some([2i64, 16])
+    let neg = bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(1u64), [-8i64])?
+    let one = bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(1u64), [1i64])?
+    assert bitshift_tensor(neg, one, false)?.i64_view() == Option.Some([-4i64])
+    let far = bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(1u64), [64i64])?
+    assert bitshift_tensor(neg, far, false)?.i64_view() == Option.Some([-1i64])
+    assert bitshift_tensor(neg, far, true)?.i64_view() == Option.Some([0i64])
+
+    let bx = bonnx_core.Tensor.i32(bonnx_core.Shape.of_1(2u64), [12i32, 5])?
+    let by = bonnx_core.Tensor.i32(bonnx_core.Shape.of_1(2u64), [10i32, 3])?
+    assert bitwise_tensor(bx, by, BitwiseKind.And)?.i32_view() == Option.Some([8i32, 1])
+    assert bitwise_tensor(bx, by, BitwiseKind.Or)?.i32_view() == Option.Some([14i32, 7])
+    assert bitwise_tensor(bx, by, BitwiseKind.Xor)?.i32_view() == Option.Some([6i32, 6])
+    let single = bonnx_core.Tensor.i32(bonnx_core.Shape.of_1(1u64), [12i32])?
+    assert bitwise_not_tensor(single)?.i32_view() == Option.Some([-13i32])
+}
+
+test "PRelu, Swish and Shrink kernels" {
+    let x = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(4u64), [-2.0f32, 3.0, 4.0, -5.0])?
+    let slope = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(1u64), [0.5f32])?
+    assert prelu_tensor(x, slope)?.f32_view() == Option.Some([-1.0f32, 3.0, 4.0, -2.5])
+    let slope_ch = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(2u64), [0.5f32, 2.0])?
+    let x2 = bonnx_core.Tensor.f32(bonnx_core.Shape.of_2(2u64, 2u64), [-4.0f32, -3.0, 2.0, 1.0])?
+    assert prelu_tensor(x2, slope_ch)?.f32_view() == Option.Some([-2.0f32, -6.0, 2.0, 1.0])
+    let slope_3 = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(3u64), [0.5f32, 2.0, 3.0])?
+    let x3 = bonnx_core.Tensor.f32(bonnx_core.Shape.new([1u64, 3u64, 2u64]), [-1.0f32, -1.0, -1.0, -1.0, -1.0, -1.0])?
+    assert prelu_tensor(x3, slope_3)?.f32_view() == Option.Some([-0.5f32, -0.5, -2.0, -2.0, -3.0, -3.0])
+    let sw = swish_tensor(bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(2u64), [0.0f32, 1.0])?, 1.0f32)?
+    let sv = sw.f32_view() ?? []
+    assert sv[0] == 0.0f32
+    assert std.f32.abs(sv[1] - 0.7310586f32) < 0.00001f32
+    let shrunk = shrink_tensor(
+        bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(5u64), [-2.0f32, -0.5, 0.0, 0.5, 2.0])?,
+        0.5f32,
+        1.0f32,
+    )?
+    assert shrunk.f32_view() == Option.Some([-1.5f32, 0.0, 0.0, 0.0, 1.5])
+}
+
+test "ReverseSequence, depth/space and Compress layouts" {
+    let seq = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.of_2(3u64, 2u64),
+        [0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0],
+    )?
+    let lens = bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(2u64), [2i64, 3])?
+    let rev = reverse_sequence_tensor(seq, lens, 1i64, 0i64)?
+    assert rev.f32_view() == Option.Some([2.0f32, 5.0, 0.0, 3.0, 4.0, 1.0])
+
+    let d2s_input = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.new([1u64, 8u64, 1u64, 1u64]),
+        [0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0],
+    )?
+    let dcr = depth_to_space_tensor(d2s_input, 2u64, true)?
+    assert dcr.shape == bonnx_core.Shape.new([1u64, 2u64, 2u64, 2u64])
+    assert dcr.f32_view() == Option.Some([0.0f32, 2.0, 4.0, 6.0, 1.0, 3.0, 5.0, 7.0])
+    let crd = depth_to_space_tensor(d2s_input, 2u64, false)?
+    assert crd.f32_view() == Option.Some([0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])
+    let round = depth_to_space_tensor(space_to_depth_tensor(dcr, 2u64, true)?, 2u64, true)?
+    assert round.f32_view() == dcr.f32_view()
+    let round2 = depth_to_space_tensor(space_to_depth_tensor(crd, 2u64, false)?, 2u64, false)?
+    assert round2.f32_view() == crd.f32_view()
+
+    let matrix = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.of_2(2u64, 3u64),
+        [0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0],
+    )?
+    let condition = bonnx_core.Tensor.bool(
+        bonnx_core.Shape.of_1(3u64),
+        [true, false, true],
+    )?
+    let axis_c = compress_tensor(matrix, condition, Option.Some(1i64))?
+    assert axis_c.shape == bonnx_core.Shape.of_2(2u64, 2u64)
+    assert axis_c.f32_view() == Option.Some([0.0f32, 2.0, 3.0, 5.0])
+    let flat_cond = bonnx_core.Tensor.bool(
+        bonnx_core.Shape.of_1(6u64),
+        [true, false, true, true, false, true],
+    )?
+    let flat = compress_tensor(matrix, flat_cond, Option.None)?
+    assert flat.shape == bonnx_core.Shape.of_1(4u64)
+    assert flat.f32_view() == Option.Some([0.0f32, 2.0, 3.0, 5.0])
+}
+
+test "CumSum and CumProd axes with exclusive and reverse flags" {
+    let x = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.of_2(2u64, 2u64),
+        [1.0f32, 2.0, 3.0, 4.0],
+    )?
+    let axis0 = bonnx_core.Tensor.i64(bonnx_core.Shape.scalar(), [0i64])?
+    let axis1 = bonnx_core.Tensor.i64(bonnx_core.Shape.scalar(), [1i64])?
+    let sum0 = cumulative_tensor(x, (axis0.i64_view() ?? [])[0], CumulativeOptions { exclusive: false, reverse: false, prod: false })?
+    assert sum0.f32_view() == Option.Some([1.0f32, 2.0, 4.0, 6.0])
+    let prod1 = cumulative_tensor(x, (axis1.i64_view() ?? [])[0], CumulativeOptions { exclusive: false, reverse: false, prod: true })?
+    assert prod1.f32_view() == Option.Some([1.0f32, 2.0, 3.0, 12.0])
+    let prod0 = cumulative_tensor(x, (axis0.i64_view() ?? [])[0], CumulativeOptions { exclusive: false, reverse: false, prod: true })?
+    assert prod0.f32_view() == Option.Some([1.0f32, 2.0, 3.0, 8.0])
+    let excl_rev = cumulative_tensor(x, (axis1.i64_view() ?? [])[0], CumulativeOptions { exclusive: true, reverse: true, prod: false })?
+    assert excl_rev.f32_view() == Option.Some([2.0f32, 0.0, 4.0, 0.0])
+}
+
+test "session dispatches extended operators with attributes" {
+    let model = bonnx_model.Model {
+        ir_version: 8i64,
+        graph: bonnx_model.Graph {
+            name: "ext_attrs",
+            initializers: [
+                bonnx_model.Tensor { name: "two", dims: [], data_type: 1i32, float_data: [2.0f32] },
+                bonnx_model.Tensor { name: "axis1", dims: [], data_type: 7i32, int64_data: [1i64] },
+                bonnx_model.Tensor { name: "cond", dims: [2i64], data_type: 9i32, int32_data: [1i32, 0i32] },
+            ],
+            nodes: [
+                bonnx_model.Node {
+                    op_type: "Swish",
+                    inputs: ["x"],
+                    outputs: ["sw"],
+                    attributes: [bonnx_model.Attribute { name: "alpha", attr_type: 1, f: Option.Some(1.0f32) }],
+                },
+                bonnx_model.Node {
+                    op_type: "Shrink",
+                    inputs: ["sw"],
+                    outputs: ["sh"],
+                    attributes: [
+                        bonnx_model.Attribute { name: "bias", attr_type: 1, f: Option.Some(0.5f32) },
+                        bonnx_model.Attribute { name: "lambd", attr_type: 1, f: Option.Some(0.5f32) },
+                    ],
+                },
+                bonnx_model.Node {
+                    op_type: "Mod",
+                    inputs: ["x", "two"],
+                    outputs: ["mod"],
+                    attributes: [bonnx_model.Attribute { name: "fmod", attr_type: 2, i: Option.Some(0i64) }],
+                },
+                bonnx_model.Node {
+                    op_type: "CumSum",
+                    inputs: ["x", "axis1"],
+                    outputs: ["cs"],
+                    attributes: [bonnx_model.Attribute { name: "exclusive", attr_type: 2, i: Option.Some(1i64) }],
+                },
+                bonnx_model.Node {
+                    op_type: "Compress",
+                    inputs: ["x", "cond"],
+                    outputs: ["comp"],
+                    attributes: [bonnx_model.Attribute { name: "axis", attr_type: 2, i: Option.Some(1i64) }],
+                },
+            ],
+            inputs: [bonnx_model.ValueInfo {
+                name: "x",
+                elem_type: Option.Some(1i32),
+                shape: bonnx_model.TensorShape { dims: [
+                    bonnx_model.Dim { value: Option.Some(2i64) },
+                    bonnx_model.Dim { value: Option.Some(2i64) },
+                ] },
+            }],
+            outputs: [
+                bonnx_model.ValueInfo { name: "sw" },
+                bonnx_model.ValueInfo { name: "sh" },
+                bonnx_model.ValueInfo { name: "mod" },
+                bonnx_model.ValueInfo { name: "cs" },
+                bonnx_model.ValueInfo { name: "comp" },
+            ],
+        },
+        opsets: [bonnx_model.OpsetImport { domain: "", version: 18i64 }],
+    }
+    let session = Session.load(model)?
+    let inputs: Map<str, bonnx_core.Tensor> = Map.new<str, bonnx_core.Tensor>()
+    inputs.insert("x", bonnx_core.Tensor.f32(
+        bonnx_core.Shape.of_2(2u64, 2u64),
+        [1.0f32, -2.0, 3.0, -4.0],
+    )?)
+    let outputs = provide { bonnx_engine.Compute.Cpu } { session.run(inputs)? }
+    let sw = outputs.get_str("sw")?.f32_view() ?? []
+    let expected_sw = 1.0f32 / (1.0f32 + std.f32.exp(-1.0f32))
+    let expected_sw3 = 3.0f32 / (1.0f32 + std.f32.exp(-3.0f32))
+    assert std.f32.abs(sw[0] - expected_sw) < 0.00001f32
+    let sh = outputs.get_str("sh")?.f32_view() ?? []
+    assert std.f32.abs(sh[0] - (expected_sw - 0.5f32)) < 0.00001f32
+    assert sh[1] == 0.0f32
+    assert std.f32.abs(sh[2] - (expected_sw3 - 0.5f32)) < 0.00001f32
+    assert sh[3] == 0.0f32
+    assert outputs.get_str("mod")?.f32_view() == Option.Some([1.0f32, 0.0, 1.0, 0.0])
+    assert outputs.get_str("cs")?.f32_view() == Option.Some([0.0f32, 1.0, 0.0, 3.0])
+    assert outputs.get_str("comp")?.f32_view() == Option.Some([1.0f32, 3.0])
+}
+
+test "GatherND gathers points, rows and batched rows" {
+    let data = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.of_2(2u64, 2u64),
+        [1.0f32, 2.0, 3.0, 4.0],
+    )?
+    let indices = bonnx_core.Tensor.i64(
+        bonnx_core.Shape.of_2(2u64, 2u64),
+        [0i64, 1, 1, 0],
+    )?
+    let point = gather_nd_tensor(data, indices, 0i64)?
+    assert point.shape == bonnx_core.Shape.of_1(2u64)
+    assert point.f32_view() == Option.Some([2.0f32, 3.0])
+    let rows_idx = bonnx_core.Tensor.i64(
+        bonnx_core.Shape.of_2(2u64, 1u64),
+        [1i64, 0],
+    )?
+    let rows = gather_nd_tensor(data, rows_idx, 0i64)?
+    assert rows.shape == bonnx_core.Shape.of_2(2u64, 2u64)
+    assert rows.f32_view() == Option.Some([3.0f32, 4.0, 1.0, 2.0])
+    let batched = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.new([2u64, 2u64, 2u64]),
+        [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
+    )?
+    let b_idx = bonnx_core.Tensor.i64(
+        bonnx_core.Shape.of_2(2u64, 1u64),
+        [1i64, 0],
+    )?
+    let got = gather_nd_tensor(batched, b_idx, 1i64)?
+    assert got.shape == bonnx_core.Shape.of_2(2u64, 2u64)
+    assert got.f32_view() == Option.Some([3.0f32, 4.0, 5.0, 6.0])
+}
+
+test "ScatterElements and ScatterND copy and update destinations" {
+    let data = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.of_2(2u64, 3u64),
+        [0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0],
+    )?
+    let indices = bonnx_core.Tensor.i32(
+        bonnx_core.Shape.of_2(2u64, 2u64),
+        [0i32, 2, 1, -1],
+    )?
+    let updates = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.of_2(2u64, 2u64),
+        [10.0f32, 20.0, 30.0, 40.0],
+    )?
+    let out = scatter_elements_tensor(data, indices, updates, 1i64, ScatterReduction.None)?
+    assert out.f32_view() == Option.Some([10.0f32, 0.0, 20.0, 0.0, 30.0, 40.0])
+    let ones = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.of_1(2u64),
+        [1.0f32, 1.0],
+    )?
+    let add_idx = bonnx_core.Tensor.i64(
+        bonnx_core.Shape.of_1(2u64),
+        [1i64, 1],
+    )?
+    let add_upd = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.of_1(2u64),
+        [2.0f32, 3.0],
+    )?
+    let summed = scatter_elements_tensor(ones, add_idx, add_upd, 0i64, ScatterReduction.Add)?
+    assert summed.f32_view() == Option.Some([1.0f32, 6.0])
+
+    let base = bonnx_core.Tensor.i32(
+        bonnx_core.Shape.of_2(3u64, 2u64),
+        [1i32, 2, 3, 4, 5, 6],
+    )?
+    let nd_idx = bonnx_core.Tensor.i64(
+        bonnx_core.Shape.of_2(2u64, 2u64),
+        [0i64, 1, 2, 0],
+    )?
+    let nd_upd = bonnx_core.Tensor.i32(
+        bonnx_core.Shape.of_1(2u64),
+        [9i32, 7],
+    )?
+    let nd = scatter_nd_tensor(base, nd_idx, nd_upd, ScatterReduction.None)?
+    assert nd.i32_view() == Option.Some([1i32, 9, 3, 4, 7, 6])
+    let row_idx = bonnx_core.Tensor.i64(
+        bonnx_core.Shape.of_2(2u64, 1u64),
+        [0i64, 1],
+    )?
+    let row_upd = bonnx_core.Tensor.i32(
+        bonnx_core.Shape.of_2(2u64, 2u64),
+        [10i32, 20, 30, 40],
+    )?
+    let rows = scatter_nd_tensor(base, row_idx, row_upd, ScatterReduction.Add)?
+    assert rows.i32_view() == Option.Some([11i32, 22, 33, 44, 5, 6])
+}
+
+test "session dispatches normalization, GatherND and ScatterElements" {
+    let model = bonnx_model.Model {
+        ir_version: 8i64,
+        graph: bonnx_model.Graph {
+            name: "ext_index_norm",
+            initializers: [
+                bonnx_model.Tensor { name: "scale2", dims: [2i64], data_type: 1i32, float_data: [1.0f32, 1.0] },
+                bonnx_model.Tensor {
+                    name: "idx2",
+                    dims: [2i64, 2i64],
+                    data_type: 7i32,
+                    int64_data: [0i64, 1, 1, 0],
+                },
+                bonnx_model.Tensor {
+                    name: "upd2",
+                    dims: [2i64, 2i64],
+                    data_type: 1i32,
+                    float_data: [10.0f32, 20.0, 30.0, 40.0],
+                },
+            ],
+            nodes: [
+                bonnx_model.Node {
+                    op_type: "RMSNormalization",
+                    inputs: ["x", "scale2"],
+                    outputs: ["rms"],
+                },
+                bonnx_model.Node {
+                    op_type: "LpNormalization",
+                    inputs: ["x"],
+                    outputs: ["lp"],
+                    attributes: [
+                        bonnx_model.Attribute { name: "p", attr_type: 2, i: Option.Some(2i64) },
+                        bonnx_model.Attribute { name: "axis", attr_type: 2, i: Option.Some(1i64) },
+                    ],
+                },
+                bonnx_model.Node {
+                    op_type: "GatherND",
+                    inputs: ["x", "idx2"],
+                    outputs: ["gn"],
+                },
+                bonnx_model.Node {
+                    op_type: "ScatterElements",
+                    inputs: ["x", "idx2", "upd2"],
+                    outputs: ["se"],
+                    attributes: [
+                        bonnx_model.Attribute { name: "axis", attr_type: 2, i: Option.Some(1i64) },
+                    ],
+                },
+            ],
+            inputs: [bonnx_model.ValueInfo {
+                name: "x",
+                elem_type: Option.Some(1i32),
+                shape: bonnx_model.TensorShape { dims: [
+                    bonnx_model.Dim { value: Option.Some(2i64) },
+                    bonnx_model.Dim { value: Option.Some(2i64) },
+                ] },
+            }],
+            outputs: [
+                bonnx_model.ValueInfo { name: "rms" },
+                bonnx_model.ValueInfo { name: "lp" },
+                bonnx_model.ValueInfo { name: "gn" },
+                bonnx_model.ValueInfo { name: "se" },
+            ],
+        },
+        opsets: [bonnx_model.OpsetImport { domain: "", version: 23i64 }],
+    }
+    let session = Session.load(model)?
+    let inputs: Map<str, bonnx_core.Tensor> = Map.new<str, bonnx_core.Tensor>()
+    inputs.insert("x", bonnx_core.Tensor.f32(
+        bonnx_core.Shape.of_2(2u64, 2u64),
+        [1.0f32, -2.0, 3.0, -4.0],
+    )?)
+    let outputs = provide { bonnx_engine.Compute.Cpu } { session.run(inputs)? }
+    let rms = outputs.get_str("rms")?.f32_view() ?? []
+    let inv0 = 1.0f32 / std.f32.sqrt(2.5f32)
+    assert std.f32.abs(rms[1] - (-2.0f32 * inv0)) < 0.00001f32
+    let lp = outputs.get_str("lp")?.f32_view() ?? []
+    assert std.f32.abs(lp[0] - 0.4472136f32) < 0.00001f32
+    assert std.f32.abs(lp[3] - (-0.8f32)) < 0.00001f32
+    assert outputs.get_str("gn")?.f32_view() == Option.Some([-2.0f32, 3.0])
+    assert outputs.get_str("se")?.f32_view() == Option.Some([10.0f32, 20.0, 40.0, 30.0])
+}

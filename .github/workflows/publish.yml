@@ -1,0 +1,402 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build and verify all artifacts without publishing to npm, PyPI, or GitHub Releases"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify-tag:
+    name: Verify tag, manifests, and Blood workspace
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      npm_tag: ${{ steps.meta.outputs.npm_tag }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      do_publish: ${{ steps.meta.outputs.do_publish }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Validate tag format and derive release metadata
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            VERSION="$(node -p "require('./apps/cli/package.json').version")"
+            DO_PUBLISH="${{ inputs.dry_run == false && 'true' || 'false' }}"
+          else
+            VERSION="${GITHUB_REF_NAME#v}"
+            DO_PUBLISH="true"
+          fi
+          case "$VERSION" in
+            "") echo "empty version"; exit 1 ;;
+          esac
+          if ! printf '%s' "$VERSION" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$'; then
+            echo "invalid semver version: $VERSION"
+            exit 1
+          fi
+          if printf '%s' "$VERSION" | grep -q '-'; then
+            IS_PRE="true"
+            PRE_ID="$(printf '%s' "$VERSION" | sed -E 's/^[^-]+-([A-Za-z0-9]+).*/\1/')"
+            case "$PRE_ID" in
+              alpha|beta|rc|next) NPM_TAG="$PRE_ID" ;;
+              *) NPM_TAG="next" ;;
+            esac
+          else
+            IS_PRE="false"
+            NPM_TAG="latest"
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "npm_tag=$NPM_TAG" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=$IS_PRE" >> "$GITHUB_OUTPUT"
+          echo "do_publish=$DO_PUBLISH" >> "$GITHUB_OUTPUT"
+          echo "Release metadata: version=$VERSION npm_tag=$NPM_TAG prerelease=$IS_PRE do_publish=$DO_PUBLISH"
+
+      - name: Verify all manifests match release version
+        run: |
+          node scripts/release/version.mjs --check "${{ steps.meta.outputs.version }}"
+          node scripts/release/publish.mjs --dry-run
+
+      - name: Install Clang and lld
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld
+
+      - name: Install Blood
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/install-blood.sh
+          sh /tmp/install-blood.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Check, test, and lint Blood workspace
+        run: |
+          blood check --format=compact --all-errors
+          blood test --engine native --timeout 30
+          blood test --engine vm -k "agree on matmul" --timeout 30
+          blood lint
+
+  build-ts-sdk:
+    name: Build TypeScript SDK
+    needs: [verify-tag]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Typecheck, compile dist/, and audit Web-Standard imports
+        run: |
+          npm install --no-save --silent typescript
+          ./node_modules/.bin/tsc -p sdk/ts/tsconfig.json --noEmit
+          ./node_modules/.bin/tsc -p sdk/ts/tsconfig.build.json
+          ! grep -nE "from ['\"](bun:|node:)|import ['\"](bun:|node:)" sdk/ts/dist/wasm.js sdk/ts/dist/hub.js sdk/ts/dist/worker.js sdk/ts/dist/pipelines.js
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ts-sdk-dist
+          path: sdk/ts/dist
+          if-no-files-found: error
+
+  build-native:
+    name: Build native (${{ matrix.npm_suffix }})
+    needs: [verify-tag]
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            npm_suffix: linux-x64
+            archive_target: linux-x86_64
+          - runner: ubuntu-24.04-arm
+            npm_suffix: linux-arm64
+            archive_target: linux-arm64
+          - runner: macos-15
+            npm_suffix: darwin-arm64
+            archive_target: macos-arm64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux toolchain
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Blood
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/install-blood.sh
+          sh /tmp/install-blood.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Install Python build and validation tools
+        run: python3 -m pip install --upgrade build twine
+
+      - name: Build portable native archive (for install.sh & GitHub Release)
+        run: sh scripts/package.sh --native
+
+      - name: Verify built CLI version matches release tag
+        run: |
+          GOT="$(./bonnx version | tr -d '\r')"
+          EXPECTED="bonnx ${{ needs.verify-tag.outputs.version }}"
+          if [ "$GOT" != "$EXPECTED" ]; then
+            echo "CLI reported '$GOT', expected '$EXPECTED'"
+            exit 1
+          fi
+
+      - name: Stage native binaries for npm
+        run: sh scripts/package.sh --native --stage-npm --skip-build
+
+      - name: Build platform-specific Python wheel (bundles libbonnx)
+        run: sh scripts/package.sh --python-wheel --skip-build
+
+      - name: Validate Python wheel metadata
+        run: python3 -m twine check --strict dist/python/*.whl
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-tar-${{ matrix.archive_target }}
+          path: dist/bonnx-${{ matrix.archive_target }}.tar.gz
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-${{ matrix.npm_suffix }}
+          path: packages/executables/${{ matrix.npm_suffix }}/{bin,lib,include}
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python-wheel-${{ matrix.npm_suffix }}
+          path: dist/python/*.whl
+          if-no-files-found: error
+
+  build-python-sdist:
+    name: Build Python sdist
+    needs: [verify-tag]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build and validate sdist (no OIDC permissions in this job)
+        run: |
+          python3 -m pip install --upgrade build twine
+          python3 -m build --sdist --outdir dist/python sdk/python
+          python3 -m twine check --strict dist/python/*.tar.gz
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python-sdist
+          path: dist/python/*.tar.gz
+          if-no-files-found: error
+
+  build-wasm:
+    name: Build Wasm (bonnx.wasm & bonnx_embed.wasm)
+    needs: [verify-tag]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang and lld
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld
+
+      - name: Install Blood
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/install-blood.sh
+          sh /tmp/install-blood.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - uses: oven-sh/setup-bun@v2
+
+      - name: Build portable bonnx.wasm and bonnx_embed.wasm
+        run: sh scripts/package.sh --wasm
+
+      - name: Assert zero Wasm imports
+        run: |
+          bun -e '
+            import { readFileSync } from "node:fs";
+            for (const file of ["dist/bonnx.wasm", "dist/bonnx_embed.wasm"]) {
+              const mod = new WebAssembly.Module(readFileSync(file));
+              const imports = WebAssembly.Module.imports(mod);
+              if (imports.length !== 0) {
+                console.error(file + ": expected 0 imports, got:", imports);
+                process.exit(1);
+              }
+              console.log("ok: " + file + " imports=0 exports=" + WebAssembly.Module.exports(mod).length);
+            }
+          '
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wasm
+          path: dist/*.wasm
+          if-no-files-found: error
+
+  publish-npm-and-github:
+    name: Publish to npm & GitHub Release
+    needs: [verify-tag, build-ts-sdk, build-native, build-wasm, build-python-sdist]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    env:
+      NPM_TAG: ${{ needs.verify-tag.outputs.npm_tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Ensure npm supports trusted publishing
+        run: |
+          npm install -g npm@^11.15.0
+          npm --version
+
+      - name: Download built TypeScript SDK dist
+        uses: actions/download-artifact@v4
+        with:
+          name: ts-sdk-dist
+          path: sdk/ts/dist
+
+      - name: Download staged native binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: npm-*
+          path: packages/executables
+          merge-multiple: false
+
+      - name: Restore executable permissions and flatten artifact paths
+        run: |
+          for suffix in linux-x64 linux-arm64 darwin-arm64; do
+            if [ -d "packages/executables/npm-${suffix}" ]; then
+              cp -R "packages/executables/npm-${suffix}/." "packages/executables/${suffix}/"
+              rm -rf "packages/executables/npm-${suffix}"
+            fi
+            chmod +x "packages/executables/${suffix}/bin/bonnx"
+          done
+
+      - name: Download release tarballs
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-tar-*
+          path: dist
+          merge-multiple: true
+
+      - name: Download Wasm artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: wasm
+          path: dist
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd dist
+          sha256sum bonnx-*.tar.gz *.wasm > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish npm packages (OIDC trusted publishing)
+        if: needs.verify-tag.outputs.do_publish == 'true'
+        run: node scripts/release/publish.mjs
+
+      - name: Dry-run npm publish check
+        if: needs.verify-tag.outputs.do_publish != 'true'
+        run: node scripts/release/publish.mjs --dry-run
+
+      - name: Check for curated release notes
+        id: notes
+        run: |
+          NOTES="docs/releases/${{ needs.verify-tag.outputs.version }}.md"
+          if [ -f "$NOTES" ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "path=$NOTES" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create GitHub Release (curated notes)
+        if: needs.verify-tag.outputs.do_publish == 'true' && steps.notes.outputs.exists == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          prerelease: ${{ needs.verify-tag.outputs.is_prerelease == 'true' }}
+          body_path: ${{ steps.notes.outputs.path }}
+          files: |
+            dist/bonnx-*.tar.gz
+            dist/*.wasm
+            dist/SHA256SUMS.txt
+
+      - name: Create GitHub Release (generated notes)
+        if: needs.verify-tag.outputs.do_publish == 'true' && steps.notes.outputs.exists != 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          prerelease: ${{ needs.verify-tag.outputs.is_prerelease == 'true' }}
+          generate_release_notes: true
+          files: |
+            dist/bonnx-*.tar.gz
+            dist/*.wasm
+            dist/SHA256SUMS.txt
+
+  publish-pypi:
+    name: Publish bonnx (PyPI)
+    needs: [verify-tag, build-native, build-python-sdist]
+    if: needs.verify-tag.outputs.do_publish == 'true'
+    runs-on: ubuntu-latest
+    # Dedicated environment lets you bind PyPI Trusted Publishing to it and
+    # require manual reviewer approval before any upload.
+    environment:
+      name: pypi
+      url: https://pypi.org/p/bonnx
+    # Strict least privilege: only OIDC token minting, zero build tools run here.
+    permissions:
+      id-token: write
+    steps:
+      - name: Download built Python wheels
+        uses: actions/download-artifact@v4
+        with:
+          pattern: python-wheel-*
+          path: dist
+          merge-multiple: true
+
+      - name: Download Python sdist
+        uses: actions/download-artifact@v4
+        with:
+          name: python-sdist
+          path: dist
+
+      # Trusted Publishing exchanges the OIDC token for a 15-min scoped token
+      # and automatically generates & uploads Sigstore PEP 740 attestations.
+      - name: Publish distributions to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/

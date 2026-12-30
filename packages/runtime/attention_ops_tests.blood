@@ -1,0 +1,80 @@
+namespace bonnx_runtime
+
+test "Attention computes scaled dot product and present cache" {
+    let q = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.new([1u64, 2u64, 1u64]),
+        [1.0f32, 2.0],
+    )?
+    let v = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.new([1u64, 2u64, 1u64]),
+        [10.0f32, 20.0],
+    )?
+    let opts = AttentionOptions {
+        scale: Option.Some(1.0f32),
+        is_causal: false,
+        q_num_heads: 1u64,
+        kv_num_heads: 1u64,
+        softcap: 0.0f32,
+        qk_output_mode: 0i64,
+        left_window_size: -1i64,
+        right_window_size: -1i64,
+    }
+    let (y, pk, pv, qk) = attention_tensor(q, q, v, Option.None, Option.None, Option.None, Option.None, opts, true, true)?
+    assert y.shape == bonnx_core.Shape.new([1u64, 2u64, 1u64])
+    let yv = y.f32_view() ?? []
+    assert std.f32.abs(yv[0] - 17.310585f32) < 0.0001f32
+    assert std.f32.abs(yv[1] - 18.80797f32) < 0.0001f32
+    assert pk is .Some(_) && pv is .Some(_) && qk is .Some(_)
+    let qkv = (qk ?? v).f32_view() ?? []
+    assert std.f32.abs(qkv[0] - 1.0f32) < 0.0001f32
+    assert std.f32.abs(qkv[3] - 4.0f32) < 0.0001f32
+}
+
+test "LinearAttention linear recurrence and state" {
+    let q = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.new([1u64, 2u64, 1u64]),
+        [1.0f32, 2.0],
+    )?
+    let v = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.new([1u64, 2u64, 1u64]),
+        [10.0f32, 20.0],
+    )?
+    let opts = LinearAttentionOptions {
+        q_num_heads: 1u64,
+        kv_num_heads: 1u64,
+        v_num_heads: 0u64,
+        scale: Option.Some(1.0f32),
+        update_rule: "linear",
+    }
+    let (y, state, states) = linear_attention_tensor(q, q, v, Option.None, Option.None, Option.None, opts, true)?
+    assert y.shape == bonnx_core.Shape.new([1u64, 2u64, 1u64])
+    assert y.f32_view() == Option.Some([10.0f32, 100.0])
+    assert state.shape == bonnx_core.Shape.new([1u64, 1u64, 1u64, 1u64])
+    assert state.f32_view() == Option.Some([50.0f32])
+    let st = states ?? state
+    assert st.shape == bonnx_core.Shape.new([1u64, 2u64, 1u64, 1u64, 1u64])
+    assert st.f32_view() == Option.Some([10.0f32, 50.0])
+}
+
+test "LinearAttention v_num_heads maps value heads to shared Q/K heads" {
+    // B=1, T=1, q_num_heads=2, kv_num_heads=2, v_num_heads=4 (2 value heads per kv head).
+    // dk=1, dv=1; query [1,2], key [1,2], value [1,4].
+    let q = bonnx_core.Tensor.f32(bonnx_core.Shape.of_3(1u64, 1u64, 2u64), [1.0f32, 2.0])?
+    let k = bonnx_core.Tensor.f32(bonnx_core.Shape.of_3(1u64, 1u64, 2u64), [1.0f32, 1.0])?
+    let v = bonnx_core.Tensor.f32(bonnx_core.Shape.of_3(1u64, 1u64, 4u64), [10.0f32, 20.0, 30.0, 40.0])?
+    let opts = LinearAttentionOptions {
+        q_num_heads: 2u64,
+        kv_num_heads: 2u64,
+        v_num_heads: 4u64,
+        scale: Option.Some(1.0f32),
+        update_rule: "linear",
+    }
+    let (y, state, states) = linear_attention_tensor(q, k, v, Option.None, Option.None, Option.None, opts, true)?
+    assert y.shape == bonnx_core.Shape.of_3(1u64, 1u64, 4u64)
+    // state head 0 uses q/k head0 (q=1,k=1,v=10), head1 uses q/k head0 (v=20),
+    // head2 uses q/k head1 (q=2,k=1,v=30), head3 uses q/k head1 (v=40).
+    assert y.f32_view() == Option.Some([10.0f32, 20.0, 60.0, 80.0])
+    assert state.shape == bonnx_core.Shape.new([1u64, 4u64, 1u64, 1u64])
+    assert state.f32_view() == Option.Some([10.0f32, 20.0, 30.0, 40.0])
+    assert states is .Some(_)
+}

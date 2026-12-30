@@ -1,0 +1,257 @@
+---
+title: "Embedding Adapters"
+description: "Optional WordPiece/BPE/Unigram embedding helpers and one-shot embedding calls."
+---
+
+<Callout type="info">
+**9** exported C functions (`bonnx.h`, **v0.1.0**).
+</Callout>
+
+## `bonnx_embed_f32` [#c-bonnx-embed-f32]
+
+<ApiFunction name="bonnx_embed_f32" badge="export" label="extern C">
+
+```c
+int64_t bonnx_embed_f32(
+  const uint8_t *model_bytes_ptr,
+  size_t model_bytes_len,
+  const uint8_t *tok_json_ptr,
+  size_t tok_json_len,
+  const uint8_t *text_ptr,
+  size_t text_len,
+  uint32_t max_len,
+  float *out_vec_ptr,
+  size_t out_vec_len
+);
+```
+
+Run an in-memory transformer embedding model (`model_bytes` plain/`.gz`/`.zst`) + WordPiece `tok_json` on UTF-8 `text`, writing the L2-normalized mean-pooled vector into `out_vec`. Returns vector length, or a negative error code.
+
+<div>
+<ApiParam name="model_bytes_ptr" type="const uint8_t *" />
+<ApiParam name="model_bytes_len" type="size_t" />
+<ApiParam name="tok_json_ptr" type="const uint8_t *" />
+<ApiParam name="tok_json_len" type="size_t" />
+<ApiParam name="text_ptr" type="const uint8_t *" />
+<ApiParam name="text_len" type="size_t" />
+<ApiParam name="max_len" type="uint32_t" />
+<ApiParam name="out_vec_ptr" type="float *" />
+<ApiParam name="out_vec_len" type="size_t" />
+</div>
+
+<ApiReturn type="int64_t" />
+</ApiFunction>
+
+## `bonnx_embedder_dim` [#c-bonnx-embedder-dim]
+
+<ApiFunction name="bonnx_embedder_dim" badge="export" label="extern C">
+
+```c
+int64_t bonnx_embedder_dim(uint64_t handle);
+```
+
+Return the embedding dimension (`hidden_size`) for a session handle, or `0` if dynamic/unknown, or `ERR_BAD_HANDLE` (`-8`) if invalid.
+
+<div>
+<ApiParam name="handle" type="uint64_t" />
+</div>
+
+<ApiReturn type="int64_t" />
+</ApiFunction>
+
+## `bonnx_embedder_embed_and_search_f32` [#c-bonnx-embedder-embed-and-search-f32]
+
+<ApiFunction name="bonnx_embedder_embed_and_search_f32" badge="export" label="extern C">
+
+```c
+int64_t bonnx_embedder_embed_and_search_f32(
+  uint64_t handle,
+  const uint8_t *query_text_ptr,
+  size_t query_text_len,
+  const float *corpus_ptr,
+  size_t corpus_len,
+  uint32_t k,
+  uint32_t *out_indices_ptr,
+  size_t out_indices_len,
+  float *out_scores_ptr,
+  size_t out_scores_len
+);
+```
+
+Embed `query_text` using `handle` and rank row-major `corpus` (`[n_docs * dim]`) by SIMD cosine similarity in ONE boundary crossing (never copies the query embedding back to the host). Returns top-`k` hit count, or negative error.
+
+<div>
+<ApiParam name="handle" type="uint64_t" />
+<ApiParam name="query_text_ptr" type="const uint8_t *" />
+<ApiParam name="query_text_len" type="size_t" />
+<ApiParam name="corpus_ptr" type="const float *" />
+<ApiParam name="corpus_len" type="size_t" />
+<ApiParam name="k" type="uint32_t" />
+<ApiParam name="out_indices_ptr" type="uint32_t *" />
+<ApiParam name="out_indices_len" type="size_t" />
+<ApiParam name="out_scores_ptr" type="float *" />
+<ApiParam name="out_scores_len" type="size_t" />
+</div>
+
+<ApiReturn type="int64_t" />
+</ApiFunction>
+
+## `bonnx_embedder_embed_batch_f32` [#c-bonnx-embedder-embed-batch-f32]
+
+<ApiFunction name="bonnx_embedder_embed_batch_f32" badge="export" label="extern C">
+
+```c
+int64_t bonnx_embedder_embed_batch_f32(
+  uint64_t handle,
+  const uint8_t *texts_blob_ptr,
+  size_t texts_blob_len,
+  const uint32_t *lengths_ptr,
+  size_t lengths_len,
+  float *out_vecs_ptr,
+  size_t out_vecs_len
+);
+```
+
+Embed a batch of UTF-8 texts in one call. Texts are concatenated inside `texts_blob` with byte lengths in `lengths`. Writes `lengths.len() * dim` floats row-major into `out_vecs` and returns total floats written, or a negative error code.
+
+<div>
+<ApiParam name="handle" type="uint64_t" />
+<ApiParam name="texts_blob_ptr" type="const uint8_t *" />
+<ApiParam name="texts_blob_len" type="size_t" />
+<ApiParam name="lengths_ptr" type="const uint32_t *" />
+<ApiParam name="lengths_len" type="size_t" />
+<ApiParam name="out_vecs_ptr" type="float *" />
+<ApiParam name="out_vecs_len" type="size_t" />
+</div>
+
+<ApiReturn type="int64_t" />
+</ApiFunction>
+
+## `bonnx_embedder_embed_f32` [#c-bonnx-embedder-embed-f32]
+
+<ApiFunction name="bonnx_embedder_embed_f32" badge="export" label="extern C">
+
+```c
+int64_t bonnx_embedder_embed_f32(
+  uint64_t handle,
+  const uint8_t *text_ptr,
+  size_t text_len,
+  float *out_vec_ptr,
+  size_t out_vec_len
+);
+```
+
+Embed UTF-8 `text` using a previously opened `bonnx_embedder_open` handle, writing the L2-normalized mean-pooled vector into `out_vec`. Returns vector length, or a negative error code.
+
+<div>
+<ApiParam name="handle" type="uint64_t" />
+<ApiParam name="text_ptr" type="const uint8_t *" />
+<ApiParam name="text_len" type="size_t" />
+<ApiParam name="out_vec_ptr" type="float *" />
+<ApiParam name="out_vec_len" type="size_t" />
+</div>
+
+<ApiReturn type="int64_t" />
+</ApiFunction>
+
+## `bonnx_embedder_free` [#c-bonnx-embedder-free]
+
+<ApiFunction name="bonnx_embedder_free" badge="export" label="extern C">
+
+```c
+int32_t bonnx_embedder_free(uint64_t handle);
+```
+
+Destroy a handle returned by `bonnx_embedder_open`. Returns `0` on success or `ERR_BAD_HANDLE` (`-8`) if invalid or already freed.
+
+<div>
+<ApiParam name="handle" type="uint64_t" />
+</div>
+
+<ApiReturn type="int32_t" />
+</ApiFunction>
+
+## `bonnx_embedder_open` [#c-bonnx-embedder-open]
+
+<ApiFunction name="bonnx_embedder_open" badge="export" label="extern C">
+
+```c
+uint64_t bonnx_embedder_open(
+  const uint8_t *model_bytes_ptr,
+  size_t model_bytes_len,
+  const uint8_t *tok_json_ptr,
+  size_t tok_json_len,
+  uint32_t max_len
+);
+```
+
+Open a reusable embedding session (full 235+ op `Session` + WordPiece/BPE/Unigram). Returns an opaque generation-tagged handle (`\> 0`), or `0` on failure. Release with `bonnx_embedder_free`.
+
+<div>
+<ApiParam name="model_bytes_ptr" type="const uint8_t *" />
+<ApiParam name="model_bytes_len" type="size_t" />
+<ApiParam name="tok_json_ptr" type="const uint8_t *" />
+<ApiParam name="tok_json_len" type="size_t" />
+<ApiParam name="max_len" type="uint32_t" />
+</div>
+
+<ApiReturn type="uint64_t" />
+</ApiFunction>
+
+## `bonnx_embedder_open_bundle` [#c-bonnx-embedder-open-bundle]
+
+<ApiFunction name="bonnx_embedder_open_bundle" badge="export" label="extern C">
+
+```c
+uint64_t bonnx_embedder_open_bundle(
+  const uint8_t *bundle_bytes_ptr,
+  size_t bundle_bytes_len,
+  uint32_t max_len_override
+);
+```
+
+Open a reusable embedding session from a `.bonnx` bundle (skips `fold_constants()` and `pack_i8_weights()` when pre-packed snapshot is embedded). Pass `max_len_override = 0` to keep the bundle's `max_length`.
+
+<div>
+<ApiParam name="bundle_bytes_ptr" type="const uint8_t *" />
+<ApiParam name="bundle_bytes_len" type="size_t" />
+<ApiParam name="max_len_override" type="uint32_t" />
+</div>
+
+<ApiReturn type="uint64_t" />
+</ApiFunction>
+
+## `bonnx_embedder_open_external` [#c-bonnx-embedder-open-external]
+
+<ApiFunction name="bonnx_embedder_open_external" badge="export" label="extern C">
+
+```c
+uint64_t bonnx_embedder_open_external(
+  const uint8_t *model_bytes_ptr,
+  size_t model_bytes_len,
+  const uint8_t *ext_name_ptr,
+  size_t ext_name_len,
+  const uint8_t *ext_bytes_ptr,
+  size_t ext_bytes_len,
+  const uint8_t *tok_json_ptr,
+  size_t tok_json_len,
+  uint32_t max_len
+);
+```
+
+Open a reusable embedding session from an ONNX model plus a single external data blob (for example `model.onnx` + `weights.data`).
+
+<div>
+<ApiParam name="model_bytes_ptr" type="const uint8_t *" />
+<ApiParam name="model_bytes_len" type="size_t" />
+<ApiParam name="ext_name_ptr" type="const uint8_t *" />
+<ApiParam name="ext_name_len" type="size_t" />
+<ApiParam name="ext_bytes_ptr" type="const uint8_t *" />
+<ApiParam name="ext_bytes_len" type="size_t" />
+<ApiParam name="tok_json_ptr" type="const uint8_t *" />
+<ApiParam name="tok_json_len" type="size_t" />
+<ApiParam name="max_len" type="uint32_t" />
+</div>
+
+<ApiReturn type="uint64_t" />
+</ApiFunction>

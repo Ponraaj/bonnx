@@ -1,0 +1,70 @@
+namespace bonnx_runtime
+
+test "window functions match ONNX periodic and symmetric definitions" {
+    let size = bonnx_core.Tensor.i64(bonnx_core.Shape.scalar(), [4i64])?
+    let hann = window_tensor(size, "Hann", true, bonnx_core.DType.F32, 0.0f32, 0.0f32)?
+    let hv = hann.f32_view() ?? []
+    assert std.f32.abs(hv[0]) < 0.00001f32
+    assert std.f32.abs(hv[1] - 0.5f32) < 0.00001f32
+    assert std.f32.abs(hv[2] - 1.0f32) < 0.00001f32
+    assert std.f32.abs(hv[3] - 0.5f32) < 0.00001f32
+    let hann_s = window_tensor(size, "Hann", false, bonnx_core.DType.F32, 0.0f32, 0.0f32)?
+    let hsv = hann_s.f32_view() ?? []
+    assert std.f32.abs(hsv[1] - 0.75f32) < 0.00001f32
+    assert std.f32.abs(hsv[2] - 0.75f32) < 0.00001f32
+    let hamming = window_tensor(size, "Hamming", true, bonnx_core.DType.F32, 0.54f32, 0.46f32)?
+    let ham = hamming.f32_view() ?? []
+    assert std.f32.abs(ham[0] - 0.08f32) < 0.00001f32
+    assert std.f32.abs(ham[1] - 0.54f32) < 0.00001f32
+    assert std.f32.abs(ham[2] - 1.0f32) < 0.00001f32
+    let blackman = window_tensor(size, "Blackman", true, bonnx_core.DType.F32, 0.0f32, 0.0f32)?
+    let bv = blackman.f32_view() ?? []
+    assert std.f32.abs(bv[0]) < 0.00001f32
+    assert std.f32.abs(bv[1] - 0.34f32) < 0.00001f32
+    assert std.f32.abs(bv[2] - 1.0f32) < 0.00001f32
+}
+
+test "DFT, STFT and MelWeightMatrix kernels" {
+    let x = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.new([1u64, 2u64, 1u64]),
+        [1.0f32, 2.0],
+    )?
+    let y = dft_tensor(x, Option.None, Option.Some(1i64), false, false, 1i64)?
+    assert y.shape == bonnx_core.Shape.new([1u64, 2u64, 2u64])
+    let yv = y.f32_view() ?? []
+    assert std.f32.abs(yv[0] - 3.0f32) < 0.00001f32
+    assert std.f32.abs(yv[1]) < 0.00001f32
+    assert std.f32.abs(yv[2] - (-1.0f32)) < 0.00001f32
+    assert std.f32.abs(yv[3]) < 0.00001f32
+    let real4 = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.new([1u64, 4u64, 1u64]),
+        [1.0f32, 0.0, 0.0, 0.0],
+    )?
+    let half = dft_tensor(real4, Option.None, Option.Some(1i64), false, true, 1i64)?
+    assert half.shape == bonnx_core.Shape.new([1u64, 3u64, 2u64])
+    let back = dft_tensor(half, Option.Some(4i64), Option.Some(1i64), true, true, 1i64)?
+    assert back.shape == bonnx_core.Shape.new([1u64, 4u64, 1u64])
+    let bv = back.f32_view() ?? []
+    assert std.f32.abs(bv[0] - 1.0f32) < 0.00001f32
+    assert std.f32.abs(bv[1]) < 0.00001f32
+
+    let sig = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.new([1u64, 4u64, 1u64]),
+        [1.0f32, 2.0, 3.0, 4.0],
+    )?
+    let st = stft_tensor(sig, 2i64, Option.None, Option.Some(4i64), true)?
+    assert st.shape == bonnx_core.Shape.new([1u64, 1u64, 3u64, 2u64])
+    let sv = st.f32_view() ?? []
+    assert std.f32.abs(sv[0] - 10.0f32) < 0.00001f32
+    assert std.f32.abs(sv[1]) < 0.00001f32
+    assert std.f32.abs(sv[2] - (-2.0f32)) < 0.00001f32
+    assert std.f32.abs(sv[3] - 2.0f32) < 0.00001f32
+    assert std.f32.abs(sv[4] - (-2.0f32)) < 0.00001f32
+    assert std.f32.abs(sv[5]) < 0.00001f32
+
+    let mel = mel_weight_matrix_tensor(3i64, 16i64, 16000i64, 0.0f64, 8000.0f64, bonnx_core.DType.F32)?
+    assert mel.shape == bonnx_core.Shape.of_2(9u64, 3u64)
+    let mv = mel.f32_view() ?? []
+    assert mv[0] == 1.0f32 && mv[4] == 1.0f32 && mv[8] == 1.0f32
+    assert std.f32.abs(mv[11] - 0.5f32) < 0.00001f32
+}

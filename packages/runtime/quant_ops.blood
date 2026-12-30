@@ -1,0 +1,873 @@
+namespace bonnx_runtime
+
+// ---------------------------------------------------------------------------
+// Pack / Unpack
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn packing_parameters(
+    bits: Option<i64>,
+    radix_attr: Option<i64>,
+    group_size_attr: Option<i64>,
+) -> (u64, u64, u64) fails { bonnx_engine.Error } {
+    if bits is .Some(b) {
+        if radix_attr is .Some(_) || group_size_attr is .Some(_) {
+            fail bonnx_engine.Error.InvalidNode { what: "Pack/Unpack specify either bits or radix+group_size" }
+        }
+        if b < 1i64 || b > 8i64 { fail bonnx_engine.Error.InvalidNode { what: "Pack/Unpack bits must be in 1..8" } }
+        let bu = b.to_u64()
+        return (1u64 << bu, 1u64, bu)
+    }
+    let radix_i = radix_attr ?? fail bonnx_engine.Error.InvalidAttribute { name: "radix" }
+    let gs_i = group_size_attr ?? fail bonnx_engine.Error.InvalidAttribute { name: "group_size" }
+    if radix_i < 2i64 || radix_i > 256i64 || gs_i < 1i64 {
+        fail bonnx_engine.Error.InvalidNode { what: "Pack/Unpack invalid radix/group_size" }
+    }
+    let radix = radix_i.to_u64()
+    let gs = gs_i.to_u64()
+    let max_code = 1u64
+    for _ in 0..gs {
+        if max_code > 0x7FFFFFFFFFFFFFFFu64 / radix {
+            fail bonnx_engine.Error.InvalidNode { what: "Pack/Unpack radix^group_size overflows int64" }
+        }
+        max_code *= radix
+    }
+    let max_value = max_code - 1u64
+    let width = 0u64
+    let t = max_value
+    while t > 0u64 {
+        width += 1u64
+        t >>= 1u64
+    }
+    (radix, gs, width)
+}
+
+pub fn pack_tensor(
+    x: bonnx_core.Tensor,
+    bits: Option<i64>,
+    radix_attr: Option<i64>,
+    group_size_attr: Option<i64>,
+    axis_attr: i64,
+    output_type: i64,
+) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    if output_type != 2i64 { fail bonnx_engine.Error.UnsupportedDType { dtype: output_type.to_i32() } }
+    if x.dtype() != bonnx_core.DType.U8 { fail bonnx_engine.Error.UnsupportedDType { dtype: x.dtype().to_onnx() } }
+    let dims = x.shape.dims()
+    let rank = dims.len()
+    if rank == 0u64 { fail bonnx_engine.Error.InvalidNode { what: "Pack requires rank >= 1" } }
+    let ax = x.shape.axis(axis_attr) ?? fail bonnx_engine.Error.InvalidNode { what: "Pack axis out of range" }
+    let (radix, gs, width) = packing_parameters(bits, radix_attr, group_size_attr)?
+    let axis_dim = dims[ax]
+    let groups = (axis_dim + gs - 1u64) / gs
+    let words = (groups * width + 7u64) / 8u64
+    let out_dims: Vec<u64> = dims.to_vec()
+    out_dims[ax] = words
+    let out_shape = bonnx_core.Shape.new(out_dims)
+    let out_numel = out_shape.numel() ?? 0u64
+    let out: Vec<u8> = Vec.filled(out_numel, 0u8)
+    if out_numel == 0u64 { return bonnx_core.Tensor.u8(out_shape, out)? }
+    let src = x.u8_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing u8 view" }
+    let in_strides = x.shape.strides()
+    let out_strides = out_shape.strides()
+    let other_dims: Vec<u64> = Vec.with_capacity(rank - 1u64)
+    let other_in_strides: Vec<u64> = Vec.with_capacity(rank - 1u64)
+    let other_out_strides: Vec<u64> = Vec.with_capacity(rank - 1u64)
+    for d in 0..rank {
+        if d != ax {
+            other_dims.push(dims[d])
+            other_in_strides.push(in_strides[d])
+            other_out_strides.push(out_strides[d])
+        }
+    }
+    let outer_count = bonnx_engine.product_dims(other_dims.view_of(), 0u64, other_dims.len())
+    let other_row_strides: Vec<u64> = Vec.filled(other_dims.len(), 1u64)
+    let p = 1u64
+    if other_dims.len() > 0u64 {
+        let oi = other_dims.len()
+        while oi > 0u64 {
+            oi -= 1u64
+            other_row_strides[oi] = p
+            p *= other_dims[oi]
+        }
+    }
+    for oi in 0..outer_count {
+        let in_base = 0u64
+        let out_base = 0u64
+        for d in 0..other_dims.len() {
+            let c = (oi / other_row_strides[d]) % other_dims[d]
+            in_base += c * other_in_strides[d]
+            out_base += c * other_out_strides[d]
+        }
+        for g in 0..groups {
+            let code = 0u64
+            let code_mul = 1u64
+            for j in 0..gs {
+                let pos = g * gs + j
+                if pos < axis_dim {
+                    let v = src[in_base + pos * in_strides[ax]].to_u64()
+                    if v >= radix { fail bonnx_engine.Error.InvalidNode { what: "Pack digit exceeds radix" } }
+                    code += v * code_mul
+                }
+                code_mul *= radix
+            }
+            let bit_start = g * width
+            for b in 0..width {
+                if ((code >> b) & 1u64) != 0u64 {
+                    let bitpos = bit_start + b
+                    let byte_idx = bitpos / 8u64
+                    let bit_idx = (bitpos % 8u64).to_u8()
+                    if byte_idx < words {
+                        let out_pos = out_base + byte_idx * out_strides[ax]
+                        out[out_pos] = out[out_pos] | (1u8 << bit_idx)
+                    }
+                }
+            }
+        }
+    }
+    bonnx_core.Tensor.u8(out_shape, out)?
+}
+
+pub fn unpack_tensor(
+    x: bonnx_core.Tensor,
+    count: i64,
+    bits: Option<i64>,
+    radix_attr: Option<i64>,
+    group_size_attr: Option<i64>,
+    axis_attr: i64,
+) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    if x.dtype() != bonnx_core.DType.U8 { fail bonnx_engine.Error.UnsupportedDType { dtype: x.dtype().to_onnx() } }
+    if count < 0i64 { fail bonnx_engine.Error.InvalidNode { what: "Unpack count must be non-negative" } }
+    let dims = x.shape.dims()
+    let rank = dims.len()
+    if rank == 0u64 { fail bonnx_engine.Error.InvalidNode { what: "Unpack requires rank >= 1" } }
+    let ax = x.shape.axis(axis_attr) ?? fail bonnx_engine.Error.InvalidNode { what: "Unpack axis out of range" }
+    let (radix, gs, width) = packing_parameters(bits, radix_attr, group_size_attr)?
+    let n = count.to_u64()
+    let groups = (n + gs - 1u64) / gs
+    let expected_words = (groups * width + 7u64) / 8u64
+    if dims[ax] != expected_words {
+        fail bonnx_engine.Error.InvalidNode { what: "Unpack packed axis length does not match word count" }
+    }
+    let out_dims: Vec<u64> = dims.to_vec()
+    out_dims[ax] = n
+    let out_shape = bonnx_core.Shape.new(out_dims)
+    let out_numel = out_shape.numel() ?? 0u64
+    let out: Vec<u8> = Vec.filled(out_numel, 0u8)
+    if out_numel == 0u64 { return bonnx_core.Tensor.u8(out_shape, out)? }
+    let src = x.u8_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing u8 view" }
+    let in_strides = x.shape.strides()
+    let out_strides = out_shape.strides()
+    let other_dims: Vec<u64> = Vec.with_capacity(rank - 1u64)
+    let other_in_strides: Vec<u64> = Vec.with_capacity(rank - 1u64)
+    let other_out_strides: Vec<u64> = Vec.with_capacity(rank - 1u64)
+    for d in 0..rank {
+        if d != ax {
+            other_dims.push(dims[d])
+            other_in_strides.push(in_strides[d])
+            other_out_strides.push(out_strides[d])
+        }
+    }
+    let outer_count = bonnx_engine.product_dims(other_dims.view_of(), 0u64, other_dims.len())
+    let other_row_strides: Vec<u64> = Vec.filled(other_dims.len(), 1u64)
+    let p = 1u64
+    if other_dims.len() > 0u64 {
+        let oi = other_dims.len()
+        while oi > 0u64 {
+            oi -= 1u64
+            other_row_strides[oi] = p
+            p *= other_dims[oi]
+        }
+    }
+    let radix_pow = 1u64
+    for _ in 0..gs { radix_pow *= radix }
+    for oi in 0..outer_count {
+        let in_base = 0u64
+        let out_base = 0u64
+        for d in 0..other_dims.len() {
+            let c = (oi / other_row_strides[d]) % other_dims[d]
+            in_base += c * other_in_strides[d]
+            out_base += c * other_out_strides[d]
+        }
+        for g in 0..groups {
+            let code = 0u64
+            let bit_start = g * width
+            for b in 0..width {
+                let bitpos = bit_start + b
+                let byte_idx = bitpos / 8u64
+                let bit_idx = (bitpos % 8u64).to_u8()
+                if byte_idx < expected_words {
+                    let byte = src[in_base + byte_idx * in_strides[ax]]
+                    if ((byte >> bit_idx) & 1u8) != 0u8 { code |= 1u64 << b }
+                }
+            }
+            if code >= radix_pow { fail bonnx_engine.Error.InvalidNode { what: "Unpack packed code out of range" } }
+            let remaining = std.num.min(gs, n - g * gs)
+            let digit_code = code
+            for j in 0..remaining {
+                let digit = (digit_code % radix).to_u8()
+                digit_code = digit_code / radix
+                let pos = g * gs + j
+                out[out_base + pos * out_strides[ax]] = digit
+            }
+        }
+    }
+    bonnx_core.Tensor.u8(out_shape, out)?
+}
+
+// ---------------------------------------------------------------------------
+// GroupedMatMul
+// ---------------------------------------------------------------------------
+
+pub fn grouped_matmul_tensor(
+    input: bonnx_core.Tensor,
+    weights: bonnx_core.Tensor,
+    group_indices: bonnx_core.Tensor,
+    bias: Option<view bonnx_core.Tensor>,
+    trans_b: bool,
+) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    if input.dtype() != weights.dtype() { fail bonnx_engine.Error.UnsupportedCast { from: weights.dtype(), to: input.dtype() } }
+    let ind = input.shape.dims()
+    let wd = weights.shape.dims()
+    let gd = group_indices.shape.dims()
+    if ind.len() != 2u64 || wd.len() != 3u64 || gd.len() != 2u64 {
+        fail bonnx_engine.Error.UnsupportedLayout { what: "GroupedMatMul expects input [M,K], weights [G,A,B], group_indices [M,S]" }
+    }
+    let m = ind[0]; let k = ind[1]
+    let g_count = wd[0]
+    let kdim = if trans_b { wd[2] } else { wd[1] }
+    let n = if trans_b { wd[1] } else { wd[2] }
+    if k != kdim || gd[0] != m { fail bonnx_engine.Error.InvalidNode { what: "GroupedMatMul shape mismatch" } }
+    let s = gd[1]
+    if bias is .Some(b) {
+        let bd = b.shape.dims()
+        if bd.len() != 2u64 || bd[0] != g_count || bd[1] != n {
+            fail bonnx_engine.Error.InvalidNode { what: "GroupedMatMul bias shape mismatch" }
+        }
+    }
+    let out_shape = bonnx_core.Shape.new([m, s, n])
+    if input.dtype() == bonnx_core.DType.F32 {
+        let xv = input.f32_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f32 view" }
+        let wv = weights.f32_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f32 view" }
+        let bv: [f32] = if bias is .Some(b) {
+            b.f32_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: b.dtype(), to: bonnx_core.DType.F32 }
+        } else { [] }
+        let has_bias = bias is .Some(_)
+        let idx: Vec<i64> = bonnx_engine.tensor_i64_values(group_indices)?
+        let out: Vec<f32> = Vec.with_capacity(m * s * n)
+        for mi in 0..m {
+            for si in 0..s {
+                let g = idx[mi * s + si]
+                if g < 0i64 || g >= g_count.to_i64() { fail bonnx_engine.Error.InvalidNode { what: "GroupedMatMul group index out of range" } }
+                let gu = g.to_u64()
+                for ni in 0..n {
+                    let acc = if has_bias { bv[gu * n + ni] } else { 0.0f32 }
+                    for ki in 0..k {
+                        let wv_i = if trans_b {
+                            wv[(gu * n + ni) * k + ki]
+                        } else {
+                            wv[(gu * k + ki) * n + ni]
+                        }
+                        acc += xv[mi * k + ki] * wv_i
+                    }
+                    out.push(acc)
+                }
+            }
+        }
+        return bonnx_core.Tensor.f32(out_shape, out)?
+    }
+    if input.dtype() == bonnx_core.DType.F64 {
+        let xv = input.f64_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f64 view" }
+        let wv = weights.f64_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f64 view" }
+        let bv: [f64] = if bias is .Some(b) {
+            b.f64_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: b.dtype(), to: bonnx_core.DType.F64 }
+        } else { [] }
+        let has_bias = bias is .Some(_)
+        let idx: Vec<i64> = bonnx_engine.tensor_i64_values(group_indices)?
+        let out: Vec<f64> = Vec.with_capacity(m * s * n)
+        for mi in 0..m {
+            for si in 0..s {
+                let g = idx[mi * s + si]
+                if g < 0i64 || g >= g_count.to_i64() { fail bonnx_engine.Error.InvalidNode { what: "GroupedMatMul group index out of range" } }
+                let gu = g.to_u64()
+                for ni in 0..n {
+                    let acc = if has_bias { bv[gu * n + ni] } else { 0.0f64 }
+                    for ki in 0..k {
+                        let wv_i = if trans_b {
+                            wv[(gu * n + ni) * k + ki]
+                        } else {
+                            wv[(gu * k + ki) * n + ni]
+                        }
+                        acc += xv[mi * k + ki] * wv_i
+                    }
+                    out.push(acc)
+                }
+            }
+        }
+        return bonnx_core.Tensor.f64(out_shape, out)?
+    }
+    fail bonnx_engine.Error.UnsupportedDType { dtype: input.dtype().to_onnx() }
+}
+
+// ---------------------------------------------------------------------------
+// ConvInteger / QLinearConv / QLinearMatMul
+// ---------------------------------------------------------------------------
+
+priv fn conv_integer_accum<TX: std.Copy, TW: std.Copy>(
+    xv: [TX],
+    wv: [TW],
+    to_x: TX -> i32 from {},
+    to_w: TW -> i32 from {},
+    n: u64,
+    cin: u64,
+    h: u64,
+    w: u64,
+    cout: u64,
+    cin_g: u64,
+    kh: u64,
+    kw: u64,
+    oh: u64,
+    ow: u64,
+    p_top: i64,
+    p_left: i64,
+    sh: u64,
+    sw: u64,
+    dh: u64,
+    dw: u64,
+    groups_count: u64,
+    xzp: i32,
+    wzp: [i32],
+) -> Vec<i32> fails { bonnx_engine.Error } {
+    let cout_g = cout / groups_count
+    let out: Vec<i32> = Vec.with_capacity(n * cout * oh * ow)
+    for ni in 0..n {
+        for oc in 0..cout {
+            let g = oc / cout_g
+            let wzp_oc = wzp[oc]
+            for oy in 0..oh {
+                for ox in 0..ow {
+                    let acc = 0i32
+                    for icg in 0..cin_g {
+                        let ic = g * cin_g + icg
+                        for ky in 0..kh {
+                            let iy = oy.to_i64() * sh.to_i64() + ky.to_i64() * dh.to_i64() - p_top
+                            if iy < 0i64 || iy >= h.to_i64() { continue }
+                            for kx in 0..kw {
+                                let ix = ox.to_i64() * sw.to_i64() + kx.to_i64() * dw.to_i64() - p_left
+                                if ix < 0i64 || ix >= w.to_i64() { continue }
+                                let x_idx = ((ni * cin + ic) * h + iy.to_u64()) * w + ix.to_u64()
+                                let w_idx = ((oc * cin_g + icg) * kh + ky) * kw + kx
+                                let xv_i = to_x(xv[x_idx].clone()) - xzp
+                                let wv_i = to_w(wv[w_idx].clone()) - wzp_oc
+                                acc += xv_i * wv_i
+                            }
+                        }
+                    }
+                    out.push(acc)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn resolve_conv_attrs(
+    is_1d: bool,
+    h: u64,
+    wd_in: u64,
+    kh: u64,
+    kw: u64,
+    strides_attr: Option<Vec<i64>>,
+    pads_attr: Option<Vec<i64>>,
+    dilations_attr: Option<Vec<i64>>,
+    auto_pad: str,
+) -> (u64, u64, u64, u64, u64, u64, i64, i64) fails { bonnx_engine.Error } {
+    let strides: Vec<i64> = match strides_attr {
+        .Some(s) => {
+            if is_1d && s.len() == 1u64 { [1i64, s[0]] } else { s }
+        },
+        .None => [1i64, 1i64],
+    }
+    let pads: Vec<i64> = match pads_attr {
+        .Some(p) => {
+            if is_1d && p.len() == 2u64 { [0i64, p[0], 0i64, p[1]] } else { p }
+        },
+        .None => [0i64, 0i64, 0i64, 0i64],
+    }
+    let dilations: Vec<i64> = match dilations_attr {
+        .Some(d) => {
+            if is_1d && d.len() == 1u64 { [1i64, d[0]] } else { d }
+        },
+        .None => [1i64, 1i64],
+    }
+    if strides.len() != 2u64 || pads.len() != 4u64 || dilations.len() != 2u64 {
+        fail bonnx_engine.Error.InvalidNode { what: "Conv attribute rank mismatch" }
+    }
+    let sh = strides[0].to_u64(); let sw = strides[1].to_u64()
+    let dh = dilations[0].to_u64(); let dw = dilations[1].to_u64()
+    if sh == 0u64 || sw == 0u64 || dh == 0u64 || dw == 0u64 {
+        fail bonnx_engine.Error.InvalidNode { what: "Conv invalid stride/dilation" }
+    }
+    let (oh, p_top, _p_bottom) = bonnx_engine.conv_pad_for_axis(h, kh, sh, dh, pads[0], pads[2], auto_pad)?
+    let (ow, p_left, _p_right) = bonnx_engine.conv_pad_for_axis(wd_in, kw, sw, dw, pads[1], pads[3], auto_pad)?
+    (oh, ow, sh, sw, dh, dw, p_top, p_left)
+}
+
+priv fn conv_integer_buffer_packed(
+    x: bonnx_core.Tensor,
+    packed: bonnx_engine.PackedConvI8,
+    xzp_opt: Option<view bonnx_core.Tensor>,
+    strides_attr: Option<Vec<i64>>,
+    pads_attr: Option<Vec<i64>>,
+    dilations_attr: Option<Vec<i64>>,
+    group: u64,
+    auto_pad: str,
+    move out_buf: Vec<i32>,
+) -> (Vec<i32>, u64, u64, u64, u64, bool) needs { bonnx_engine.Compute } fails { bonnx_engine.Error, bonnx_core.Error } {
+    let rank = x.rank()
+    if (rank != 3u64 && rank != 4u64) || packed.rank != rank {
+        fail bonnx_engine.Error.UnsupportedLayout { what: "quantized Conv supports 3-D NCL and 4-D NCHW tensors" }
+    }
+    if group == 0u64 { fail bonnx_engine.Error.InvalidNode { what: "Conv group must be positive" } }
+    let is_1d = rank == 3u64
+    let xd = x.shape.dims()
+    let n = xd[0]; let cin = xd[1]
+    let h: u64 = if is_1d { 1u64 } else { xd[2] }
+    let wd_in: u64 = if is_1d { xd[2] } else { xd[3] }
+    let cout = packed.cout; let cin_g = packed.cin_g
+    let kh = packed.kh; let kw = packed.kw
+    if cin != cin_g * group || cout % group != 0u64 {
+        fail bonnx_engine.Error.InvalidNode { what: "Conv channel/group mismatch" }
+    }
+    let (oh, ow, sh, sw, dh, dw, p_top, p_left) = resolve_conv_attrs(is_1d, h, wd_in, kh, kw, strides_attr, pads_attr, dilations_attr, auto_pad)?
+    let xzp = bonnx_engine.zero_point_at(xzp_opt, 0u64)?
+    let need = n * cout * oh * ow
+    let out: Vec<i32> = if out_buf.len() == need { out_buf } else { Vec.filled(need, 0i32) }
+    match x.dtype() {
+        .U8 => {
+            let xv = x.u8_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing u8 view" }
+            bonnx_engine.Compute.conv_i8_accum_u8(xv, packed.data.view_of(), packed.sum_w.view_of(), packed.wzp_adj.view_of(), n, cin, h, wd_in, cout, cin_g, kh, kw, oh, ow, p_top, p_left, sh, sw, dh, dw, group, xzp, mut out.view_of_mut())
+        },
+        .I8 => {
+            let xv = x.i8_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing i8 view" }
+            bonnx_engine.Compute.conv_i8_accum_i8(xv, packed.data.view_of(), packed.sum_w.view_of(), packed.wzp_adj.view_of(), n, cin, h, wd_in, cout, cin_g, kh, kw, oh, ow, p_top, p_left, sh, sw, dh, dw, group, xzp, mut out.view_of_mut())
+        },
+        _ => fail bonnx_engine.Error.UnsupportedDType { dtype: x.dtype().to_onnx() },
+    }
+    (out, n, cout, oh, ow, is_1d)
+}
+
+priv fn conv_integer_buffer(
+    x: bonnx_core.Tensor,
+    w: bonnx_core.Tensor,
+    xzp_opt: Option<view bonnx_core.Tensor>,
+    wzp_opt: Option<view bonnx_core.Tensor>,
+    strides_attr: Option<Vec<i64>>,
+    pads_attr: Option<Vec<i64>>,
+    dilations_attr: Option<Vec<i64>>,
+    group: u64,
+    auto_pad: str,
+    move out_buf: Vec<i32>,
+) -> (Vec<i32>, u64, u64, u64, u64, bool) needs { bonnx_engine.Compute } fails { bonnx_engine.Error, bonnx_core.Error } {
+    let rank = x.rank()
+    if (rank != 3u64 && rank != 4u64) || w.rank() != rank {
+        fail bonnx_engine.Error.UnsupportedLayout { what: "quantized Conv supports 3-D NCL and 4-D NCHW tensors" }
+    }
+    if group == 0u64 { fail bonnx_engine.Error.InvalidNode { what: "Conv group must be positive" } }
+    let is_1d = rank == 3u64
+    let xd = x.shape.dims()
+    let wd = w.shape.dims()
+    let n = xd[0]; let cin = xd[1]
+    let h: u64 = if is_1d { 1u64 } else { xd[2] }
+    let wd_in: u64 = if is_1d { xd[2] } else { xd[3] }
+    let cout = wd[0]; let cin_g = wd[1]
+    let kh: u64 = if is_1d { 1u64 } else { wd[2] }
+    let kw: u64 = if is_1d { wd[2] } else { wd[3] }
+    if cin != cin_g * group || cout % group != 0u64 {
+        fail bonnx_engine.Error.InvalidNode { what: "Conv channel/group mismatch" }
+    }
+    let (oh, ow, sh, sw, dh, dw, p_top, p_left) = resolve_conv_attrs(is_1d, h, wd_in, kh, kw, strides_attr, pads_attr, dilations_attr, auto_pad)?
+    let xzp = bonnx_engine.zero_point_at(xzp_opt, 0u64)?
+    let wzp = bonnx_engine.zero_point_vec(wzp_opt, cout)?
+    let k_flat = cin_g * kh * kw
+    let use_simd = k_flat >= 16u64
+    let need = n * cout * oh * ow
+    let acc: Vec<i32> = if use_simd {
+        let out: Vec<i32> = if out_buf.len() == need { out_buf } else { Vec.filled(need, 0i32) }
+        let k_pad = (k_flat + 31u64) & ~31u64
+        provide { std.mem.Arena } {
+            let w_pack = std.slice.new<i8>(cout * k_pad, 0i8)
+            let sum_w = std.slice.new<i32>(cout, 0i32)
+            let wzp_adj = std.slice.new<i32>(cout, 0i32)
+            match w.dtype() {
+                .U8 => {
+                    let wv = w.u8_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing u8 view" }
+                    bonnx_engine.conv_pack_weights_i8_u8(wv, cout, k_flat, k_pad, wzp.view_of(), mut w_pack, mut sum_w, mut wzp_adj)
+                },
+                .I8 => {
+                    let wv = w.i8_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing i8 view" }
+                    bonnx_engine.conv_pack_weights_i8_i8(wv, cout, k_flat, k_pad, wzp.view_of(), mut w_pack, mut sum_w, mut wzp_adj)
+                },
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: w.dtype().to_onnx() },
+            }
+            match x.dtype() {
+                .U8 => {
+                    let xv = x.u8_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing u8 view" }
+                    bonnx_engine.Compute.conv_i8_accum_u8(xv, w_pack, sum_w, wzp_adj, n, cin, h, wd_in, cout, cin_g, kh, kw, oh, ow, p_top, p_left, sh, sw, dh, dw, group, xzp, mut out.view_of_mut())
+                },
+                .I8 => {
+                    let xv = x.i8_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing i8 view" }
+                    bonnx_engine.Compute.conv_i8_accum_i8(xv, w_pack, sum_w, wzp_adj, n, cin, h, wd_in, cout, cin_g, kh, kw, oh, ow, p_top, p_left, sh, sw, dh, dw, group, xzp, mut out.view_of_mut())
+                },
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: x.dtype().to_onnx() },
+            }
+        }
+        out
+    } else {
+        match x.dtype() {
+            .U8 => {
+                let xv = x.u8_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing u8 view" }
+                match w.dtype() {
+                    .U8 => {
+                        let wv = w.u8_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing u8 view" }
+                        conv_integer_accum(xv, wv, { v: u8 => v.to_i32() }, { v: u8 => v.to_i32() }, n, cin, h, wd_in, cout, cin_g, kh, kw, oh, ow, p_top, p_left, sh, sw, dh, dw, group, xzp, wzp.view_of())?
+                    },
+                    .I8 => {
+                        let wv = w.i8_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing i8 view" }
+                        conv_integer_accum(xv, wv, { v: u8 => v.to_i32() }, { v: i8 => v.to_i32() }, n, cin, h, wd_in, cout, cin_g, kh, kw, oh, ow, p_top, p_left, sh, sw, dh, dw, group, xzp, wzp.view_of())?
+                    },
+                    _ => fail bonnx_engine.Error.UnsupportedDType { dtype: w.dtype().to_onnx() },
+                }
+            },
+            .I8 => {
+                let xv = x.i8_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing i8 view" }
+                match w.dtype() {
+                    .U8 => {
+                        let wv = w.u8_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing u8 view" }
+                        conv_integer_accum(xv, wv, { v: i8 => v.to_i32() }, { v: u8 => v.to_i32() }, n, cin, h, wd_in, cout, cin_g, kh, kw, oh, ow, p_top, p_left, sh, sw, dh, dw, group, xzp, wzp.view_of())?
+                    },
+                    .I8 => {
+                        let wv = w.i8_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing i8 view" }
+                        conv_integer_accum(xv, wv, { v: i8 => v.to_i32() }, { v: i8 => v.to_i32() }, n, cin, h, wd_in, cout, cin_g, kh, kw, oh, ow, p_top, p_left, sh, sw, dh, dw, group, xzp, wzp.view_of())?
+                    },
+                    _ => fail bonnx_engine.Error.UnsupportedDType { dtype: w.dtype().to_onnx() },
+                }
+            },
+            _ => fail bonnx_engine.Error.UnsupportedDType { dtype: x.dtype().to_onnx() },
+        }
+    }
+    (acc, n, cout, oh, ow, is_1d)
+}
+
+pub fn conv_integer_tensor_packed_into(
+    x: bonnx_core.Tensor,
+    packed: bonnx_engine.PackedConvI8,
+    xzp: Option<view bonnx_core.Tensor>,
+    strides: Option<Vec<i64>>,
+    pads: Option<Vec<i64>>,
+    dilations: Option<Vec<i64>>,
+    group: u64,
+    auto_pad: str,
+    move out_buf: Vec<i32>,
+) -> bonnx_core.Tensor needs { bonnx_engine.Compute } fails { bonnx_engine.Error, bonnx_core.Error } {
+    let (acc, n, cout, oh, ow, is_1d) = conv_integer_buffer_packed(x, packed, xzp, strides, pads, dilations, group, auto_pad, move out_buf)?
+    let out_shape = if is_1d { bonnx_core.Shape.new([n, cout, ow]) } else { bonnx_core.Shape.new([n, cout, oh, ow]) }
+    bonnx_core.Tensor.i32(out_shape, acc)?
+}
+
+pub fn conv_integer_tensor_into(
+    x: bonnx_core.Tensor,
+    w: bonnx_core.Tensor,
+    xzp: Option<view bonnx_core.Tensor>,
+    wzp: Option<view bonnx_core.Tensor>,
+    strides: Option<Vec<i64>>,
+    pads: Option<Vec<i64>>,
+    dilations: Option<Vec<i64>>,
+    group: u64,
+    auto_pad: str,
+    move out_buf: Vec<i32>,
+) -> bonnx_core.Tensor needs { bonnx_engine.Compute } fails { bonnx_engine.Error, bonnx_core.Error } {
+    let (acc, n, cout, oh, ow, is_1d) = conv_integer_buffer(x, w, xzp, wzp, strides, pads, dilations, group, auto_pad, move out_buf)?
+    let out_shape = if is_1d { bonnx_core.Shape.new([n, cout, ow]) } else { bonnx_core.Shape.new([n, cout, oh, ow]) }
+    bonnx_core.Tensor.i32(out_shape, acc)?
+}
+
+pub fn conv_integer_tensor(
+    x: bonnx_core.Tensor,
+    w: bonnx_core.Tensor,
+    xzp: Option<view bonnx_core.Tensor>,
+    wzp: Option<view bonnx_core.Tensor>,
+    strides: Option<Vec<i64>>,
+    pads: Option<Vec<i64>>,
+    dilations: Option<Vec<i64>>,
+    group: u64,
+    auto_pad: str,
+) -> bonnx_core.Tensor needs { bonnx_engine.Compute } fails { bonnx_engine.Error, bonnx_core.Error } {
+    conv_integer_tensor_into(x, w, xzp, wzp, strides, pads, dilations, group, auto_pad, Vec.new<i32>())?
+}
+
+@inline
+priv fn scale_at_f32(scale: bonnx_core.Tensor, index: u64) -> f32 fails { bonnx_engine.Error, bonnx_core.Error } {
+    let v = scale.f32_view() ?? fail bonnx_engine.Error.UnsupportedDType { dtype: scale.dtype().to_onnx() }
+    if v.len() == 0u64 { fail bonnx_engine.Error.InvalidNode { what: "quantization scale is empty" } }
+    if v.len() == 1u64 { v[0] } else if index < v.len() { v[index] } else { fail bonnx_engine.Error.InvalidNode { what: "quantization scale index out of range" } }
+}
+
+priv fn qlinear_conv_finish(
+    move acc: Vec<i32>,
+    n: u64,
+    cout: u64,
+    oh: u64,
+    ow: u64,
+    is_1d: bool,
+    x_dtype: bonnx_core.DType,
+    x_scale: bonnx_core.Tensor,
+    w_scale: bonnx_core.Tensor,
+    y_scale: bonnx_core.Tensor,
+    yzp: Option<view bonnx_core.Tensor>,
+    bias: Option<view bonnx_core.Tensor>,
+) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    if bias is .Some(b) {
+        let bv = b.i32_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: b.dtype(), to: bonnx_core.DType.I32 }
+        if bv.len() != cout { fail bonnx_engine.Error.InvalidNode { what: "QLinearConv bias size mismatch" } }
+        for ni in 0..n {
+            for oc in 0..cout {
+                let off = (ni * cout + oc) * oh * ow
+                let bv_c = bv[oc]
+                for j in 0..oh * ow { acc[off + j] += bv_c }
+            }
+        }
+    }
+    let xs = scale_at_f32(x_scale, 0u64)?
+    let ys = scale_at_f32(y_scale, 0u64)?
+    let yz = bonnx_engine.zero_point_at(yzp, 0u64)?
+    let out_dtype = if yzp is .Some(z) { z.dtype() } else { x_dtype }
+    let out_shape = if is_1d { bonnx_core.Shape.new([n, cout, ow]) } else { bonnx_core.Shape.new([n, cout, oh, ow]) }
+    if out_dtype == bonnx_core.DType.U8 {
+        let spatial = oh * ow
+        let out: Vec<u8> = Vec.filled(acc.len(), 0u8)
+        let ov = out.view_of_mut()
+        let av = acc.view_of()
+        let yz_f = yz.to_f32()
+        let yz_v = std.simd.f32x8.splat(yz_f)
+        let magic = std.simd.f32x8.splat(12582912.0f32)
+        for ni in 0..n {
+            for oc in 0..cout {
+                let ws = scale_at_f32(w_scale, oc)?
+                let factor = xs * ws / ys
+                let fv = std.simd.f32x8.splat(factor)
+                let off = (ni * cout + oc) * spatial
+                let j: u64 = 0u64
+                while j + 8u64 <= spatial {
+                    let xf = std.simd.i32x8.to_f32(std.simd.i32x8.load_slice(av, off + j))
+                    let sc = std.simd.f32x8.clamp(std.simd.f32x8.fma(xf, fv, yz_v), 0.0f32, 255.0f32)
+                    let rd = std.simd.f32x8.sub(std.simd.f32x8.add(sc, magic), magic)
+                    let ia = std.simd.i32x8.to_array(std.simd.f32x8.to_i32(rd))
+                    ov[off + j] = ia[0].to_u8()
+                    ov[off + j + 1u64] = ia[1].to_u8()
+                    ov[off + j + 2u64] = ia[2].to_u8()
+                    ov[off + j + 3u64] = ia[3].to_u8()
+                    ov[off + j + 4u64] = ia[4].to_u8()
+                    ov[off + j + 5u64] = ia[5].to_u8()
+                    ov[off + j + 6u64] = ia[6].to_u8()
+                    ov[off + j + 7u64] = ia[7].to_u8()
+                    j += 8u64
+                }
+                while j < spatial {
+                    let q = std.f32.round_ties_even(av[off + j].to_f32() * factor + yz_f).to_i32()
+                    ov[off + j] = if q < 0i32 { 0u8 } else if q > 255i32 { 255u8 } else { q.to_u8() }
+                    j += 1u64
+                }
+            }
+        }
+        return bonnx_core.Tensor.u8(out_shape, out)?
+    }
+    if out_dtype == bonnx_core.DType.I8 {
+        let spatial = oh * ow
+        let out: Vec<i8> = Vec.filled(acc.len(), 0i8)
+        let ov = out.view_of_mut()
+        let av = acc.view_of()
+        let yz_f = yz.to_f32()
+        let yz_v = std.simd.f32x8.splat(yz_f)
+        let magic = std.simd.f32x8.splat(12582912.0f32)
+        for ni in 0..n {
+            for oc in 0..cout {
+                let ws = scale_at_f32(w_scale, oc)?
+                let factor = xs * ws / ys
+                let fv = std.simd.f32x8.splat(factor)
+                let off = (ni * cout + oc) * spatial
+                let j: u64 = 0u64
+                while j + 8u64 <= spatial {
+                    let xf = std.simd.i32x8.to_f32(std.simd.i32x8.load_slice(av, off + j))
+                    let sc = std.simd.f32x8.clamp(std.simd.f32x8.fma(xf, fv, yz_v), -128.0f32, 127.0f32)
+                    let rd = std.simd.f32x8.sub(std.simd.f32x8.add(sc, magic), magic)
+                    let ia = std.simd.i32x8.to_array(std.simd.f32x8.to_i32(rd))
+                    ov[off + j] = ia[0].to_i8()
+                    ov[off + j + 1u64] = ia[1].to_i8()
+                    ov[off + j + 2u64] = ia[2].to_i8()
+                    ov[off + j + 3u64] = ia[3].to_i8()
+                    ov[off + j + 4u64] = ia[4].to_i8()
+                    ov[off + j + 5u64] = ia[5].to_i8()
+                    ov[off + j + 6u64] = ia[6].to_i8()
+                    ov[off + j + 7u64] = ia[7].to_i8()
+                    j += 8u64
+                }
+                while j < spatial {
+                    let q = std.f32.round_ties_even(av[off + j].to_f32() * factor + yz_f).to_i32()
+                    ov[off + j] = if q < -128i32 { -128i8 } else if q > 127i32 { 127i8 } else { q.to_i8() }
+                    j += 1u64
+                }
+            }
+        }
+        return bonnx_core.Tensor.i8(out_shape, out)?
+    }
+    fail bonnx_engine.Error.UnsupportedDType { dtype: out_dtype.to_onnx() }
+}
+
+pub fn qlinear_conv_tensor_packed(
+    x: bonnx_core.Tensor,
+    x_scale: bonnx_core.Tensor,
+    xzp: Option<view bonnx_core.Tensor>,
+    packed: bonnx_engine.PackedConvI8,
+    w_scale: bonnx_core.Tensor,
+    y_scale: bonnx_core.Tensor,
+    yzp: Option<view bonnx_core.Tensor>,
+    bias: Option<view bonnx_core.Tensor>,
+    strides: Option<Vec<i64>>,
+    pads: Option<Vec<i64>>,
+    dilations: Option<Vec<i64>>,
+    group: u64,
+    auto_pad: str,
+) -> bonnx_core.Tensor needs { bonnx_engine.Compute } fails { bonnx_engine.Error, bonnx_core.Error } {
+    let (acc, n, cout, oh, ow, is_1d) = conv_integer_buffer_packed(x, packed, xzp, strides, pads, dilations, group, auto_pad, Vec.new<i32>())?
+    qlinear_conv_finish(move acc, n, cout, oh, ow, is_1d, x.dtype(), x_scale, w_scale, y_scale, yzp, bias)?
+}
+
+pub fn qlinear_conv_tensor(
+    x: bonnx_core.Tensor,
+    x_scale: bonnx_core.Tensor,
+    xzp: Option<view bonnx_core.Tensor>,
+    w: bonnx_core.Tensor,
+    w_scale: bonnx_core.Tensor,
+    wzp: Option<view bonnx_core.Tensor>,
+    y_scale: bonnx_core.Tensor,
+    yzp: Option<view bonnx_core.Tensor>,
+    bias: Option<view bonnx_core.Tensor>,
+    strides: Option<Vec<i64>>,
+    pads: Option<Vec<i64>>,
+    dilations: Option<Vec<i64>>,
+    group: u64,
+    auto_pad: str,
+) -> bonnx_core.Tensor needs { bonnx_engine.Compute } fails { bonnx_engine.Error, bonnx_core.Error } {
+    let (acc, n, cout, oh, ow, is_1d) = conv_integer_buffer(x, w, xzp, wzp, strides, pads, dilations, group, auto_pad, Vec.new<i32>())?
+    qlinear_conv_finish(move acc, n, cout, oh, ow, is_1d, x.dtype(), x_scale, w_scale, y_scale, yzp, bias)?
+}
+
+priv fn qlinear_matmul_accum<T1: std.Copy, T2: std.Copy>(
+    av: [T1],
+    bv: [T2],
+    to_a: T1 -> i32 from {},
+    to_b: T2 -> i32 from {},
+    dims: bonnx_engine.MatmulDims,
+    a_zp: i32,
+    b_zp: i32,
+) -> Vec<i32> {
+    let out: Vec<i32> = Vec.with_capacity(dims.batches * dims.m * dims.n)
+    let a_batch_shape = bonnx_core.Shape.new(dims.a_batch.clone())
+    let b_batch_shape = bonnx_core.Shape.new(dims.b_batch.clone())
+    let out_batch_shape = bonnx_core.Shape.new(dims.out_batch.clone())
+    let a_bstrides = a_batch_shape.strides()
+    let b_bstrides = b_batch_shape.strides()
+    let out_bstrides = out_batch_shape.strides()
+    for bi in 0..dims.batches {
+        let ai = bonnx_engine.broadcast_flat(bi, dims.out_batch.view_of(), out_bstrides, a_batch_shape, a_bstrides)
+        let bj = bonnx_engine.broadcast_flat(bi, dims.out_batch.view_of(), out_bstrides, b_batch_shape, b_bstrides)
+        let abase = ai * dims.m * dims.k
+        let bbase = bj * dims.k * dims.n
+        for r in 0..dims.m {
+            for c in 0..dims.n {
+                let acc = 0i32
+                for p in 0..dims.k {
+                    let x = to_a(av[abase + r * dims.k + p].clone()) - a_zp
+                    let y = to_b(bv[bbase + p * dims.n + c].clone()) - b_zp
+                    acc += x * y
+                }
+                out.push(acc)
+            }
+        }
+    }
+    out
+}
+
+pub fn qlinear_matmul_tensor(
+    a: bonnx_core.Tensor,
+    a_scale: bonnx_core.Tensor,
+    a_zp: Option<view bonnx_core.Tensor>,
+    b: bonnx_core.Tensor,
+    b_scale: bonnx_core.Tensor,
+    b_zp: Option<view bonnx_core.Tensor>,
+    y_scale: bonnx_core.Tensor,
+    y_zp: Option<view bonnx_core.Tensor>,
+) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    if a.rank() < 2u64 || b.rank() < 2u64 {
+        fail bonnx_engine.Error.UnsupportedLayout { what: "QLinearMatMul supports rank >= 2 operands" }
+    }
+    let dims = bonnx_engine.matmul_dims(a.shape, b.shape)?
+    let az = bonnx_engine.zero_point_at(a_zp, 0u64)?
+    let bz = bonnx_engine.zero_point_at(b_zp, 0u64)?
+    let acc: Vec<i32> = match a.dtype() {
+        .U8 => {
+            let av = a.u8_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing u8 view" }
+            match b.dtype() {
+                .U8 => {
+                    let bv = b.u8_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing u8 view" }
+                    qlinear_matmul_accum(av, bv, { v: u8 => v.to_i32() }, { v: u8 => v.to_i32() }, dims, az, bz)
+                },
+                .I8 => {
+                    let bv = b.i8_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing i8 view" }
+                    qlinear_matmul_accum(av, bv, { v: u8 => v.to_i32() }, { v: i8 => v.to_i32() }, dims, az, bz)
+                },
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: b.dtype().to_onnx() },
+            }
+        },
+        .I8 => {
+            let av = a.i8_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing i8 view" }
+            match b.dtype() {
+                .U8 => {
+                    let bv = b.u8_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing u8 view" }
+                    qlinear_matmul_accum(av, bv, { v: i8 => v.to_i32() }, { v: u8 => v.to_i32() }, dims, az, bz)
+                },
+                .I8 => {
+                    let bv = b.i8_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing i8 view" }
+                    qlinear_matmul_accum(av, bv, { v: i8 => v.to_i32() }, { v: i8 => v.to_i32() }, dims, az, bz)
+                },
+                _ => fail bonnx_engine.Error.UnsupportedDType { dtype: b.dtype().to_onnx() },
+            }
+        },
+        _ => fail bonnx_engine.Error.UnsupportedDType { dtype: a.dtype().to_onnx() },
+    }
+    let a_s = scale_at_f32(a_scale, 0u64)?
+    let b_s = scale_at_f32(b_scale, 0u64)?
+    let y_s = scale_at_f32(y_scale, 0u64)?
+    let factor = a_s * b_s / y_s
+    let out_dtype = if y_zp is .Some(t) { t.dtype() } else { a.dtype() }
+    let shape = dims.out_shape
+    if out_dtype == bonnx_core.DType.U8 {
+        let yz = bonnx_engine.zero_point_at(y_zp, 0u64)?
+        let out: Vec<u8> = Vec.with_capacity(acc.len())
+        for i in 0..acc.len() {
+            let q = std.f32.round_ties_even(acc[i].to_f32() * factor).to_i32() + yz
+            out.push(if q < 0i32 { 0u8 } else if q > 255i32 { 255u8 } else { q.to_u8() })
+        }
+        return bonnx_core.Tensor.u8(shape, out)?
+    }
+    if out_dtype == bonnx_core.DType.I8 {
+        let yz = bonnx_engine.zero_point_at(y_zp, 0u64)?
+        let out: Vec<i8> = Vec.with_capacity(acc.len())
+        for i in 0..acc.len() {
+            let q = std.f32.round_ties_even(acc[i].to_f32() * factor).to_i32() + yz
+            out.push(if q < -128i32 { -128i8 } else if q > 127i32 { 127i8 } else { q.to_i8() })
+        }
+        return bonnx_core.Tensor.i8(shape, out)?
+    }
+    fail bonnx_engine.Error.UnsupportedDType { dtype: out_dtype.to_onnx() }
+}

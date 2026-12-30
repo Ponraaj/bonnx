@@ -1,0 +1,49 @@
+---
+title: Cloudflare Workers
+description: Run zero-import bonnx_embed.wasm on Cloudflare Workers Free tier.
+---
+
+`examples/cf-worker` runs `bonnx_embed.wasm` on the Cloudflare Workers Free plan.
+
+## Runtime layout
+
+- **Wasm module:** `bonnx_embed.wasm` (`387.4 KiB` gzipped, `17` exports, `0` imports).
+- **Model loading order:** `MODEL_BUCKET` (R2) → `ASSETS` (Static Assets) → `edge-cache` (Cache API) → `MODEL_URL`.
+- **Single-flight open:** Concurrent cold requests share one promise so weights decode once per isolate.
+- **Startup time:** `4–6 ms`.
+
+## Example Worker
+
+```ts title="worker.ts"
+import wasmModule from "./bonnx_embed.wasm";
+import { Bonnx } from "@ponraaj/bonnx-sdk/wasm";
+import { loadFromHub, hfR2Cache } from "@ponraaj/bonnx-sdk/hub";
+
+export default {
+  async fetch(req: Request, env: Env): Promise<Response> {
+    const bx = await Bonnx.load(wasmModule);
+    const hf = await loadFromHub("Xenova/all-MiniLM-L6-v2", {
+      dtype: "q8",
+      cache: hfR2Cache(env.MODEL_BUCKET),
+    });
+    using emb = bx.embedder(
+      hf.isBundle ? hf.model : { model: hf.model, tokenizer: hf.tokenizer!, external: hf.external },
+    );
+    const vec = emb.embed(new URL(req.url).searchParams.get("q") ?? "hello");
+    return Response.json({ dim: vec.length, embedding: Array.from(vec) });
+  },
+};
+```
+
+## Measured live results
+
+| Endpoint | State | Latency | Memory |
+| --- | --- | --- | --- |
+| `GET /health` | Cold | `~80 ms` | `1.31 MB` |
+| `POST /v1/embed` (batch 3) | Cold (`cache=assets`) | `1.90 s` RTT | `86.63 MB` |
+| `POST /v1/embed` (single) | Warm (`cache=isolate`) | `55.8 ms` RTT | `86.63 MB` |
+| `POST /v1/search` | Cold (`cache=assets`) | `1.31 s` RTT | `86.63 MB` |
+
+<Callout type="warn">
+Large LLM and Whisper weights exceed the Cloudflare Workers Free-tier 128 MB isolate RAM limit. Run those models in native Bun, Python, desktop apps, or browsers.
+</Callout>

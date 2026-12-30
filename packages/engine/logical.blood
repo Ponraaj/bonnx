@@ -1,0 +1,215 @@
+namespace bonnx_engine
+
+@derive(Copy, Eq, Show)
+pub enum CompareOp { Equal, Less, LessOrEqual, Greater, GreaterOrEqual }
+
+@derive(Copy, Eq, Show)
+pub enum LogicalOp { And, Or, Xor }
+
+priv fn compare_f32_scalar(op: CompareOp, a: f32, b: f32) -> bool {
+    match op {
+        .Equal => a == b,
+        .Less => a < b,
+        .LessOrEqual => a <= b,
+        .Greater => a > b,
+        .GreaterOrEqual => a >= b,
+    }
+}
+
+pub fn compare_f32(a: bonnx_core.Tensor, b: bonnx_core.Tensor, op: CompareOp) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    let ad = a.f32_view() ?? fail Error.UnsupportedDType { dtype: a.dtype().to_onnx() }
+    let bd = b.f32_view() ?? fail Error.UnsupportedDType { dtype: b.dtype().to_onnx() }
+    let out_dims = broadcast_dims(a.shape, b.shape)?
+    let out_shape = bonnx_core.Shape.new(out_dims.clone())
+    let out_strides = out_shape.strides()
+    let astrides = a.shape.strides()
+    let bstrides = b.shape.strides()
+    let n = out_shape.numel() ?? 0u64
+    let out: Vec<bool> = Vec.with_capacity(n)
+    for i in 0..n {
+        let ai = broadcast_flat(i, out_dims, out_strides, a.shape, astrides)
+        let bi = broadcast_flat(i, out_dims, out_strides, b.shape, bstrides)
+        out.push(compare_f32_scalar(op, ad[ai], bd[bi]))
+    }
+    bonnx_core.Tensor.bool(out_shape, out)?
+}
+
+pub fn compare_i64(a: bonnx_core.Tensor, b: bonnx_core.Tensor, op: CompareOp) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    let ad = a.i64_view() ?? fail Error.UnsupportedDType { dtype: a.dtype().to_onnx() }
+    let bd = b.i64_view() ?? fail Error.UnsupportedDType { dtype: b.dtype().to_onnx() }
+    let out_dims = broadcast_dims(a.shape, b.shape)?
+    let out_shape = bonnx_core.Shape.new(out_dims.clone())
+    let out_strides = out_shape.strides()
+    let astrides = a.shape.strides()
+    let bstrides = b.shape.strides()
+    let n = out_shape.numel() ?? 0u64
+    let out: Vec<bool> = Vec.with_capacity(n)
+    for i in 0..n {
+        let ai = broadcast_flat(i, out_dims, out_strides, a.shape, astrides)
+        let bi = broadcast_flat(i, out_dims, out_strides, b.shape, bstrides)
+        let x = ad[ai]
+        let y = bd[bi]
+        let v = match op {
+            .Equal => x == y,
+            .Less => x < y,
+            .LessOrEqual => x <= y,
+            .Greater => x > y,
+            .GreaterOrEqual => x >= y,
+        }
+        out.push(v)
+    }
+    bonnx_core.Tensor.bool(out_shape, out)?
+}
+
+pub fn compare_i32(a: bonnx_core.Tensor, b: bonnx_core.Tensor, op: CompareOp) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    let ad = a.i32_view() ?? fail Error.UnsupportedDType { dtype: a.dtype().to_onnx() }
+    let bd = b.i32_view() ?? fail Error.UnsupportedDType { dtype: b.dtype().to_onnx() }
+    let out_dims = broadcast_dims(a.shape, b.shape)?
+    let out_shape = bonnx_core.Shape.new(out_dims.clone())
+    let out_strides = out_shape.strides()
+    let astrides = a.shape.strides()
+    let bstrides = b.shape.strides()
+    let n = out_shape.numel() ?? 0u64
+    let out: Vec<bool> = Vec.with_capacity(n)
+    for i in 0..n {
+        let ai = broadcast_flat(i, out_dims, out_strides, a.shape, astrides)
+        let bi = broadcast_flat(i, out_dims, out_strides, b.shape, bstrides)
+        let x = ad[ai]
+        let y = bd[bi]
+        let v = match op {
+            .Equal => x == y,
+            .Less => x < y,
+            .LessOrEqual => x <= y,
+            .Greater => x > y,
+            .GreaterOrEqual => x >= y,
+        }
+        out.push(v)
+    }
+    bonnx_core.Tensor.bool(out_shape, out)?
+}
+
+pub fn compare_bool(a: bonnx_core.Tensor, b: bonnx_core.Tensor, op: CompareOp) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    if !(op is .Equal) { fail Error.InvalidNode { what: "bool comparison supports Equal only" } }
+    let ad = a.bool_view() ?? fail Error.UnsupportedDType { dtype: a.dtype().to_onnx() }
+    let bd = b.bool_view() ?? fail Error.UnsupportedDType { dtype: b.dtype().to_onnx() }
+    let out_dims = broadcast_dims(a.shape, b.shape)?
+    let out_shape = bonnx_core.Shape.new(out_dims.clone())
+    let out_strides = out_shape.strides()
+    let astrides = a.shape.strides()
+    let bstrides = b.shape.strides()
+    let n = out_shape.numel() ?? 0u64
+    let out: Vec<bool> = Vec.with_capacity(n)
+    for i in 0..n {
+        let ai = broadcast_flat(i, out_dims, out_strides, a.shape, astrides)
+        let bi = broadcast_flat(i, out_dims, out_strides, b.shape, bstrides)
+        out.push(ad[ai] == bd[bi])
+    }
+    bonnx_core.Tensor.bool(out_shape, out)?
+}
+
+pub fn compare_tensor(a: bonnx_core.Tensor, b: bonnx_core.Tensor, op: CompareOp) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    if a.dtype() != b.dtype() { fail Error.UnsupportedCast { from: a.dtype(), to: b.dtype() } }
+    match a.dtype() {
+        .F32 => compare_f32(a, b, op)?,
+        .I64 => compare_i64(a, b, op)?,
+        .I32 => compare_i32(a, b, op)?,
+        .Bool => compare_bool(a, b, op)?,
+        _ => fail Error.UnsupportedDType { dtype: a.dtype().to_onnx() },
+    }
+}
+
+pub fn logical_binary(a: bonnx_core.Tensor, b: bonnx_core.Tensor, op: LogicalOp) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    let ad = a.bool_view() ?? fail Error.UnsupportedDType { dtype: a.dtype().to_onnx() }
+    let bd = b.bool_view() ?? fail Error.UnsupportedDType { dtype: b.dtype().to_onnx() }
+    let out_dims = broadcast_dims(a.shape, b.shape)?
+    let out_shape = bonnx_core.Shape.new(out_dims.clone())
+    let out_strides = out_shape.strides()
+    let astrides = a.shape.strides()
+    let bstrides = b.shape.strides()
+    let n = out_shape.numel() ?? 0u64
+    let out: Vec<bool> = Vec.with_capacity(n)
+    for i in 0..n {
+        let ai = broadcast_flat(i, out_dims, out_strides, a.shape, astrides)
+        let bi = broadcast_flat(i, out_dims, out_strides, b.shape, bstrides)
+        let v = match op {
+            .And => ad[ai] && bd[bi],
+            .Or => ad[ai] || bd[bi],
+            .Xor => ad[ai] != bd[bi],
+        }
+        out.push(v)
+    }
+    bonnx_core.Tensor.bool(out_shape, out)?
+}
+
+pub fn logical_not(a: bonnx_core.Tensor) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    let data = a.bool_view() ?? fail Error.UnsupportedDType { dtype: a.dtype().to_onnx() }
+    let out: Vec<bool> = Vec.with_capacity(data.len())
+    for v in data { out.push(!v) }
+    bonnx_core.Tensor.bool(a.shape.clone(), out)?
+}
+
+/// ONNX Where with three-way numpy broadcast.
+pub fn where_tensor(cond: bonnx_core.Tensor, x: bonnx_core.Tensor, y: bonnx_core.Tensor) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    if x.dtype() != y.dtype() { fail Error.UnsupportedCast { from: x.dtype(), to: y.dtype() } }
+    let cv = cond.bool_view() ?? fail Error.UnsupportedDType { dtype: cond.dtype().to_onnx() }
+    let cx = broadcast_dims(cond.shape, x.shape)?
+    let internal = bonnx_core.Shape.new(cx.clone())
+    let out_dims = broadcast_dims(internal, y.shape)?
+    let out_shape = bonnx_core.Shape.new(out_dims.clone())
+    let out_strides = out_shape.strides()
+    let cstrides = cond.shape.strides()
+    let xstrides = x.shape.strides()
+    let ystrides = y.shape.strides()
+    let n = out_shape.numel() ?? 0u64
+    match x.dtype() {
+        .F32 => {
+            let xv = x.f32_view() ?? fail Error.UnsupportedDType { dtype: x.dtype().to_onnx() }
+            let yv = y.f32_view() ?? fail Error.UnsupportedDType { dtype: y.dtype().to_onnx() }
+            let out: Vec<f32> = Vec.with_capacity(n)
+            for i in 0..n {
+                let ci = broadcast_flat(i, out_dims, out_strides, cond.shape, cstrides)
+                let xi = broadcast_flat(i, out_dims, out_strides, x.shape, xstrides)
+                let yi = broadcast_flat(i, out_dims, out_strides, y.shape, ystrides)
+                out.push(if cv[ci] { xv[xi] } else { yv[yi] })
+            }
+            bonnx_core.Tensor.f32(out_shape, out)?
+        },
+        .I64 => {
+            let xv = x.i64_view() ?? fail Error.UnsupportedDType { dtype: x.dtype().to_onnx() }
+            let yv = y.i64_view() ?? fail Error.UnsupportedDType { dtype: y.dtype().to_onnx() }
+            let out: Vec<i64> = Vec.with_capacity(n)
+            for i in 0..n {
+                let ci = broadcast_flat(i, out_dims, out_strides, cond.shape, cstrides)
+                let xi = broadcast_flat(i, out_dims, out_strides, x.shape, xstrides)
+                let yi = broadcast_flat(i, out_dims, out_strides, y.shape, ystrides)
+                out.push(if cv[ci] { xv[xi] } else { yv[yi] })
+            }
+            bonnx_core.Tensor.i64(out_shape, out)?
+        },
+        .I32 => {
+            let xv = x.i32_view() ?? fail Error.UnsupportedDType { dtype: x.dtype().to_onnx() }
+            let yv = y.i32_view() ?? fail Error.UnsupportedDType { dtype: y.dtype().to_onnx() }
+            let out: Vec<i32> = Vec.with_capacity(n)
+            for i in 0..n {
+                let ci = broadcast_flat(i, out_dims, out_strides, cond.shape, cstrides)
+                let xi = broadcast_flat(i, out_dims, out_strides, x.shape, xstrides)
+                let yi = broadcast_flat(i, out_dims, out_strides, y.shape, ystrides)
+                out.push(if cv[ci] { xv[xi] } else { yv[yi] })
+            }
+            bonnx_core.Tensor.i32(out_shape, out)?
+        },
+        .Bool => {
+            let xv = x.bool_view() ?? fail Error.UnsupportedDType { dtype: x.dtype().to_onnx() }
+            let yv = y.bool_view() ?? fail Error.UnsupportedDType { dtype: y.dtype().to_onnx() }
+            let out: Vec<bool> = Vec.with_capacity(n)
+            for i in 0..n {
+                let ci = broadcast_flat(i, out_dims, out_strides, cond.shape, cstrides)
+                let xi = broadcast_flat(i, out_dims, out_strides, x.shape, xstrides)
+                let yi = broadcast_flat(i, out_dims, out_strides, y.shape, ystrides)
+                out.push(if cv[ci] { xv[xi] } else { yv[yi] })
+            }
+            bonnx_core.Tensor.bool(out_shape, out)?
+        },
+        _ => fail Error.UnsupportedDType { dtype: x.dtype().to_onnx() },
+    }
+}

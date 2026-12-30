@@ -1,0 +1,12 @@
+{
+  "title": "C ABI (v0)",
+  "defaultOpen": true,
+  "pagesIndex": "index",
+  "pages": [
+    "sessions",
+    "metadata",
+    "embeddings",
+    "rerankers",
+    "wasm-exports"
+  ]
+}

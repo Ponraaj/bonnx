@@ -1,0 +1,290 @@
+namespace bonnx_runtime
+
+test "Pack and Unpack round-trip bit-packed digits" {
+    let x = bonnx_core.Tensor.u8(
+        bonnx_core.Shape.of_2(2u64, 4u64),
+        [1u8, 2, 3, 0, 3, 2, 1, 0],
+    )?
+    let packed = pack_tensor(x, Option.Some(2i64), Option.None, Option.None, -1i64, 2i64)?
+    assert packed.shape == bonnx_core.Shape.of_2(2u64, 1u64)
+    assert packed.u8_view() == Option.Some([57u8, 27u8])
+    let count = bonnx_core.Tensor.i64(bonnx_core.Shape.scalar(), [4i64])?
+    let unpacked = unpack_tensor(packed, (count.i64_view() ?? [])[0], Option.Some(2i64), Option.None, Option.None, -1i64)?
+    assert unpacked.shape == bonnx_core.Shape.of_2(2u64, 4u64)
+    assert unpacked.u8_view() == x.u8_view()
+}
+
+test "GroupedMatMul selects weights by group index" {
+    let input = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.of_2(2u64, 3u64),
+        [1.0f32, 2.0, -1.0, 3.0, 0.0, 4.0],
+    )?
+    let weights = bonnx_core.Tensor.f32(
+        bonnx_core.Shape.new([3u64, 2u64, 3u64]),
+        [
+            0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0,
+            6.0f32, 7.0, 8.0, 9.0, 10.0, 11.0,
+            12.0f32, 13.0, 14.0, 15.0, 16.0, 17.0,
+        ],
+    )?
+    let idx = bonnx_core.Tensor.i64(
+        bonnx_core.Shape.of_2(2u64, 2u64),
+        [2i64, 0, 1, 2],
+    )?
+    let y = grouped_matmul_tensor(input, weights, idx, Option.None, true)?
+    assert y.shape == bonnx_core.Shape.new([2u64, 2u64, 2u64])
+    assert y.f32_view() == Option.Some([24.0f32, 30.0, 0.0, 6.0, 50.0, 71.0, 92.0, 113.0])
+}
+
+test "ConvInteger and QLinearMatMul match ONNX reference values" {
+    let x = bonnx_core.Tensor.u8(
+        bonnx_core.Shape.new([1u64, 1u64, 2u64, 2u64]),
+        [1u8, 2, 3, 4],
+    )?
+    let w = bonnx_core.Tensor.u8(
+        bonnx_core.Shape.new([1u64, 1u64, 2u64, 2u64]),
+        [1u8, 1, 1, 1],
+    )?
+    provide { bonnx_engine.Compute.Cpu } {
+        let y = conv_integer_tensor(x, w, Option.None, Option.None, Option.None, Option.None, Option.None, 1u64, "NOTSET")?
+        assert y.i32_view() == Option.Some([10i32])
+        let xzp = bonnx_core.Tensor.u8(bonnx_core.Shape.scalar(), [2u8])?
+        let y2 = conv_integer_tensor(x, w, Option.Some(xzp), Option.None, Option.None, Option.None, Option.None, 1u64, "NOTSET")?
+        assert y2.i32_view() == Option.Some([2i32])
+    }
+
+    let a = bonnx_core.Tensor.u8(
+        bonnx_core.Shape.of_2(2u64, 4u64),
+        [208u8, 236, 0, 238, 3, 214, 255, 29],
+    )?
+    let b = bonnx_core.Tensor.u8(
+        bonnx_core.Shape.of_2(4u64, 3u64),
+        [152u8, 51, 244, 60, 26, 255, 0, 127, 246, 127, 254, 247],
+    )?
+    let as_ = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(1u64), [0.0066f32])?
+    let az = bonnx_core.Tensor.u8(bonnx_core.Shape.of_1(1u64), [113u8])?
+    let bs = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(1u64), [0.00705f32])?
+    let bz = bonnx_core.Tensor.u8(bonnx_core.Shape.of_1(1u64), [114u8])?
+    let ys = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(1u64), [0.0107f32])?
+    let yz = bonnx_core.Tensor.u8(bonnx_core.Shape.of_1(1u64), [118u8])?
+    let qy = qlinear_matmul_tensor(a, as_, Option.Some(az), b, bs, Option.Some(bz), ys, Option.Some(yz))?
+    assert qy.shape == bonnx_core.Shape.of_2(2u64, 3u64)
+    assert qy.u8_view() == Option.Some([168u8, 115, 255, 1, 66, 151])
+}
+
+test "QLinearConv matches ONNX ConvInteger reference output" {
+    let x = bonnx_core.Tensor.u8(
+        bonnx_core.Shape.new([1u64, 1u64, 7u64, 7u64]),
+        [
+            255u8, 174, 162, 25, 203, 168, 58,
+            15u8, 59, 237, 95, 129, 0, 64,
+            56u8, 242, 153, 221, 168, 12, 166,
+            232u8, 178, 186, 195, 237, 162, 237,
+            188u8, 39, 124, 77, 80, 102, 43,
+            127u8, 230, 21, 83, 41, 40, 134,
+            255u8, 154, 92, 141, 42, 148, 247,
+        ],
+    )?
+    let w = bonnx_core.Tensor.u8(
+        bonnx_core.Shape.new([1u64, 1u64, 1u64, 1u64]),
+        [0u8],
+    )?
+    let xs = bonnx_core.Tensor.f32(bonnx_core.Shape.scalar(), [0.00369204697f32])?
+    let xzp = bonnx_core.Tensor.u8(bonnx_core.Shape.scalar(), [132u8])?
+    let ws = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(1u64), [0.00172794575f32])?
+    let wzp = bonnx_core.Tensor.u8(bonnx_core.Shape.of_1(1u64), [255u8])?
+    let ys = bonnx_core.Tensor.f32(bonnx_core.Shape.scalar(), [0.00162681262f32])?
+    let yzp = bonnx_core.Tensor.u8(bonnx_core.Shape.scalar(), [123u8])?
+    let y = provide { bonnx_engine.Compute.Cpu } {
+        qlinear_conv_tensor(
+            x, xs, Option.Some(xzp), w, ws, Option.Some(wzp), ys, Option.Some(yzp), Option.None,
+            Option.None, Option.None, Option.None, 1u64, "NOTSET",
+        )?
+    }
+    assert y.shape == bonnx_core.Shape.new([1u64, 1u64, 7u64, 7u64])
+    let expected: [u8; 49] = [
+        0u8, 81, 93, 230, 52, 87, 197,
+        240u8, 196, 18, 160, 126, 255, 191,
+        199u8, 13, 102, 34, 87, 243, 89,
+        23u8, 77, 69, 60, 18, 93, 18,
+        67u8, 216, 131, 178, 175, 153, 212,
+        128u8, 25, 234, 172, 214, 215, 121,
+        0u8, 101, 163, 114, 213, 107, 8,
+    ]
+    let yv = y.u8_view() ?? []
+    for i in 0..49u64 { assert yv[i] == expected[i] }
+}
+
+test "conv_integer_tensor SIMD path matches scalar reference for k_flat >= 16" {
+    // 1x4x2x2 u8 x 2x4x2x2 i8 -> k_flat = 16, triggers conv_integer_accum_simd.
+    let xv: Vec<u8> = Vec.with_capacity(16u64)
+    for i in 0..16u64 { xv.push((100u64 + i * 3u64).to_u8()) }
+    let wv: Vec<i8> = Vec.with_capacity(32u64)
+    for i in 0..32u64 { wv.push((i.to_i32() - 16i32).to_i8()) }
+    let x = bonnx_core.Tensor.u8(bonnx_core.Shape.new([1u64, 4u64, 2u64, 2u64]), xv.clone())?
+    let w = bonnx_core.Tensor.i8(bonnx_core.Shape.new([2u64, 4u64, 2u64, 2u64]), wv.clone())?
+    let xzp = bonnx_core.Tensor.u8(bonnx_core.Shape.scalar(), [105u8])?
+    let wzp = bonnx_core.Tensor.i8(bonnx_core.Shape.of_1(2u64), [-2i8, 3i8])?
+    let y = provide { bonnx_engine.Compute.Cpu } {
+        conv_integer_tensor(x, w, Option.Some(xzp), Option.Some(wzp), Option.None, Option.None, Option.None, 1u64, "NOTSET")?
+    }
+    assert y.shape.dims() == [1u64, 2u64, 1u64, 1u64]
+    let e0: i32 = 0i32
+    let e1: i32 = 0i32
+    for p in 0..16u64 {
+        let xd = xv[p].to_i32() - 105i32
+        e0 += xd * (wv[p].to_i32() - (-2i32))
+        e1 += xd * (wv[16u64 + p].to_i32() - 3i32)
+    }
+    assert y.i32_view() == Option.Some([e0, e1])
+}
+
+test "Session prepacks ConvInteger and QLinearConv weights and matches reference" {
+    let xv: Vec<u8> = Vec.with_capacity(16u64)
+    for i in 0..16u64 { xv.push((100u64 + i * 3u64).to_u8()) }
+    let wv: Vec<i8> = Vec.with_capacity(32u64)
+    for i in 0..32u64 { wv.push((i.to_i32() - 16i32).to_i8()) }
+    let w_bytes: Vec<u8> = Vec.with_capacity(32u64)
+    for v in wv { w_bytes.push(v.to_u8()) }
+    let x = bonnx_core.Tensor.u8(bonnx_core.Shape.new([1u64, 4u64, 2u64, 2u64]), xv.clone())?
+    let w = bonnx_core.Tensor.i8(bonnx_core.Shape.new([2u64, 4u64, 2u64, 2u64]), wv)?
+    let xzp = bonnx_core.Tensor.u8(bonnx_core.Shape.scalar(), [105u8])?
+    let wzp = bonnx_core.Tensor.i8(bonnx_core.Shape.of_1(2u64), [-2i8, 3i8])?
+
+    let expected = provide { bonnx_engine.Compute.Cpu } {
+        conv_integer_tensor(x, w, Option.Some(xzp), Option.Some(wzp), Option.None, Option.None, Option.None, 1u64, "NOTSET")?
+    }
+    let ci_model = bonnx_model.Model {
+        ir_version: 9i64,
+        opsets: [bonnx_model.OpsetImport { domain: "", version: 17i64 }],
+        graph: bonnx_model.Graph {
+            name: "packed_conv_int",
+            nodes: [bonnx_model.Node { inputs: ["x", "w", "xzp", "wzp"], outputs: ["y"], op_type: "ConvInteger" }],
+            initializers: [
+                bonnx_model.Tensor { name: "w", dims: [2i64, 4i64, 2i64, 2i64], data_type: 3i32, raw_data: w_bytes.clone() },
+                bonnx_model.Tensor { name: "wzp", dims: [2i64], data_type: 3i32, raw_data: [0xfeu8, 0x03u8] },
+            ],
+            inputs: [
+                bonnx_model.ValueInfo { name: "x" },
+                bonnx_model.ValueInfo { name: "xzp" },
+            ],
+            outputs: [bonnx_model.ValueInfo { name: "y" }],
+        },
+    }
+    let ci_sess = Session.load(move ci_model)?
+    assert ci_sess.slot_plan.packed_conv_vec.len() == 1u64
+    assert ci_sess.slot_plan.node_packed_conv[0] == Option.Some(0u64)
+    assert ci_sess.slot_plan.init_store.len() == 0u64
+    let ci_in: Map<str, bonnx_core.Tensor> = Map.new<str, bonnx_core.Tensor>()
+    ci_in.insert("x", x.clone())
+    ci_in.insert("xzp", xzp.clone())
+    let ci_out = provide { bonnx_engine.Compute.Cpu } { Session.run(ci_sess, move ci_in)? }
+    assert ci_out.get_view_str("y") is .Some(yt) && yt.i32_view() == expected.i32_view()
+
+    let xs = bonnx_core.Tensor.f32(bonnx_core.Shape.scalar(), [0.05f32])?
+    let ws = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(2u64), [0.02f32, 0.03f32])?
+    let ys = bonnx_core.Tensor.f32(bonnx_core.Shape.scalar(), [0.04f32])?
+    let yzp = bonnx_core.Tensor.u8(bonnx_core.Shape.scalar(), [120u8])?
+    let q_expected = provide { bonnx_engine.Compute.Cpu } {
+        qlinear_conv_tensor(x, xs, Option.Some(xzp), w, ws, Option.Some(wzp), ys, Option.Some(yzp), Option.None, Option.None, Option.None, Option.None, 1u64, "NOTSET")?
+    }
+    let qc_model = bonnx_model.Model {
+        ir_version: 9i64,
+        opsets: [bonnx_model.OpsetImport { domain: "", version: 17i64 }],
+        graph: bonnx_model.Graph {
+            name: "packed_qlinear_conv",
+            nodes: [bonnx_model.Node { inputs: ["x", "xs", "xzp", "w", "ws", "wzp", "ys", "yzp"], outputs: ["y"], op_type: "QLinearConv" }],
+            initializers: [
+                bonnx_model.Tensor { name: "w", dims: [2i64, 4i64, 2i64, 2i64], data_type: 3i32, raw_data: w_bytes },
+                bonnx_model.Tensor { name: "wzp", dims: [2i64], data_type: 3i32, raw_data: [0xfeu8, 0x03u8] },
+            ],
+            inputs: [
+                bonnx_model.ValueInfo { name: "x" },
+                bonnx_model.ValueInfo { name: "xs" },
+                bonnx_model.ValueInfo { name: "xzp" },
+                bonnx_model.ValueInfo { name: "ws" },
+                bonnx_model.ValueInfo { name: "ys" },
+                bonnx_model.ValueInfo { name: "yzp" },
+            ],
+            outputs: [bonnx_model.ValueInfo { name: "y" }],
+        },
+    }
+    let qc_sess = Session.load(move qc_model)?
+    assert qc_sess.slot_plan.packed_conv_vec.len() == 1u64
+    assert qc_sess.slot_plan.node_packed_conv[0] == Option.Some(0u64)
+    assert qc_sess.slot_plan.init_store.len() == 0u64
+    let qc_in: Map<str, bonnx_core.Tensor> = Map.new<str, bonnx_core.Tensor>()
+    qc_in.insert("x", x)
+    qc_in.insert("xs", xs)
+    qc_in.insert("xzp", xzp)
+    qc_in.insert("ws", ws)
+    qc_in.insert("ys", ys)
+    qc_in.insert("yzp", yzp)
+    let qc_out = provide { bonnx_engine.Compute.Cpu } { Session.run(qc_sess, move qc_in)? }
+    assert qc_out.get_view_str("y") is .Some(qyt) && qyt.u8_view() == q_expected.u8_view()
+}
+
+test "ConvInteger usdot/sdot SIMD matches scalar reference for all 4 dtype combos with padding" {
+    // 1x6x1x3 (k_flat = 18 -> unaligned to 32) with pads=[0,1,0,1], non-zero xzp and per-channel wzp.
+    let xu_v: Vec<u8> = Vec.with_capacity(18u64)
+    let xi_v: Vec<i8> = Vec.with_capacity(18u64)
+    for i in 0..18u64 {
+        xu_v.push((120u64 + i * 5u64).to_u8())
+        xi_v.push((i.to_i32() * 7i32 - 60i32).to_i8())
+    }
+    let wu_v: Vec<u8> = Vec.with_capacity(108u64)
+    let wi_v: Vec<i8> = Vec.with_capacity(108u64)
+    for i in 0..108u64 {
+        wu_v.push((10u64 + (i * 11u64) % 240u64).to_u8())
+        wi_v.push((((i * 13u64) % 250u64).to_i32() - 125i32).to_i8())
+    }
+    let xu = bonnx_core.Tensor.u8(bonnx_core.Shape.new([1u64, 6u64, 1u64, 3u64]), xu_v.clone())?
+    let xi = bonnx_core.Tensor.i8(bonnx_core.Shape.new([1u64, 6u64, 1u64, 3u64]), xi_v.clone())?
+    let wu = bonnx_core.Tensor.u8(bonnx_core.Shape.new([6u64, 6u64, 1u64, 3u64]), wu_v.clone())?
+    let wi = bonnx_core.Tensor.i8(bonnx_core.Shape.new([6u64, 6u64, 1u64, 3u64]), wi_v.clone())?
+    let xzpu = bonnx_core.Tensor.u8(bonnx_core.Shape.scalar(), [130u8])?
+    let xzpi = bonnx_core.Tensor.i8(bonnx_core.Shape.scalar(), [-7i8])?
+    let wzpu = bonnx_core.Tensor.u8(bonnx_core.Shape.of_1(6u64), [128u8, 10u8, 200u8, 0u8, 255u8, 64u8])?
+    let wzpi = bonnx_core.Tensor.i8(bonnx_core.Shape.of_1(6u64), [0i8, -12i8, 5i8, 127i8, -128i8, 3i8])?
+    let wzpu_i: [i32] = [128i32, 10i32, 200i32, 0i32, 255i32, 64i32]
+    let wzpi_i: [i32] = [0i32, -12i32, 5i32, 127i32, -128i32, 3i32]
+    let pads: Vec<i64> = [0i64, 1i64, 0i64, 1i64]
+
+    let (y_ui, y_uu, y_ii, y_iu) = provide { bonnx_engine.Compute.Cpu } {
+        (
+            conv_integer_tensor(xu, wi, Option.Some(xzpu), Option.Some(wzpi), Option.None, Option.Some(pads.clone()), Option.None, 1u64, "NOTSET")?,
+            conv_integer_tensor(xu, wu, Option.Some(xzpu), Option.Some(wzpu), Option.None, Option.Some(pads.clone()), Option.None, 1u64, "NOTSET")?,
+            conv_integer_tensor(xi, wi, Option.Some(xzpi), Option.Some(wzpi), Option.None, Option.Some(pads.clone()), Option.None, 1u64, "NOTSET")?,
+            conv_integer_tensor(xi, wu, Option.Some(xzpi), Option.Some(wzpu), Option.None, Option.Some(pads), Option.None, 1u64, "NOTSET")?,
+        )
+    }
+    let y_uiv = y_ui.i32_view() ?? []
+    let y_uuv = y_uu.i32_view() ?? []
+    let y_iiv = y_ii.i32_view() ?? []
+    let y_iuv = y_iu.i32_view() ?? []
+    for oc in 0..6u64 {
+        for ox in 0..3u64 {
+            let e_ui: i32 = 0i32; let e_uu: i32 = 0i32
+            let e_ii: i32 = 0i32; let e_iu: i32 = 0i32
+            for ic in 0..6u64 {
+                for kx in 0..3u64 {
+                    let ix = ox.to_i64() + kx.to_i64() - 1i64
+                    if ix < 0i64 || ix >= 3i64 { continue }
+                    let xi_idx = ic * 3u64 + ix.to_u64()
+                    let wi_idx = (oc * 6u64 + ic) * 3u64 + kx
+                    let xuv = xu_v[xi_idx].to_i32() - 130i32
+                    let xiv = xi_v[xi_idx].to_i32() - (-7i32)
+                    let wuv = wu_v[wi_idx].to_i32() - wzpu_i[oc]
+                    let wiv = wi_v[wi_idx].to_i32() - wzpi_i[oc]
+                    e_ui += xuv * wiv; e_uu += xuv * wuv
+                    e_ii += xiv * wiv; e_iu += xiv * wuv
+                }
+            }
+            let idx = oc * 3u64 + ox
+            assert y_uiv[idx] == e_ui
+            assert y_uuv[idx] == e_uu
+            assert y_iiv[idx] == e_ii
+            assert y_iuv[idx] == e_iu
+        }
+    }
+}

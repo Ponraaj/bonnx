@@ -1,0 +1,19 @@
+{
+  "title": "Guides",
+  "description": "Concepts, CLI, bundles, and SDK guides",
+  "root": true,
+  "pagesIndex": "index",
+  "pages": [
+    "why-bonnx",
+    "cli",
+    "bundles",
+    "---SDKs & ABI---",
+    "sdks",
+    "cloudflare-workers",
+    "---Reference---",
+    "coverage",
+    "benchmarks",
+    "architecture",
+    "contributing"
+  ]
+}

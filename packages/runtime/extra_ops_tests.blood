@@ -1,0 +1,471 @@
+namespace bonnx_runtime
+
+test "quantize linear round-trips and range" {
+    let x = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(4u64), [-1.0f32, 0.0, 1.0, 2.0])?
+    let scale = bonnx_core.Tensor.f32(bonnx_core.Shape.scalar(), [2.0f32 / 255.0f32])?
+    let zp = bonnx_core.Tensor.u8(bonnx_core.Shape.scalar(), [127u8])?
+    let q = quantize_linear_f32(x, scale, Option.Some(zp.clone()), 1i64)?
+    assert q.u8_view() == Option.Some([0u8, 127u8, 254u8, 255u8])
+    let qs = quantize_linear_f32(x, scale, Option.None, 1i64)?
+    assert qs.u8_view() == Option.Some([0u8, 0u8, 127u8, 255u8])
+    let is = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(3u64), [-1.0f32, 0.0, 1.0])?
+    let isc = bonnx_core.Tensor.f32(bonnx_core.Shape.scalar(), [0.01f32])?
+    let izp = bonnx_core.Tensor.i8(bonnx_core.Shape.scalar(), [0i8])?
+    let iq = quantize_linear_f32(is, isc, Option.Some(izp.clone()), 1i64)?
+    let iqv = iq.i8_view() ?? []
+    assert iqv.len() == 3u64 && iqv[0] == -100i8 && iqv[1] == 0i8 && iqv[2] == 100i8
+    let dq = bonnx_engine.dequantize_linear_f32(iq, isc, Option.Some(izp), 1i64)?
+    let dqv = dq.f32_view() ?? []
+    assert std.f32.abs(dqv[0] + 1.0f32) < 0.02f32 && std.f32.abs(dqv[2] - 1.0f32) < 0.02f32
+
+    let r = range_tensor(
+        bonnx_core.Tensor.i64(bonnx_core.Shape.scalar(), [1i64])?,
+        bonnx_core.Tensor.i64(bonnx_core.Shape.scalar(), [10i64])?,
+        bonnx_core.Tensor.i64(bonnx_core.Shape.scalar(), [3i64])?,
+    )?
+    assert r.i64_view() == Option.Some([1i64, 4, 7])
+    let rf = range_tensor(
+        bonnx_core.Tensor.f32(bonnx_core.Shape.scalar(), [0.0f32])?,
+        bonnx_core.Tensor.f32(bonnx_core.Shape.scalar(), [1.0f32])?,
+        bonnx_core.Tensor.f32(bonnx_core.Shape.scalar(), [0.25f32])?,
+    )?
+    assert rf.f32_view() == Option.Some([0.0f32, 0.25, 0.5, 0.75])
+}
+
+test "one hot topk and gather elements" {
+    let idx = bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(3u64), [0i64, 2, -1])?
+    let depth = bonnx_core.Tensor.i64(bonnx_core.Shape.scalar(), [3i64])?
+    let vals = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(2u64), [0.0f32, 1.0])?
+    let oh = one_hot_tensor(idx, depth, vals, -1i64)?
+    assert oh.shape == bonnx_core.Shape.of_2(3u64, 3u64)
+    assert oh.f32_view() == Option.Some([1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0])
+
+    let data = bonnx_core.Tensor.f32(bonnx_core.Shape.of_2(2u64, 4u64), [1.0f32, 5.0, 3.0, 5.0, 9.0, 2.0, 8.0, 8.0])?
+    let (tk, ti) = topk_tensor(data, 2u64, 1i64, true)?
+    assert tk.f32_view() == Option.Some([5.0f32, 5.0, 9.0, 8.0])
+    assert ti.i64_view() == Option.Some([1i64, 3, 0, 2])
+    let (sk, si) = topk_tensor(data, 2u64, -1i64, false)?
+    assert sk.f32_view() == Option.Some([1.0f32, 3.0, 2.0, 8.0])
+    assert si.i64_view() == Option.Some([0i64, 2, 1, 2])
+
+    let ge_idx = bonnx_core.Tensor.i64(bonnx_core.Shape.of_2(2u64, 2u64), [1i64, 0, 2, -1])?
+    let ge = gather_elements_tensor(data, ge_idx, 1i64)?
+    assert ge.shape == bonnx_core.Shape.of_2(2u64, 2u64)
+    assert ge.f32_view() == Option.Some([5.0f32, 1.0, 8.0, 8.0])
+}
+
+test "ai.onnx.ml preprocessing ops" {
+    let x = bonnx_core.Tensor.f32(bonnx_core.Shape.of_2(2u64, 3u64), [-1.0f32, 0.5, 2.0, 1.0, -0.5, 3.0])?
+    assert binarizer_tensor(x, 0.5f32)?.f32_view() == Option.Some([0.0f32, 0.0, 1.0, 1.0, 0.0, 1.0])
+    let off = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(3u64), [1.0f32, 0.0, 2.0])?
+    let sc = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(3u64), [2.0f32, 1.0, 0.5])?
+    let scaled = scaler_tensor(x, [1.0f32, 0.0, 2.0], [2.0f32, 1.0, 0.5])?
+    assert scaled.f32_view() == Option.Some([-4.0f32, 0.5, 0.0, 0.0, -0.5, 0.5])
+    let _ = off
+    let _ = sc
+    let norm = normalizer_tensor(x, "L2")?
+    let nv = norm.f32_view() ?? []
+    assert std.f32.abs(nv[0] * nv[0] + nv[1] * nv[1] + nv[2] * nv[2] - 1.0f32) < 1e-5f32
+    let imp = imputer_tensor(x, [10.0f32, 20.0, 30.0], [], Option.Some(std.f32.NAN), Option.None)?
+    assert std.f32.abs((imp.f32_view() ?? [])[1] - 0.5f32) < 1e-6f32
+    let xnan = bonnx_core.Tensor.f32(bonnx_core.Shape.of_2(1u64, 2u64), [std.f32.NAN, 3.0])?
+    let imp2 = imputer_tensor(xnan, [7.0f32, 8.0], [], Option.None, Option.None)?
+    assert imp2.f32_view() == Option.Some([7.0f32, 3.0])
+    let f1 = bonnx_core.Tensor.f32(bonnx_core.Shape.of_2(2u64, 2u64), [1.0f32, 2.0, 3.0, 4.0])?
+    let f2 = bonnx_core.Tensor.f32(bonnx_core.Shape.of_2(2u64, 1u64), [5.0f32, 6.0])?
+    let fv = feature_vectorizer_tensor([f1, f2], [2i64, 2i64])?
+    assert fv.shape == bonnx_core.Shape.of_2(2u64, 4u64)
+    assert fv.f32_view() == Option.Some([1.0f32, 2.0, 5.0, 0.0, 3.0, 4.0, 6.0, 0.0])
+}
+
+test "ai.onnx.ml linear models one hot encoder and feature extractor" {
+    let x = bonnx_core.Tensor.f32(bonnx_core.Shape.of_2(2u64, 2u64), [1.0f32, 2.0, 3.0, 4.0])?
+    let reg = linear_regressor_tensor(x, [2.0f32, -1.0, 0.5, 3.0], [0.0f32, 1.0], 2u64, "NONE")?
+    assert reg.f32_view() == Option.Some([0.0f32, 7.5, 2.0, 14.5])
+    let (labels, scores) = linear_classifier_tensor(x, [2.0f32, -1.0, 0.5, 3.0], [0.0f32, 1.0], [10i64, 20], "NONE")?
+    assert labels.i64_view() == Option.Some([20i64, 20])
+    assert scores.f32_view() == Option.Some([0.0f32, 7.5, 2.0, 14.5])
+
+    let cats_in = bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(3u64), [10i64, 30, 99])?
+    let enc = one_hot_encoder_tensor(cats_in, [10i64, 20, 30], true)?
+    assert enc.shape == bonnx_core.Shape.of_2(3u64, 3u64)
+    assert enc.f32_view() == Option.Some([1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0])
+
+    let mat = bonnx_core.Tensor.f32(bonnx_core.Shape.of_2(2u64, 3u64), [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0])?
+    let idx = bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(2u64), [2i64, -1])?
+    let ext = array_feature_extractor_tensor(mat, idx)?
+    assert ext.shape == bonnx_core.Shape.of_2(2u64, 2u64)
+    assert ext.f32_view() == Option.Some([3.0f32, 3.0, 6.0, 6.0])
+    let vec1 = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(3u64), [7.0f32, 8.0, 9.0])?
+    let e1 = array_feature_extractor_tensor(vec1, bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(2u64), [0i64, 2])?)?
+    assert e1.shape == bonnx_core.Shape.of_2(1u64, 2u64)
+    assert e1.f32_view() == Option.Some([7.0f32, 9.0])
+}
+
+test "matmul rank-1 operands follow ONNX promotion rules" {
+    let v = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(3u64), [1.0f32, 2.0, 3.0])?
+    let m = bonnx_core.Tensor.f32(bonnx_core.Shape.of_2(3u64, 2u64), [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0])?
+    let dot = bonnx_engine.matmul_f32(v, v)?
+    assert dot.shape == bonnx_core.Shape.scalar()
+    assert dot.f32_view() == Option.Some([14.0f32])
+    let vec_mat = bonnx_engine.matmul_f32(v, m)?
+    assert vec_mat.shape == bonnx_core.Shape.of_1(2u64)
+    assert vec_mat.f32_view() == Option.Some([22.0f32, 28.0f32])
+    let mat_vec = bonnx_engine.matmul_f32(m, bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(2u64), [1.0f32, 2.0])?)?
+    assert mat_vec.shape == bonnx_core.Shape.of_1(3u64)
+    assert mat_vec.f32_view() == Option.Some([5.0f32, 11.0, 17.0])
+    let batched = bonnx_core.Tensor.f32(bonnx_core.Shape.of_3(2u64, 2u64, 3u64), [
+        1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0,
+    ])?
+    let out = bonnx_engine.matmul_f32(batched, v)?
+    assert out.shape == bonnx_core.Shape.of_2(2u64, 2u64)
+    assert out.f32_view() == Option.Some([14.0f32, 32.0, 50.0, 68.0])
+}
+
+priv fn branch_graph(out_name: str) -> bonnx_model.Graph {
+    bonnx_model.Graph {
+        name: "branch",
+        nodes: [bonnx_model.Node { op_type: "Add", inputs: ["x", "one"], outputs: [out_name.clone()] }],
+        outputs: [bonnx_model.ValueInfo {
+            name: out_name.clone(),
+            elem_type: Option.Some(1i32),
+            shape: bonnx_model.TensorShape { dims: [bonnx_model.Dim { value: Option.Some(2i64) }] },
+        }],
+    }
+}
+
+test "session evaluates If control flow branches" {
+    let model = bonnx_model.Model {
+        ir_version: 6i64,
+        graph: bonnx_model.Graph {
+            name: "if_graph",
+            initializers: [bonnx_model.Tensor {
+                name: "one", dims: [2i64], data_type: 1i32, float_data: [1.0f32, 1.0],
+            }],
+            nodes: [bonnx_model.Node {
+                op_type: "If",
+                inputs: ["cond"],
+                outputs: ["y"],
+                attributes: [
+                    bonnx_model.Attribute { name: "then_branch", attr_type: 5, graph: Option.Some(Box.new(branch_graph("then_y"))) },
+                    bonnx_model.Attribute { name: "else_branch", attr_type: 5, graph: Option.Some(Box.new(bonnx_model.Graph {
+                        name: "else",
+                        nodes: [bonnx_model.Node { op_type: "Add", inputs: ["x", "one"], outputs: ["tmp"] },
+                               bonnx_model.Node { op_type: "Add", inputs: ["tmp", "one"], outputs: ["else_y"] }],
+                        outputs: [bonnx_model.ValueInfo {
+                            name: "else_y",
+                            elem_type: Option.Some(1i32),
+                            shape: bonnx_model.TensorShape { dims: [bonnx_model.Dim { value: Option.Some(2i64) }] },
+                        }],
+                    })) },
+                ],
+            }],
+            inputs: [
+                bonnx_model.ValueInfo { name: "x", elem_type: Option.Some(1i32), shape: bonnx_model.TensorShape { dims: [
+                    bonnx_model.Dim { value: Option.Some(2i64) },
+                ] } },
+                bonnx_model.ValueInfo { name: "cond", elem_type: Option.Some(9i32), shape: bonnx_model.TensorShape {} },
+            ],
+            outputs: [bonnx_model.ValueInfo { name: "y", elem_type: Option.Some(1i32), shape: bonnx_model.TensorShape { dims: [
+                bonnx_model.Dim { value: Option.Some(2i64) },
+            ] } }],
+        },
+        opsets: [bonnx_model.OpsetImport { domain: "", version: 13i64 }],
+    }
+    let session = Session.load(model)?
+    let x = bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(2u64), [10.0f32, 20.0])?
+    let inputs_true: Map<str, bonnx_core.Tensor> = Map.new<str, bonnx_core.Tensor>()
+    inputs_true.insert("x", x.clone())
+    inputs_true.insert("cond", bonnx_core.Tensor.bool(bonnx_core.Shape.scalar(), [true])?)
+    let out_true = provide { bonnx_engine.Compute.Cpu } { session.run(inputs_true)? }
+    assert out_true.get_str("y")?.f32_view() == Option.Some([11.0f32, 21.0f32])
+    let inputs_false: Map<str, bonnx_core.Tensor> = Map.new<str, bonnx_core.Tensor>()
+    inputs_false.insert("x", x)
+    inputs_false.insert("cond", bonnx_core.Tensor.bool(bonnx_core.Shape.scalar(), [false])?)
+    let out_false = provide { bonnx_engine.Compute.Cpu } { session.run(inputs_false)? }
+    assert out_false.get_str("y")?.f32_view() == Option.Some([12.0f32, 22.0f32])
+}
+
+priv fn scalar_vi(name: str, elem_type: i32) -> bonnx_model.ValueInfo {
+    bonnx_model.ValueInfo {
+        name: name.clone(),
+        elem_type: Option.Some(elem_type),
+        shape: bonnx_model.TensorShape {},
+    }
+}
+
+test "session evaluates Loop control flow with carried state and scan outputs" {
+    let body = bonnx_model.Graph {
+        name: "loop_body",
+        nodes: [
+            bonnx_model.Node { op_type: "Identity", inputs: ["cond_in"], outputs: ["cond_out"] },
+            bonnx_model.Node { op_type: "Add", inputs: ["acc_in", "one"], outputs: ["acc_out"] },
+            bonnx_model.Node { op_type: "Identity", inputs: ["acc_out"], outputs: ["scan_out"] },
+        ],
+        inputs: [
+            scalar_vi("iter_num", 7i32),
+            scalar_vi("cond_in", 9i32),
+            scalar_vi("acc_in", 1i32),
+        ],
+        outputs: [
+            scalar_vi("cond_out", 9i32),
+            scalar_vi("acc_out", 1i32),
+            scalar_vi("scan_out", 1i32),
+        ],
+    }
+    let model = bonnx_model.Model {
+        ir_version: 6i64,
+        graph: bonnx_model.Graph {
+            name: "loop_graph",
+            initializers: [
+                bonnx_model.Tensor { name: "one", dims: [], data_type: 1i32, float_data: [1.0f32] },
+                bonnx_model.Tensor { name: "zero", dims: [], data_type: 1i32, float_data: [0.0f32] },
+                bonnx_model.Tensor { name: "three", dims: [], data_type: 7i32, int64_data: [3i64] },
+            ],
+            nodes: [bonnx_model.Node {
+                op_type: "Loop",
+                inputs: ["three", "cond", "zero"],
+                outputs: ["final_acc", "scans"],
+                attributes: [
+                    bonnx_model.Attribute { name: "body", attr_type: 5, graph: Option.Some(Box.new(body)) },
+                ],
+            }],
+            inputs: [scalar_vi("cond", 9i32)],
+            outputs: [
+                scalar_vi("final_acc", 1i32),
+                bonnx_model.ValueInfo {
+                    name: "scans",
+                    elem_type: Option.Some(1i32),
+                    shape: bonnx_model.TensorShape { dims: [bonnx_model.Dim { value: Option.Some(3i64) }] },
+                },
+            ],
+        },
+        opsets: [bonnx_model.OpsetImport { domain: "", version: 13i64 }],
+    }
+    let session = Session.load(model)?
+    let inputs: Map<str, bonnx_core.Tensor> = Map.new<str, bonnx_core.Tensor>()
+    inputs.insert("cond", bonnx_core.Tensor.bool(bonnx_core.Shape.scalar(), [true])?)
+    let outputs = provide { bonnx_engine.Compute.Cpu } { session.run(inputs)? }
+    assert outputs.get_str("final_acc")?.f32_view() == Option.Some([3.0f32])
+    assert outputs.get_str("scans")?.shape == bonnx_core.Shape.of_1(3u64)
+    assert outputs.get_str("scans")?.f32_view() == Option.Some([1.0f32, 2.0f32, 3.0f32])
+}
+
+test "session evaluates Scan with carried state and scan outputs" {
+    let body = bonnx_model.Graph {
+        name: "scan_body",
+        nodes: [
+            bonnx_model.Node { op_type: "Add", inputs: ["acc_in", "x_in"], outputs: ["acc_out"] },
+            bonnx_model.Node { op_type: "Identity", inputs: ["acc_out"], outputs: ["y_out"] },
+        ],
+        inputs: [
+            scalar_vi("acc_in", 1i32),
+            scalar_vi("x_in", 1i32),
+        ],
+        outputs: [
+            scalar_vi("acc_out", 1i32),
+            scalar_vi("y_out", 1i32),
+        ],
+    }
+    let model = bonnx_model.Model {
+        ir_version: 6i64,
+        graph: bonnx_model.Graph {
+            name: "scan_graph",
+            initializers: [
+                bonnx_model.Tensor { name: "zero", dims: [], data_type: 1i32, float_data: [0.0f32] },
+            ],
+            nodes: [bonnx_model.Node {
+                op_type: "Scan",
+                inputs: ["zero", "xs"],
+                outputs: ["final", "ys"],
+                attributes: [
+                    bonnx_model.Attribute { name: "body", attr_type: 5, graph: Option.Some(Box.new(body)) },
+                    bonnx_model.Attribute { name: "num_scan_inputs", attr_type: 2, i: Option.Some(1i64) },
+                ],
+            }],
+            inputs: [bonnx_model.ValueInfo {
+                name: "xs",
+                elem_type: Option.Some(1i32),
+                shape: bonnx_model.TensorShape { dims: [bonnx_model.Dim { value: Option.Some(3i64) }] },
+            }],
+            outputs: [
+                scalar_vi("final", 1i32),
+                bonnx_model.ValueInfo {
+                    name: "ys",
+                    elem_type: Option.Some(1i32),
+                    shape: bonnx_model.TensorShape { dims: [bonnx_model.Dim { value: Option.Some(3i64) }] },
+                },
+            ],
+        },
+        opsets: [bonnx_model.OpsetImport { domain: "", version: 13i64 }],
+    }
+    let session = Session.load(model)?
+    let inputs: Map<str, bonnx_core.Tensor> = Map.new<str, bonnx_core.Tensor>()
+    inputs.insert("xs", bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(3u64), [1.0f32, 2.0f32, 3.0f32])?)
+    let outputs = provide { bonnx_engine.Compute.Cpu } { session.run(inputs)? }
+    assert outputs.get_str("final")?.f32_view() == Option.Some([6.0f32])
+    assert outputs.get_str("ys")?.f32_view() == Option.Some([1.0f32, 3.0f32, 6.0f32])
+}
+
+priv fn scale_f32_function() -> bonnx_model.Function {
+    bonnx_model.Function {
+        name: "Scale",
+        domain: "custom",
+        inputs: ["x"],
+        outputs: ["y"],
+        attributes: ["factor"],
+        attribute_protos: [
+            bonnx_model.Attribute {
+                name: "factor",
+                attr_type: 4,
+                tensor: Option.Some(bonnx_model.Tensor { dims: [], data_type: 1i32, float_data: [2.0f32] }),
+            },
+        ],
+        nodes: [
+            bonnx_model.Node {
+                op_type: "Constant",
+                outputs: ["factor_val"],
+                attributes: [
+                    bonnx_model.Attribute { name: "value", attr_type: 4, ref_attr_name: "factor" },
+                ],
+            },
+            bonnx_model.Node { op_type: "Mul", inputs: ["x", "factor_val"], outputs: ["y"] },
+        ],
+        opsets: [bonnx_model.OpsetImport { domain: "", version: 13i64 }],
+    }
+}
+
+test "session inlines local FunctionProto calls with defaults, overrides and unique names" {
+    let vector_vi = bonnx_model.ValueInfo {
+        name: "x",
+        elem_type: Option.Some(1i32),
+        shape: bonnx_model.TensorShape { dims: [bonnx_model.Dim { value: Option.Some(2i64) }] },
+    }
+    let out_vi = bonnx_model.ValueInfo {
+        name: "y",
+        elem_type: Option.Some(1i32),
+        shape: bonnx_model.TensorShape { dims: [bonnx_model.Dim { value: Option.Some(2i64) }] },
+    }
+    let model = bonnx_model.Model {
+        ir_version: 8i64,
+        graph: bonnx_model.Graph {
+            name: "functions",
+            initializers: [
+                bonnx_model.Tensor {
+                    name: "factor_val",
+                    dims: [],
+                    data_type: 1i32,
+                    float_data: [99.0f32],
+                },
+            ],
+            nodes: [
+                bonnx_model.Node {
+                    op_type: "Scale",
+                    domain: "custom",
+                    inputs: ["x"],
+                    outputs: ["y_default"],
+                },
+                bonnx_model.Node {
+                    op_type: "Scale",
+                    domain: "custom",
+                    inputs: ["x"],
+                    outputs: ["y_custom"],
+                    attributes: [
+                        bonnx_model.Attribute {
+                            name: "factor",
+                            attr_type: 4,
+                            tensor: Option.Some(bonnx_model.Tensor {
+                                dims: [],
+                                data_type: 1i32,
+                                float_data: [3.0f32],
+                            }),
+                        },
+                    ],
+                },
+                bonnx_model.Node { op_type: "Add", inputs: ["y_default", "y_custom"], outputs: ["sum"] },
+                bonnx_model.Node { op_type: "Add", inputs: ["sum", "factor_val"], outputs: ["final"] },
+            ],
+            inputs: [vector_vi],
+            outputs: [
+                bonnx_model.ValueInfo { name: "y_default", ..out_vi.clone() },
+                bonnx_model.ValueInfo { name: "y_custom", ..out_vi.clone() },
+                bonnx_model.ValueInfo { name: "sum", ..out_vi.clone() },
+                bonnx_model.ValueInfo { name: "final", ..out_vi },
+            ],
+        },
+        opsets: [bonnx_model.OpsetImport { domain: "", version: 13i64 }],
+        functions: [scale_f32_function()],
+    }
+    let session = Session.load(model)?
+    let inputs: Map<str, bonnx_core.Tensor> = Map.new<str, bonnx_core.Tensor>()
+    inputs.insert("x", bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(2u64), [1.0f32, -2.0f32])?)
+    let outputs = provide { bonnx_engine.Compute.Cpu } { session.run(inputs)? }
+    assert outputs.get_str("y_default")?.f32_view() == Option.Some([2.0f32, -4.0f32])
+    assert outputs.get_str("y_custom")?.f32_view() == Option.Some([3.0f32, -6.0f32])
+    assert outputs.get_str("sum")?.f32_view() == Option.Some([5.0f32, -10.0f32])
+    assert outputs.get_str("final")?.f32_view() == Option.Some([104.0f32, 89.0f32])
+}
+
+test "session inlines local functions inside control-flow subgraphs and passthrough outputs" {
+    let pass_fn = bonnx_model.Function {
+        name: "Pass",
+        domain: "custom",
+        inputs: ["v"],
+        outputs: ["v"],
+        opsets: [bonnx_model.OpsetImport { domain: "", version: 13i64 }],
+    }
+    let bounds = bonnx_model.TensorShape { dims: [bonnx_model.Dim { value: Option.Some(2i64) }] }
+    let then_branch = bonnx_model.Graph {
+        name: "then",
+        nodes: [bonnx_model.Node {
+            op_type: "Pass",
+            domain: "custom",
+            inputs: ["x"],
+            outputs: ["z"],
+        }],
+        outputs: [bonnx_model.ValueInfo { name: "z", elem_type: Option.Some(1i32), shape: bounds.clone() }],
+    }
+    let else_branch = bonnx_model.Graph {
+        name: "else",
+        nodes: [bonnx_model.Node {
+            op_type: "Scale",
+            domain: "custom",
+            inputs: ["x"],
+            outputs: ["z"],
+        }],
+        outputs: [bonnx_model.ValueInfo { name: "z", elem_type: Option.Some(1i32), shape: bounds.clone() }],
+    }
+    let model = bonnx_model.Model {
+        ir_version: 8i64,
+        graph: bonnx_model.Graph {
+            name: "nested_functions",
+            nodes: [bonnx_model.Node {
+                op_type: "If",
+                inputs: ["cond"],
+                outputs: ["z"],
+                attributes: [
+                    bonnx_model.Attribute { name: "then_branch", attr_type: 5, graph: Option.Some(Box.new(then_branch)) },
+                    bonnx_model.Attribute { name: "else_branch", attr_type: 5, graph: Option.Some(Box.new(else_branch)) },
+                ],
+            }],
+            inputs: [
+                bonnx_model.ValueInfo { name: "x", elem_type: Option.Some(1i32), shape: bounds.clone() },
+                bonnx_model.ValueInfo { name: "cond", elem_type: Option.Some(9i32), shape: bonnx_model.TensorShape {} },
+            ],
+            outputs: [bonnx_model.ValueInfo { name: "z", elem_type: Option.Some(1i32), shape: bounds }],
+        },
+        opsets: [bonnx_model.OpsetImport { domain: "", version: 13i64 }],
+        functions: [pass_fn, scale_f32_function()],
+    }
+    let session = Session.load(model)?
+    let inputs_true: Map<str, bonnx_core.Tensor> = Map.new<str, bonnx_core.Tensor>()
+    inputs_true.insert("x", bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(2u64), [1.0f32, -2.0f32])?)
+    inputs_true.insert("cond", bonnx_core.Tensor.bool(bonnx_core.Shape.scalar(), [true])?)
+    let out_true = provide { bonnx_engine.Compute.Cpu } { session.run(inputs_true)? }
+    assert out_true.get_str("z")?.f32_view() == Option.Some([1.0f32, -2.0f32])
+    let inputs_false: Map<str, bonnx_core.Tensor> = Map.new<str, bonnx_core.Tensor>()
+    inputs_false.insert("x", bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(2u64), [1.0f32, -2.0f32])?)
+    inputs_false.insert("cond", bonnx_core.Tensor.bool(bonnx_core.Shape.scalar(), [false])?)
+    let out_false = provide { bonnx_engine.Compute.Cpu } { session.run(inputs_false)? }
+    assert out_false.get_str("z")?.f32_view() == Option.Some([2.0f32, -4.0f32])
+}

@@ -1,0 +1,88 @@
+---
+title: "Pack (@ponraaj/bonnx-sdk/pack)"
+description: "Build-time bonnx-pack Wasm optimizer powered by in-process wasmshake@0.10.4."
+---
+
+<Callout type="info">
+`@ponraaj/bonnx-sdk/pack` · `@ponraaj/bonnx-sdk` **v0.1.0**
+</Callout>
+
+## Interfaces
+
+### `PackModelSpec` [#iface-packmodelspec]
+
+Single model entry accepted by packBonnx.
+
+<auto-type-table path="../../../../../../../sdk/ts/pack.ts" name="PackModelSpec" />
+
+### `PackOptions` [#iface-packoptions]
+
+Options for packBonnx and bonnxPlugin.
+
+<auto-type-table path="../../../../../../../sdk/ts/pack.ts" name="PackOptions" />
+
+### `PackManifest` [#iface-packmanifest]
+
+Machine-readable manifest written to `\<outDir\>/manifest.json`.
+
+<auto-type-table path="../../../../../../../sdk/ts/pack.ts" name="PackManifest" />
+
+### `PackResult` [#iface-packresult]
+
+Return value of packBonnx.
+
+<auto-type-table path="../../../../../../../sdk/ts/pack.ts" name="PackResult" />
+
+## Functions
+
+### `packBonnx` [#fn-packbonnx]
+
+<ApiFunction name="packBonnx" badge="func">
+
+```ts
+export function packBonnx(options: PackOptions): Promise<PackResult>;
+```
+
+Deterministically optimize `bonnx.wasm` into a single self-contained module tailored to the provided model(s) — zero Blood compiler required.
+
+<div>
+<ApiParam name="options" type={"PackOptions"} />
+</div>
+
+<ApiReturn type={"Promise<PackResult>"} />
+</ApiFunction>
+
+### `bonnxPlugin` [#fn-bonnxplugin]
+
+<ApiFunction name="bonnxPlugin" badge="func">
+
+```ts
+export function bonnxPlugin(options: PackOptions): { name: string; buildStart: () => Promise<void>; };
+```
+
+Minimal bundler plugin compatible with Vite, Rollup, and esbuild build hooks.
+
+<div>
+<ApiParam name="options" type={"PackOptions"} />
+</div>
+
+<ApiReturn type={"{ name: string; buildStart: () => Promise<void>; }"} />
+</ApiFunction>
+
+## Type aliases
+
+### `PackMode` [#type-packmode]
+
+Optimization aggressiveness mode for single-file Wasm output.
+
+```ts
+export type PackMode = "safe" | "aggressive";
+```
+
+### `PackModelKind` [#type-packmodelkind]
+
+Explicit model task override; defaults to `"auto"`.
+
+```ts
+export type PackModelKind = "auto" | "embed" | "rerank" | "generic";
+```

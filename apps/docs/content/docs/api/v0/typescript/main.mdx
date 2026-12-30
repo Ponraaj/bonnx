@@ -1,0 +1,247 @@
+---
+title: "Core (@ponraaj/bonnx-sdk)"
+description: "Unified SDK that selects native bun:ffi on Bun or WebAssembly elsewhere."
+---
+
+<Callout type="info">
+`@ponraaj/bonnx-sdk` · `@ponraaj/bonnx-sdk` **v0.1.0**
+</Callout>
+
+## Classes
+
+### `Embedder` [#cls-embedder]
+
+Reusable embedding session over either native (`bun:ffi`) or zero-import Wasm. Call close (or use `using`) to release the underlying `std.hot` handle.
+
+<auto-type-table path="../../../../../../../sdk/ts/bonnx.ts" name="Embedder" />
+
+### `Reranker` [#cls-reranker]
+
+Reusable cross-encoder reranker over either native (`bun:ffi`) or zero-import Wasm. Call close (or use `using`) to release the underlying `std.hot` handle.
+
+<auto-type-table path="../../../../../../../sdk/ts/bonnx.ts" name="Reranker" />
+
+### `Session` [#cls-session]
+
+Generic session capable of running ANY supported ONNX model (vision, audio, generative, tabular/ML, embedders, rerankers) on native Bun or Wasm.
+
+<auto-type-table path="../../../../../../../sdk/ts/bonnx.ts" name="Session" />
+
+## Interfaces
+
+### `BonnxOptions` [#iface-bonnxoptions]
+
+Shared backend-selection options for helpers and sessions.
+
+<auto-type-table path="../../../../../../../sdk/ts/bonnx.ts" name="BonnxOptions" />
+
+### `OpenOptions` [#iface-openoptions]
+
+Options for Embedder.open and Reranker.open.
+
+<auto-type-table path="../../../../../../../sdk/ts/bonnx.ts" name="OpenOptions" />
+
+### `BonnxClient` [#iface-bonnxclient]
+
+Reusable client bound to default backend and session options.
+
+<auto-type-table path="../../../../../../../sdk/ts/bonnx.ts" name="BonnxClient" />
+
+## Functions
+
+### `version` [#fn-version]
+
+<ApiFunction name="version" badge="func">
+
+```ts
+export function version(opts?: BonnxOptions | undefined): Promise<number>;
+```
+
+Return packed ABI version (`(major \<\< 16) | (minor \<\< 8) | patch`).
+
+<div>
+<ApiParam name="opts" type={"BonnxOptions | undefined"} />
+</div>
+
+<ApiReturn type={"Promise<number>"} />
+</ApiFunction>
+
+### `opCount` [#fn-opcount]
+
+<ApiFunction name="opCount" badge="func">
+
+```ts
+export function opCount(opts?: BonnxOptions | undefined): Promise<number>;
+```
+
+Return the total number of implemented ONNX v1.24 operator schemas.
+
+<div>
+<ApiParam name="opts" type={"BonnxOptions | undefined"} />
+</div>
+
+<ApiReturn type={"Promise<number>"} />
+</ApiFunction>
+
+### `inspect` [#fn-inspect]
+
+<ApiFunction name="inspect" badge="func">
+
+```ts
+export function inspect(
+  model: Uint8Array,
+  opts?: BonnxOptions | undefined,
+): Promise<ModelInspectInfo>;
+```
+
+Decode an in-memory ONNX model (plain, `.gz`, or `.zst`) and return its metadata summary.
+
+<div>
+<ApiParam name="model" type={"Uint8Array"} />
+<ApiParam name="opts" type={"BonnxOptions | undefined"} />
+</div>
+
+<ApiReturn type={"Promise<ModelInspectInfo>"} />
+</ApiFunction>
+
+### `check` [#fn-check]
+
+<ApiFunction name="check" badge="func">
+
+```ts
+export function check(
+  model: Uint8Array,
+  opts?: BonnxOptions | undefined,
+): Promise<ModelCheckResult>;
+```
+
+Validate an in-memory ONNX model or `.bonnx` bundle against IR/opset compatibility, graph I/O, initializer data integrity, control-flow subgraphs, operator coverage, and bundle snapshot/tokenizer integrity.
+
+<div>
+<ApiParam name="model" type={"Uint8Array"} />
+<ApiParam name="opts" type={"BonnxOptions | undefined"} />
+</div>
+
+<ApiReturn type={"Promise<ModelCheckResult>"} />
+</ApiFunction>
+
+### `meta` [#fn-meta]
+
+<ApiFunction name="meta" badge="func">
+
+```ts
+export function meta(
+  bundle: Uint8Array,
+  opts?: BonnxOptions | undefined,
+): Promise<BundleMeta>;
+```
+
+Read the uncompressed metadata JSON section (`kind = 1`) from a `.bonnx` bundle in O(1).
+
+<div>
+<ApiParam name="bundle" type={"Uint8Array"} />
+<ApiParam name="opts" type={"BonnxOptions | undefined"} />
+</div>
+
+<ApiReturn type={"Promise<BundleMeta>"} />
+</ApiFunction>
+
+### `tokenize` [#fn-tokenize]
+
+<ApiFunction name="tokenize" badge="func">
+
+```ts
+export function tokenize(
+  tokenizer: Uint8Array,
+  text: string,
+  opts?: OpenOptions | undefined,
+): Promise<number[]>;
+```
+
+Tokenize UTF-8 `text` using a HuggingFace `tokenizer.json` payload.
+
+<div>
+<ApiParam name="tokenizer" type={"Uint8Array"} />
+<ApiParam name="text" type={"string"} />
+<ApiParam name="opts" type={"OpenOptions | undefined"} />
+</div>
+
+<ApiReturn type={"Promise<number[]>"} />
+</ApiFunction>
+
+### `decode` [#fn-decode]
+
+<ApiFunction name="decode" badge="func">
+
+```ts
+export function decode(
+  tokenizer: Uint8Array,
+  ids: BigInt64Array<ArrayBufferLike> | readonly number[],
+  opts?: (BonnxOptions & ...) | undefined,
+): Promise<...>;
+```
+
+Decode integer token IDs back to UTF-8 text using a HuggingFace `tokenizer.json` (supports WordPiece, byte-level BPE, and Unigram tokenizers).
+
+<div>
+<ApiParam name="tokenizer" type={"Uint8Array"} />
+<ApiParam name="ids" type={"BigInt64Array<ArrayBufferLike> | readonly number[]"} />
+<ApiParam name="opts" type={"(BonnxOptions & ...) | undefined"} />
+</div>
+
+<ApiReturn type={"Promise<...>"} />
+</ApiFunction>
+
+### `topK` [#fn-topk]
+
+<ApiFunction name="topK" badge="func">
+
+```ts
+export function topK(
+  query: Float32Array<ArrayBufferLike>,
+  corpus: Float32Array<ArrayBufferLike>,
+  dim: number,
+  k: number,
+  opts?: BonnxOptions | undefined,
+): Promise<...>;
+```
+
+Rank rows of a flat row-major `corpus` (`[nDocs * dim]`) by SIMD cosine similarity.
+
+<div>
+<ApiParam name="query" type={"Float32Array<ArrayBufferLike>"} />
+<ApiParam name="corpus" type={"Float32Array<ArrayBufferLike>"} />
+<ApiParam name="dim" type={"number"} />
+<ApiParam name="k" type={"number"} />
+<ApiParam name="opts" type={"BonnxOptions | undefined"} />
+</div>
+
+<ApiReturn type={"Promise<...>"} />
+</ApiFunction>
+
+### `createBonnx` [#fn-createbonnx]
+
+<ApiFunction name="createBonnx" badge="func">
+
+```ts
+export function createBonnx(defaults?: BonnxOptions & SessionOptions): BonnxClient;
+```
+
+Create a lightweight client with default backend and session options so callers do not repeat `\{ backend, libraryPath, wasm, executionMode \}` on every call.
+
+<div>
+<ApiParam name="defaults" type={"BonnxOptions & SessionOptions"} />
+</div>
+
+<ApiReturn type={"BonnxClient"} />
+</ApiFunction>
+
+## Type aliases
+
+### `Backend` [#type-backend]
+
+Execution backend selected for an operation or session.
+
+```ts
+export type Backend = "native" | "wasm";
+```

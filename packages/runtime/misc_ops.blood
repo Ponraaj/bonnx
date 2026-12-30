@@ -1,0 +1,1080 @@
+namespace bonnx_runtime
+
+// ---------------------------------------------------------------------------
+// BitCast
+// ---------------------------------------------------------------------------
+
+pub fn bitcast_tensor(x: bonnx_core.Tensor, to: bonnx_core.DType) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    let shape = x.shape.clone();
+    let from = x.dtype()
+    if from == to {
+        return match x.storage {
+            .F32 { data } => bonnx_core.Tensor.f32(shape, data.view_of().to_vec())?,
+            .F64 { data } => bonnx_core.Tensor.f64(shape, data.view_of().to_vec())?,
+            .F16 { data } => bonnx_core.Tensor.f16(shape, data.view_of().to_vec())?,
+            .BF16 { data } => bonnx_core.Tensor.bf16(shape, data.view_of().to_vec())?,
+            .F8E4M3FN { data } => bonnx_core.Tensor.f8e4m3fn(shape, data.view_of().to_vec())?,
+            .F8E4M3FNUZ { data } => bonnx_core.Tensor.f8e4m3fnuz(shape, data.view_of().to_vec())?,
+            .F8E5M2 { data } => bonnx_core.Tensor.f8e5m2(shape, data.view_of().to_vec())?,
+            .F8E5M2FNUZ { data } => bonnx_core.Tensor.f8e5m2fnuz(shape, data.view_of().to_vec())?,
+            .F8E8M0 { data } => bonnx_core.Tensor.f8e8m0(shape, data.view_of().to_vec())?,
+            .F6E2M3 { data } => bonnx_core.Tensor.f6e2m3(shape, data.view_of().to_vec())?,
+            .F6E3M2 { data } => bonnx_core.Tensor.f6e3m2(shape, data.view_of().to_vec())?,
+            .F4E2M1 { data } => bonnx_core.Tensor.f4e2m1(shape, data.view_of().to_vec())?,
+            .Complex64 { data } => bonnx_core.Tensor.complex64(shape, data.view_of().to_vec())?,
+            .Complex128 { data } => bonnx_core.Tensor.complex128(shape, data.view_of().to_vec())?,
+            .String { data } => bonnx_core.Tensor.string(shape, data.clone())?,
+            .I64 { data } => bonnx_core.Tensor.i64(shape, data.view_of().to_vec())?,
+            .I32 { data } => bonnx_core.Tensor.i32(shape, data.view_of().to_vec())?,
+            .I16 { data } => bonnx_core.Tensor.i16(shape, data.view_of().to_vec())?,
+            .U64 { data } => bonnx_core.Tensor.u64(shape, data.view_of().to_vec())?,
+            .U32 { data } => bonnx_core.Tensor.u32(shape, data.view_of().to_vec())?,
+            .U16 { data } => bonnx_core.Tensor.u16(shape, data.view_of().to_vec())?,
+            .I8 { data } => bonnx_core.Tensor.i8(shape, data.view_of().to_vec())?,
+            .I4 { data } => bonnx_core.Tensor.i4(shape, data.view_of().to_vec())?,
+            .I2 { data } => bonnx_core.Tensor.i2(shape, data.view_of().to_vec())?,
+            .U8 { data } => bonnx_core.Tensor.u8(shape, data.view_of().to_vec())?,
+            .U4 { data } => bonnx_core.Tensor.u4(shape, data.view_of().to_vec())?,
+            .U2 { data } => bonnx_core.Tensor.u2(shape, data.view_of().to_vec())?,
+            .Bool { data } => bonnx_core.Tensor.bool(shape, data.view_of().to_vec())?,
+        }
+    }
+    if from.bit_width() != to.bit_width() || from.bit_width() == 0u64 {
+        fail bonnx_engine.Error.InvalidNode { what: "BitCast requires equal bit widths" }
+    }
+    match from.bit_width() {
+        32u64 => {
+            if from == bonnx_core.DType.F32 && to == bonnx_core.DType.I32 {
+                let src = x.f32_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f32 view" }
+                let out: Vec<i32> = Vec.with_capacity(src.len())
+                for i in 0..src.len() { out.push(std.f32.to_bits(src[i]).to_i32()) }
+                return bonnx_core.Tensor.i32(shape, out)?
+            }
+            if from == bonnx_core.DType.I32 && to == bonnx_core.DType.F32 {
+                let src = x.i32_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing i32 view" }
+                let out: Vec<f32> = Vec.with_capacity(src.len())
+                for i in 0..src.len() { out.push(std.f32.from_bits(src[i].to_u32())) }
+                return bonnx_core.Tensor.f32(shape, out)?
+            }
+        },
+        64u64 => {
+            if from == bonnx_core.DType.F64 && to == bonnx_core.DType.I64 {
+                let src = x.f64_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f64 view" }
+                let out: Vec<i64> = Vec.with_capacity(src.len())
+                for i in 0..src.len() { out.push(std.f64.to_bits(src[i]).to_i64()) }
+                return bonnx_core.Tensor.i64(shape, out)?
+            }
+            if from == bonnx_core.DType.I64 && to == bonnx_core.DType.F64 {
+                let src = x.i64_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing i64 view" }
+                let out: Vec<f64> = Vec.with_capacity(src.len())
+                for i in 0..src.len() { out.push(std.f64.from_bits(src[i].to_u64())) }
+                return bonnx_core.Tensor.f64(shape, out)?
+            }
+        },
+        8u64 => {
+            if from == bonnx_core.DType.I8 && to == bonnx_core.DType.U8 {
+                let src = x.i8_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing i8 view" }
+                let out: Vec<u8> = Vec.with_capacity(src.len())
+                for i in 0..src.len() { out.push(src[i].to_u8()) }
+                return bonnx_core.Tensor.u8(shape, out)?
+            }
+            if from == bonnx_core.DType.U8 && to == bonnx_core.DType.I8 {
+                let src = x.u8_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing u8 view" }
+                let out: Vec<i8> = Vec.with_capacity(src.len())
+                for i in 0..src.len() { out.push(src[i].to_i8()) }
+                return bonnx_core.Tensor.i8(shape, out)?
+            }
+        },
+        _ => (),
+    }
+    fail bonnx_engine.Error.UnsupportedCast { from, to }
+}
+
+// ---------------------------------------------------------------------------
+// LogCumSumExp
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn logaddexp_f32(a: f32, b: f32) -> f32 {
+    if a == std.f32.NEG_INFINITY { return b }
+    if b == std.f32.NEG_INFINITY { return a }
+    let hi = std.num.max(a, b)
+    let lo = std.num.min(a, b)
+    if hi == std.f32.INFINITY { return hi }
+    hi + std.f32.ln(1.0f32 + std.f32.exp(lo - hi))
+}
+
+@inline
+priv fn logaddexp_f64(a: f64, b: f64) -> f64 {
+    if a == std.f64.NEG_INFINITY { return b }
+    if b == std.f64.NEG_INFINITY { return a }
+    let hi = std.num.max(a, b)
+    let lo = std.num.min(a, b)
+    if hi == std.f64.INFINITY { return hi }
+    hi + std.f64.ln(1.0f64 + std.f64.exp(lo - hi))
+}
+
+pub fn log_cum_sum_exp_tensor(x: bonnx_core.Tensor, axis: i64) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    let dims = x.shape.dims()
+    if dims.len() == 0u64 { fail bonnx_engine.Error.InvalidNode { what: "LogCumSumExp requires rank >= 1" } }
+    let ax = x.shape.axis(axis) ?? fail bonnx_engine.Error.InvalidNode { what: "LogCumSumExp axis out of range" }
+    let axis_dim = dims[ax]
+    let outer = bonnx_engine.product_dims(dims, 0u64, ax)
+    let inner = bonnx_engine.product_dims(dims, ax + 1u64, dims.len())
+    let shape = x.shape.clone()
+    if x.dtype() == bonnx_core.DType.F32 {
+        let src = x.f32_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f32 view" }
+        let out: Vec<f32> = Vec.filled(src.len(), 0.0f32)
+        for o in 0..outer {
+            for j in 0..inner {
+                let base = o * axis_dim * inner + j
+                let acc = src[base]
+                out[base] = acc
+                for t in 1u64..axis_dim {
+                    let idx = base + t * inner
+                    acc = logaddexp_f32(acc, src[idx])
+                    out[idx] = acc
+                }
+            }
+        }
+        return bonnx_core.Tensor.f32(shape, out)?
+    }
+    if x.dtype() == bonnx_core.DType.F64 {
+        let src = x.f64_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f64 view" }
+        let out: Vec<f64> = Vec.filled(src.len(), 0.0f64)
+        for o in 0..outer {
+            for j in 0..inner {
+                let base = o * axis_dim * inner + j
+                let acc = src[base]
+                out[base] = acc
+                for t in 1u64..axis_dim {
+                    let idx = base + t * inner
+                    acc = logaddexp_f64(acc, src[idx])
+                    out[idx] = acc
+                }
+            }
+        }
+        return bonnx_core.Tensor.f64(shape, out)?
+    }
+    fail bonnx_engine.Error.UnsupportedDType { dtype: x.dtype().to_onnx() }
+}
+
+// ---------------------------------------------------------------------------
+// SwiGLU / GeGLU
+// ---------------------------------------------------------------------------
+
+pub fn swiglu_tensor(a: bonnx_core.Tensor, b: bonnx_core.Tensor, alpha: f32) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    if a.dtype() != b.dtype() { fail bonnx_engine.Error.UnsupportedCast { from: b.dtype(), to: a.dtype() } }
+    if a.shape != b.shape { fail bonnx_engine.Error.InvalidNode { what: "SwiGLU inputs must have the same shape" } }
+    let shape = a.shape.clone();
+    match a.storage {
+        .F32 { data: ad } => {
+            let bd = b.f32_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f32 view" }
+            let src = ad.view_of()
+            let out: Vec<f32> = Vec.with_capacity(src.len())
+            for i in 0..src.len() {
+                let av = src[i]
+                let gate = 1.0f32 / (1.0f32 + std.f32.exp(-(alpha * av)))
+                out.push(av * gate * bd[i])
+            }
+            bonnx_core.Tensor.f32(shape, out)?
+        },
+        .F64 { data: ad } => {
+            let bd = b.f64_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f64 view" }
+            let src = ad.view_of()
+            let af = alpha.to_f64()
+            let out: Vec<f64> = Vec.with_capacity(src.len())
+            for i in 0..src.len() {
+                let av = src[i]
+                let gate = 1.0f64 / (1.0f64 + std.f64.exp(-(af * av)))
+                out.push(av * gate * bd[i])
+            }
+            bonnx_core.Tensor.f64(shape, out)?
+        },
+        _ => fail bonnx_engine.Error.UnsupportedDType { dtype: a.dtype().to_onnx() },
+    }
+}
+
+pub fn geglu_tensor(a: bonnx_core.Tensor, b: bonnx_core.Tensor, tanh_approx: bool) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    if a.dtype() != b.dtype() { fail bonnx_engine.Error.UnsupportedCast { from: b.dtype(), to: a.dtype() } }
+    if a.shape != b.shape { fail bonnx_engine.Error.InvalidNode { what: "GeGLU inputs must have the same shape" } }
+    let shape = a.shape.clone();
+    match a.storage {
+        .F32 { data: ad } => {
+            let bd = b.f32_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f32 view" }
+            let src = ad.view_of()
+            let out: Vec<f32> = Vec.with_capacity(src.len())
+            for i in 0..src.len() {
+                let x = src[i]
+                let gate = if tanh_approx {
+                    let s = 0.7978845608f32
+                    let c = 0.044715f32
+                    0.5f32 * x * (1.0f32 + std.f32.tanh(s * (x + c * x * x * x)))
+                } else {
+                    0.5f32 * x * (1.0f32 + std.f32.erf(x / 1.41421356237f32))
+                }
+                out.push(gate * bd[i])
+            }
+            bonnx_core.Tensor.f32(shape, out)?
+        },
+        .F64 { data: ad } => {
+            let bd = b.f64_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f64 view" }
+            let src = ad.view_of()
+            let out: Vec<f64> = Vec.with_capacity(src.len())
+            for i in 0..src.len() {
+                let x = src[i]
+                let gate = if tanh_approx {
+                    let s = 0.7978845608028654f64
+                    let c = 0.044715f64
+                    0.5f64 * x * (1.0f64 + std.f64.tanh(s * (x + c * x * x * x)))
+                } else {
+                    0.5f64 * x * (1.0f64 + std.f64.erf(x / 1.4142135623730951f64))
+                }
+                out.push(gate * bd[i])
+            }
+            bonnx_core.Tensor.f64(shape, out)?
+        },
+        _ => fail bonnx_engine.Error.UnsupportedDType { dtype: a.dtype().to_onnx() },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Det
+// ---------------------------------------------------------------------------
+
+pub fn det_tensor(x: bonnx_core.Tensor) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    let dims = x.shape.dims()
+    let rank = dims.len()
+    if rank < 2u64 { fail bonnx_engine.Error.InvalidNode { what: "Det requires rank >= 2" } }
+    let n = dims[rank - 2u64]
+    if n != dims[rank - 1u64] { fail bonnx_engine.Error.InvalidNode { what: "Det requires square matrices" } }
+    let batch = if n == 0u64 { 0u64 } else { x.numel() / (n * n) }
+    let out_shape = bonnx_core.Shape.new(product_prefix_dims(dims, rank - 2u64))
+    if x.dtype() == bonnx_core.DType.F32 {
+        let src = x.f32_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f32 view" }
+        let out: Vec<f32> = Vec.with_capacity(batch)
+        let scratch: Vec<f32> = Vec.filled(n * n, 0.0f32)
+        for b in 0..batch {
+            let base = b * n * n
+            for i in 0..n * n { scratch[i] = src[base + i] }
+            let det = det_scratch_f32(mut scratch.view_of_mut(), n)
+            out.push(det)
+        }
+        return bonnx_core.Tensor.f32(out_shape, out)?
+    }
+    if x.dtype() == bonnx_core.DType.F64 {
+        let src = x.f64_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f64 view" }
+        let out: Vec<f64> = Vec.with_capacity(batch)
+        let scratch: Vec<f64> = Vec.filled(n * n, 0.0f64)
+        for b in 0..batch {
+            let base = b * n * n
+            for i in 0..n * n { scratch[i] = src[base + i] }
+            let det = det_scratch_f64(mut scratch.view_of_mut(), n)
+            out.push(det)
+        }
+        return bonnx_core.Tensor.f64(out_shape, out)?
+    }
+    fail bonnx_engine.Error.UnsupportedDType { dtype: x.dtype().to_onnx() }
+}
+
+@inline
+priv fn product_prefix_dims(dims: [u64], count: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(count)
+    for i in 0..count { out.push(dims[i]) }
+    out
+}
+
+priv fn det_scratch_f32(mut m: [f32], n: u64) -> f32 {
+    if n == 0u64 { return 1.0f32 }
+    let det = 1.0f32
+    for i in 0..n {
+        let pivot = i
+        let best = std.f32.abs(m[i * n + i])
+        for r in i + 1u64..n {
+            let v = std.f32.abs(m[r * n + i])
+            if v > best { pivot = r; best = v }
+        }
+        if pivot != i {
+            for c in 0..n {
+                let t = m[i * n + c]
+                m[i * n + c] = m[pivot * n + c]
+                m[pivot * n + c] = t
+            }
+            det = -det
+        }
+        let pv = m[i * n + i]
+        if pv == 0.0f32 { return 0.0f32 }
+        det = det * pv
+        for r in i + 1u64..n {
+            let factor = m[r * n + i] / pv
+            if factor == 0.0f32 { continue }
+            for c in i + 1u64..n { m[r * n + c] = m[r * n + c] - factor * m[i * n + c] }
+        }
+    }
+    det
+}
+
+priv fn det_scratch_f64(mut m: [f64], n: u64) -> f64 {
+    if n == 0u64 { return 1.0f64 }
+    let det = 1.0f64
+    for i in 0..n {
+        let pivot = i
+        let best = std.f64.abs(m[i * n + i])
+        for r in i + 1u64..n {
+            let v = std.f64.abs(m[r * n + i])
+            if v > best { pivot = r; best = v }
+        }
+        if pivot != i {
+            for c in 0..n {
+                let t = m[i * n + c]
+                m[i * n + c] = m[pivot * n + c]
+                m[pivot * n + c] = t
+            }
+            det = -det
+        }
+        let pv = m[i * n + i]
+        if pv == 0.0f64 { return 0.0f64 }
+        det = det * pv
+        for r in i + 1u64..n {
+            let factor = m[r * n + i] / pv
+            if factor == 0.0f64 { continue }
+            for c in i + 1u64..n { m[r * n + c] = m[r * n + c] - factor * m[i * n + c] }
+        }
+    }
+    det
+}
+
+// ---------------------------------------------------------------------------
+// CenterCropPad
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn center_crop_pad_generic<T: std.Clone>(
+    src: [T],
+    in_dims: [u64],
+    in_strides: [u64],
+    out_dims: [u64],
+    out_strides: [u64],
+    crop_start: [u64],
+    pad_start: [u64],
+    zero: T,
+) -> Vec<T> {
+    let total = bonnx_engine.product_dims(out_dims, 0u64, out_dims.len())
+    let out: Vec<T> = Vec.with_capacity(total)
+    let rank = in_dims.len()
+    for oi in 0..total {
+        let si = 0u64
+        let inside = for d in 0..rank {
+            let oc = (oi / out_strides[d]) % out_dims[d]
+            let ps = pad_start[d]
+            if oc < ps || oc >= ps + in_dims[d] {
+                break false
+            }
+            let ic = oc - ps + crop_start[d]
+            si += ic * in_strides[d]
+        } else { true }
+        if inside { out.push(src[si].clone()) } else { out.push(zero.clone()) }
+    }
+    out
+}
+
+pub fn center_crop_pad_tensor(
+    x: bonnx_core.Tensor,
+    shape_values: [i64],
+    axes: Option<Vec<i64>>,
+) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    let in_dims = x.shape.dims()
+    let rank = in_dims.len()
+    if shape_values.len() > rank { fail bonnx_engine.Error.InvalidNode { what: "CenterCropPad shape has more entries than rank" } }
+    let out_dims: Vec<u64> = in_dims.to_vec()
+    let crop_start: Vec<u64> = Vec.filled(rank, 0u64)
+    let pad_start: Vec<u64> = Vec.filled(rank, 0u64)
+    let count = shape_values.len()
+    let axis_list: Vec<u64> = if axes is .Some(list) {
+        if list.len() != count { fail bonnx_engine.Error.InvalidNode { what: "CenterCropPad axes/shape length mismatch" } }
+        let v: Vec<u64> = Vec.with_capacity(count)
+        for a in list {
+            v.push(x.shape.axis(a) ?? fail bonnx_engine.Error.InvalidNode { what: "CenterCropPad axis out of range" })
+        }
+        v
+    } else {
+        let v: Vec<u64> = Vec.with_capacity(count)
+        for i in 0..count { v.push(i) }
+        v
+    }
+    for i in 0..count {
+        let ax = axis_list[i]
+        let sh_i = shape_values[i]
+        if sh_i < 0i64 { fail bonnx_engine.Error.InvalidNode { what: "CenterCropPad negative target shape" } }
+        let sh = sh_i.to_u64()
+        out_dims[ax] = sh
+        let dim = in_dims[ax]
+        if sh < dim {
+            crop_start[ax] = (dim - sh) / 2u64
+        } else if sh > dim {
+            pad_start[ax] = (sh - dim) / 2u64
+        }
+    }
+    let out_shape = bonnx_core.Shape.new(out_dims.clone())
+    let in_strides = x.shape.strides()
+    let out_strides = out_shape.strides()
+    let out_dims_s = out_dims.view_of()
+    match x.storage {
+        .F32 { data } => bonnx_core.Tensor.f32(out_shape, center_crop_pad_generic(data.view_of(), in_dims, in_strides, out_dims_s, out_strides, crop_start, pad_start, 0.0f32))?,
+        .F64 { data } => bonnx_core.Tensor.f64(out_shape, center_crop_pad_generic(data.view_of(), in_dims, in_strides, out_dims_s, out_strides, crop_start, pad_start, 0.0f64))?,
+        .F16 { data } => bonnx_core.Tensor.f16(out_shape, center_crop_pad_generic(data.view_of(), in_dims, in_strides, out_dims_s, out_strides, crop_start, pad_start, 0u16))?,
+        .BF16 { data } => bonnx_core.Tensor.bf16(out_shape, center_crop_pad_generic(data.view_of(), in_dims, in_strides, out_dims_s, out_strides, crop_start, pad_start, 0u16))?,
+        .F8E4M3FN { data } => bonnx_core.Tensor.f8e4m3fn(out_shape, center_crop_pad_generic(data.view_of(), in_dims, in_strides, out_dims_s, out_strides, crop_start, pad_start, 0u8))?,
+        .F8E4M3FNUZ { data } => bonnx_core.Tensor.f8e4m3fnuz(out_shape, center_crop_pad_generic(data.view_of(), in_dims, in_strides, out_dims_s, out_strides, crop_start, pad_start, 0u8))?,
+        .F8E5M2 { data } => bonnx_core.Tensor.f8e5m2(out_shape, center_crop_pad_generic(data.view_of(), in_dims, in_strides, out_dims_s, out_strides, crop_start, pad_start, 0u8))?,
+        .F8E5M2FNUZ { data } => bonnx_core.Tensor.f8e5m2fnuz(out_shape, center_crop_pad_generic(data.view_of(), in_dims, in_strides, out_dims_s, out_strides, crop_start, pad_start, 0u8))?,
+        .F8E8M0 { data } => bonnx_core.Tensor.f8e8m0(out_shape, center_crop_pad_generic(data.view_of(), in_dims, in_strides, out_dims_s, out_strides, crop_start, pad_start, 0u8))?,
+        .F6E2M3 { data } => bonnx_core.Tensor.f6e2m3(out_shape, center_crop_pad_generic(data.view_of(), in_dims, in_strides, out_dims_s, out_strides, crop_start, pad_start, 0u8))?,
+        .F6E3M2 { data } => bonnx_core.Tensor.f6e3m2(out_shape, center_crop_pad_generic(data.view_of(), in_dims, in_strides, out_dims_s, out_strides, crop_start, pad_start, 0u8))?,
+        .F4E2M1 { data } => bonnx_core.Tensor.f4e2m1(out_shape, center_crop_pad_generic(data.view_of(), in_dims, in_strides, out_dims_s, out_strides, crop_start, pad_start, 0u8))?,
+        .Complex64 { data } => bonnx_core.Tensor.complex64(out_shape, center_crop_pad_generic(data.view_of(), in_dims, in_strides, out_dims_s, out_strides, crop_start, pad_start, bonnx_core.C64 { re: 0.0f32, im: 0.0f32 }))?,
+        .Complex128 { data } => bonnx_core.Tensor.complex128(out_shape, center_crop_pad_generic(data.view_of(), in_dims, in_strides, out_dims_s, out_strides, crop_start, pad_start, bonnx_core.C128 { re: 0.0f64, im: 0.0f64 }))?,
+        .String { data } => bonnx_core.Tensor.string(out_shape, center_crop_pad_generic(data.view_of(), in_dims, in_strides, out_dims_s, out_strides, crop_start, pad_start, ""))?,
+        .I64 { data } => bonnx_core.Tensor.i64(out_shape, center_crop_pad_generic(data.view_of(), in_dims, in_strides, out_dims_s, out_strides, crop_start, pad_start, 0i64))?,
+        .I32 { data } => bonnx_core.Tensor.i32(out_shape, center_crop_pad_generic(data.view_of(), in_dims, in_strides, out_dims_s, out_strides, crop_start, pad_start, 0i32))?,
+        .I16 { data } => bonnx_core.Tensor.i16(out_shape, center_crop_pad_generic(data.view_of(), in_dims, in_strides, out_dims_s, out_strides, crop_start, pad_start, 0i16))?,
+        .U64 { data } => bonnx_core.Tensor.u64(out_shape, center_crop_pad_generic(data.view_of(), in_dims, in_strides, out_dims_s, out_strides, crop_start, pad_start, 0u64))?,
+        .U32 { data } => bonnx_core.Tensor.u32(out_shape, center_crop_pad_generic(data.view_of(), in_dims, in_strides, out_dims_s, out_strides, crop_start, pad_start, 0u32))?,
+        .U16 { data } => bonnx_core.Tensor.u16(out_shape, center_crop_pad_generic(data.view_of(), in_dims, in_strides, out_dims_s, out_strides, crop_start, pad_start, 0u16))?,
+        .I8 { data } => bonnx_core.Tensor.i8(out_shape, center_crop_pad_generic(data.view_of(), in_dims, in_strides, out_dims_s, out_strides, crop_start, pad_start, 0i8))?,
+        .I4 { data } => bonnx_core.Tensor.i4(out_shape, center_crop_pad_generic(data.view_of(), in_dims, in_strides, out_dims_s, out_strides, crop_start, pad_start, 0i8))?,
+        .I2 { data } => bonnx_core.Tensor.i2(out_shape, center_crop_pad_generic(data.view_of(), in_dims, in_strides, out_dims_s, out_strides, crop_start, pad_start, 0i8))?,
+        .U8 { data } => bonnx_core.Tensor.u8(out_shape, center_crop_pad_generic(data.view_of(), in_dims, in_strides, out_dims_s, out_strides, crop_start, pad_start, 0u8))?,
+        .U4 { data } => bonnx_core.Tensor.u4(out_shape, center_crop_pad_generic(data.view_of(), in_dims, in_strides, out_dims_s, out_strides, crop_start, pad_start, 0u8))?,
+        .U2 { data } => bonnx_core.Tensor.u2(out_shape, center_crop_pad_generic(data.view_of(), in_dims, in_strides, out_dims_s, out_strides, crop_start, pad_start, 0u8))?,
+        .Bool { data } => bonnx_core.Tensor.bool(out_shape, center_crop_pad_generic(data.view_of(), in_dims, in_strides, out_dims_s, out_strides, crop_start, pad_start, false))?,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TensorScatter
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn tensor_scatter_generic<T: std.Clone>(
+    past: [T],
+    update: [T],
+    write_indices: [i64],
+    in_dims: [u64],
+    up_dims: [u64],
+    axis: u64,
+    circular: bool,
+    strides: [u64],
+) -> Vec<T> fails { bonnx_engine.Error } {
+    let out: Vec<T> = Vec.with_capacity(past.len())
+    for item in past { out.push(item.clone()) }
+    let rank = in_dims.len()
+    let max_len = in_dims[axis]
+    let seq_len = up_dims[axis]
+    let trail = bonnx_engine.product_dims(in_dims, axis + 1u64, rank)
+    let prefix = bonnx_engine.product_dims(in_dims, 0u64, axis)
+    for p in 0..prefix {
+        let batch = if rank > 0u64 && in_dims[0] > 0u64 { p % in_dims[0] } else { 0u64 }
+        let base_idx: i64 = if batch < write_indices.len() { write_indices[batch] } else { 0i64 }
+        let prefix_offset = p * in_dims[axis] * trail
+        for s in 0..seq_len {
+            let raw = base_idx + s.to_i64()
+            let target: u64 = if circular {
+                if max_len == 0u64 { fail bonnx_engine.Error.InvalidNode { what: "TensorScatter empty axis" } }
+                ((raw % max_len.to_i64()) + max_len.to_i64()).to_u64() % max_len
+            } else {
+                if raw < 0i64 || raw >= max_len.to_i64() { fail bonnx_engine.Error.InvalidNode { what: "TensorScatter write index out of range" } }
+                raw.to_u64()
+            }
+            let src_block = (p * seq_len + s) * trail
+            let dst_block = prefix_offset + target * trail
+            for i in 0..trail { out[dst_block + i] = update[src_block + i].clone() }
+        }
+    }
+    let _ = strides
+    out
+}
+
+pub fn tensor_scatter_tensor(
+    past: bonnx_core.Tensor,
+    update: bonnx_core.Tensor,
+    write_indices: Option<view bonnx_core.Tensor>,
+    circular: bool,
+    axis: i64,
+) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    let in_dims = past.shape.dims()
+    let up_dims = update.shape.dims()
+    let rank = in_dims.len()
+    if rank == 0u64 || up_dims.len() != rank { fail bonnx_engine.Error.InvalidNode { what: "TensorScatter rank mismatch" } }
+    let ax = past.shape.axis(axis) ?? fail bonnx_engine.Error.InvalidNode { what: "TensorScatter axis out of range" }
+    for d in 0..rank {
+        if d == ax {
+            if in_dims[d] < up_dims[d] { fail bonnx_engine.Error.InvalidNode { what: "TensorScatter update axis exceeds past cache" } }
+        } else if in_dims[d] != up_dims[d] {
+            fail bonnx_engine.Error.InvalidNode { what: "TensorScatter shape mismatch" }
+        }
+    }
+    let write_vals: Vec<i64> = if write_indices is .Some(w) {
+        bonnx_engine.tensor_i64_values(w)?
+    } else {
+        let v: Vec<i64> = Vec.filled(in_dims[0], 0i64)
+        v
+    }
+    let strides = past.shape.strides()
+    let shape = past.shape.clone()
+    match past.storage {
+        .F32 { data } => {
+            let upd = update.f32_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: update.dtype(), to: past.dtype() }
+            bonnx_core.Tensor.f32(shape, tensor_scatter_generic(data.view_of(), upd, write_vals.view_of(), in_dims, up_dims, ax, circular, strides)?)?
+        },
+        .F64 { data } => {
+            let upd = update.f64_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: update.dtype(), to: past.dtype() }
+            bonnx_core.Tensor.f64(shape, tensor_scatter_generic(data.view_of(), upd, write_vals.view_of(), in_dims, up_dims, ax, circular, strides)?)?
+        },
+        .F16 { data } => {
+            let upd = update.f16_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: update.dtype(), to: past.dtype() }
+            bonnx_core.Tensor.f16(shape, tensor_scatter_generic(data.view_of(), upd, write_vals.view_of(), in_dims, up_dims, ax, circular, strides)?)?
+        },
+        .BF16 { data } => {
+            let upd = update.bf16_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: update.dtype(), to: past.dtype() }
+            bonnx_core.Tensor.bf16(shape, tensor_scatter_generic(data.view_of(), upd, write_vals.view_of(), in_dims, up_dims, ax, circular, strides)?)?
+        },
+        .F8E4M3FN { data } => {
+            let upd = update.f8e4m3fn_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: update.dtype(), to: past.dtype() }
+            bonnx_core.Tensor.f8e4m3fn(shape, tensor_scatter_generic(data.view_of(), upd, write_vals.view_of(), in_dims, up_dims, ax, circular, strides)?)?
+        },
+        .F8E4M3FNUZ { data } => {
+            let upd = update.f8e4m3fnuz_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: update.dtype(), to: past.dtype() }
+            bonnx_core.Tensor.f8e4m3fnuz(shape, tensor_scatter_generic(data.view_of(), upd, write_vals.view_of(), in_dims, up_dims, ax, circular, strides)?)?
+        },
+        .F8E5M2 { data } => {
+            let upd = update.f8e5m2_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: update.dtype(), to: past.dtype() }
+            bonnx_core.Tensor.f8e5m2(shape, tensor_scatter_generic(data.view_of(), upd, write_vals.view_of(), in_dims, up_dims, ax, circular, strides)?)?
+        },
+        .F8E5M2FNUZ { data } => {
+            let upd = update.f8e5m2fnuz_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: update.dtype(), to: past.dtype() }
+            bonnx_core.Tensor.f8e5m2fnuz(shape, tensor_scatter_generic(data.view_of(), upd, write_vals.view_of(), in_dims, up_dims, ax, circular, strides)?)?
+        },
+        .F8E8M0 { data } => {
+            let upd = update.f8e8m0_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: update.dtype(), to: past.dtype() }
+            bonnx_core.Tensor.f8e8m0(shape, tensor_scatter_generic(data.view_of(), upd, write_vals.view_of(), in_dims, up_dims, ax, circular, strides)?)?
+        },
+        .F6E2M3 { data } => {
+            let upd = update.f6e2m3_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: update.dtype(), to: past.dtype() }
+            bonnx_core.Tensor.f6e2m3(shape, tensor_scatter_generic(data.view_of(), upd, write_vals.view_of(), in_dims, up_dims, ax, circular, strides)?)?
+        },
+        .F6E3M2 { data } => {
+            let upd = update.f6e3m2_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: update.dtype(), to: past.dtype() }
+            bonnx_core.Tensor.f6e3m2(shape, tensor_scatter_generic(data.view_of(), upd, write_vals.view_of(), in_dims, up_dims, ax, circular, strides)?)?
+        },
+        .F4E2M1 { data } => {
+            let upd = update.f4e2m1_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: update.dtype(), to: past.dtype() }
+            bonnx_core.Tensor.f4e2m1(shape, tensor_scatter_generic(data.view_of(), upd, write_vals.view_of(), in_dims, up_dims, ax, circular, strides)?)?
+        },
+        .Complex64 { data } => {
+            let upd = update.complex64_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: update.dtype(), to: past.dtype() }
+            bonnx_core.Tensor.complex64(shape, tensor_scatter_generic(data.view_of(), upd, write_vals.view_of(), in_dims, up_dims, ax, circular, strides)?)?
+        },
+        .Complex128 { data } => {
+            let upd = update.complex128_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: update.dtype(), to: past.dtype() }
+            bonnx_core.Tensor.complex128(shape, tensor_scatter_generic(data.view_of(), upd, write_vals.view_of(), in_dims, up_dims, ax, circular, strides)?)?
+        },
+        .String { data } => {
+            let upd = update.string_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: update.dtype(), to: past.dtype() }
+            bonnx_core.Tensor.string(shape, tensor_scatter_generic(data.view_of(), upd, write_vals.view_of(), in_dims, up_dims, ax, circular, strides)?)?
+        },
+        .I64 { data } => {
+            let upd = update.i64_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: update.dtype(), to: past.dtype() }
+            bonnx_core.Tensor.i64(shape, tensor_scatter_generic(data.view_of(), upd, write_vals.view_of(), in_dims, up_dims, ax, circular, strides)?)?
+        },
+        .I32 { data } => {
+            let upd = update.i32_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: update.dtype(), to: past.dtype() }
+            bonnx_core.Tensor.i32(shape, tensor_scatter_generic(data.view_of(), upd, write_vals.view_of(), in_dims, up_dims, ax, circular, strides)?)?
+        },
+        .I16 { data } => {
+            let upd = update.i16_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: update.dtype(), to: past.dtype() }
+            bonnx_core.Tensor.i16(shape, tensor_scatter_generic(data.view_of(), upd, write_vals.view_of(), in_dims, up_dims, ax, circular, strides)?)?
+        },
+        .U64 { data } => {
+            let upd = update.u64_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: update.dtype(), to: past.dtype() }
+            bonnx_core.Tensor.u64(shape, tensor_scatter_generic(data.view_of(), upd, write_vals.view_of(), in_dims, up_dims, ax, circular, strides)?)?
+        },
+        .U32 { data } => {
+            let upd = update.u32_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: update.dtype(), to: past.dtype() }
+            bonnx_core.Tensor.u32(shape, tensor_scatter_generic(data.view_of(), upd, write_vals.view_of(), in_dims, up_dims, ax, circular, strides)?)?
+        },
+        .U16 { data } => {
+            let upd = update.u16_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: update.dtype(), to: past.dtype() }
+            bonnx_core.Tensor.u16(shape, tensor_scatter_generic(data.view_of(), upd, write_vals.view_of(), in_dims, up_dims, ax, circular, strides)?)?
+        },
+        .I8 { data } => {
+            let upd = update.i8_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: update.dtype(), to: past.dtype() }
+            bonnx_core.Tensor.i8(shape, tensor_scatter_generic(data.view_of(), upd, write_vals.view_of(), in_dims, up_dims, ax, circular, strides)?)?
+        },
+        .I4 { data } => {
+            let upd = update.i4_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: update.dtype(), to: past.dtype() }
+            bonnx_core.Tensor.i4(shape, tensor_scatter_generic(data.view_of(), upd, write_vals.view_of(), in_dims, up_dims, ax, circular, strides)?)?
+        },
+        .I2 { data } => {
+            let upd = update.i2_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: update.dtype(), to: past.dtype() }
+            bonnx_core.Tensor.i2(shape, tensor_scatter_generic(data.view_of(), upd, write_vals.view_of(), in_dims, up_dims, ax, circular, strides)?)?
+        },
+        .U8 { data } => {
+            let upd = update.u8_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: update.dtype(), to: past.dtype() }
+            bonnx_core.Tensor.u8(shape, tensor_scatter_generic(data.view_of(), upd, write_vals.view_of(), in_dims, up_dims, ax, circular, strides)?)?
+        },
+        .U4 { data } => {
+            let upd = update.u4_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: update.dtype(), to: past.dtype() }
+            bonnx_core.Tensor.u4(shape, tensor_scatter_generic(data.view_of(), upd, write_vals.view_of(), in_dims, up_dims, ax, circular, strides)?)?
+        },
+        .U2 { data } => {
+            let upd = update.u2_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: update.dtype(), to: past.dtype() }
+            bonnx_core.Tensor.u2(shape, tensor_scatter_generic(data.view_of(), upd, write_vals.view_of(), in_dims, up_dims, ax, circular, strides)?)?
+        },
+        .Bool { data } => {
+            let upd = update.bool_view() ?? fail bonnx_engine.Error.UnsupportedCast { from: update.dtype(), to: past.dtype() }
+            bonnx_core.Tensor.bool(shape, tensor_scatter_generic(data.view_of(), upd, write_vals.view_of(), in_dims, up_dims, ax, circular, strides)?)?
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Random ops
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn seed_from_opt(seed: Option<f32>) -> u64 {
+    if seed is .Some(v) { v.to_bits().to_u64() } else { std.perf.now_ns() }
+}
+
+pub fn random_uniform_tensor(
+    move shape: bonnx_core.Shape,
+    dtype: bonnx_core.DType,
+    low: f32,
+    high: f32,
+    seed: Option<f32>,
+) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    let n = shape.numel() ?? 0u64
+    let rng = std.rand.seeded(seed_from_opt(seed))
+    match dtype {
+        .F32 => {
+            let out: Vec<f32> = Vec.with_capacity(n)
+            for _ in 0..n { out.push(rng.range_f32(low, high)) }
+            bonnx_core.Tensor.f32(shape, out)?
+        },
+        .F64 => {
+            let out: Vec<f64> = Vec.with_capacity(n)
+            let lo = low.to_f64()
+            let hi = high.to_f64()
+            for _ in 0..n { out.push(rng.range_f64(lo, hi)) }
+            bonnx_core.Tensor.f64(shape, out)?
+        },
+        _ => fail bonnx_engine.Error.UnsupportedDType { dtype: dtype.to_onnx() },
+    }
+}
+
+pub fn random_normal_tensor(
+    move shape: bonnx_core.Shape,
+    dtype: bonnx_core.DType,
+    mean: f32,
+    scale: f32,
+    seed: Option<f32>,
+) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    let n = shape.numel() ?? 0u64
+    let rng = std.rand.seeded(seed_from_opt(seed))
+    match dtype {
+        .F32 => {
+            let out: Vec<f32> = Vec.with_capacity(n)
+            for _ in 0..n { out.push(mean + scale * rng.normal_f32()) }
+            bonnx_core.Tensor.f32(shape, out)?
+        },
+        .F64 => {
+            let out: Vec<f64> = Vec.with_capacity(n)
+            let m = mean.to_f64()
+            let s = scale.to_f64()
+            for _ in 0..n { out.push(m + s * rng.normal()) }
+            bonnx_core.Tensor.f64(shape, out)?
+        },
+        _ => fail bonnx_engine.Error.UnsupportedDType { dtype: dtype.to_onnx() },
+    }
+}
+
+pub fn bernoulli_tensor(
+    probs: bonnx_core.Tensor,
+    dtype: bonnx_core.DType,
+    seed: Option<f32>,
+) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    let n = probs.numel()
+    let rng = std.rand.seeded(seed_from_opt(seed))
+    let name = probs.dtype()
+    let out_shape = probs.shape.clone()
+    match dtype {
+        .Bool => {
+            let out: Vec<bool> = Vec.with_capacity(n)
+            if name == bonnx_core.DType.F32 {
+                let src = probs.f32_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f32 view" }
+                for i in 0..n { out.push(rng.unit_f32() < src[i]) }
+            } else if name == bonnx_core.DType.F64 {
+                let src = probs.f64_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f64 view" }
+                for i in 0..n { out.push(rng.unit() < src[i]) }
+            } else { fail bonnx_engine.Error.UnsupportedDType { dtype: probs.dtype().to_onnx() } }
+            bonnx_core.Tensor.bool(out_shape, out)?
+        },
+        .I64 => {
+            let out: Vec<i64> = Vec.with_capacity(n)
+            if name == bonnx_core.DType.F32 {
+                let src = probs.f32_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f32 view" }
+                for i in 0..n { out.push(if rng.unit_f32() < src[i] { 1i64 } else { 0i64 }) }
+            } else if name == bonnx_core.DType.F64 {
+                let src = probs.f64_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f64 view" }
+                for i in 0..n { out.push(if rng.unit() < src[i] { 1i64 } else { 0i64 }) }
+            } else { fail bonnx_engine.Error.UnsupportedDType { dtype: probs.dtype().to_onnx() } }
+            bonnx_core.Tensor.i64(out_shape, out)?
+        },
+        .I32 => {
+            let out: Vec<i32> = Vec.with_capacity(n)
+            if name == bonnx_core.DType.F32 {
+                let src = probs.f32_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f32 view" }
+                for i in 0..n { out.push(if rng.unit_f32() < src[i] { 1i32 } else { 0i32 }) }
+            } else if name == bonnx_core.DType.F64 {
+                let src = probs.f64_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f64 view" }
+                for i in 0..n { out.push(if rng.unit() < src[i] { 1i32 } else { 0i32 }) }
+            } else { fail bonnx_engine.Error.UnsupportedDType { dtype: probs.dtype().to_onnx() } }
+            bonnx_core.Tensor.i32(out_shape, out)?
+        },
+        .F32 => {
+            let out: Vec<f32> = Vec.with_capacity(n)
+            if name == bonnx_core.DType.F32 {
+                let src = probs.f32_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f32 view" }
+                for i in 0..n { out.push(if rng.unit_f32() < src[i] { 1.0f32 } else { 0.0f32 }) }
+            } else if name == bonnx_core.DType.F64 {
+                let src = probs.f64_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f64 view" }
+                for i in 0..n { out.push(if rng.unit() < src[i] { 1.0f32 } else { 0.0f32 }) }
+            } else { fail bonnx_engine.Error.UnsupportedDType { dtype: probs.dtype().to_onnx() } }
+            bonnx_core.Tensor.f32(out_shape, out)?
+        },
+        .F64 => {
+            let out: Vec<f64> = Vec.with_capacity(n)
+            if name == bonnx_core.DType.F32 {
+                let src = probs.f32_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f32 view" }
+                for i in 0..n { out.push(if rng.unit_f32() < src[i] { 1.0f64 } else { 0.0f64 }) }
+            } else if name == bonnx_core.DType.F64 {
+                let src = probs.f64_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f64 view" }
+                for i in 0..n { out.push(if rng.unit() < src[i] { 1.0f64 } else { 0.0f64 }) }
+            } else { fail bonnx_engine.Error.UnsupportedDType { dtype: probs.dtype().to_onnx() } }
+            bonnx_core.Tensor.f64(out_shape, out)?
+        },
+        _ => fail bonnx_engine.Error.UnsupportedDType { dtype: dtype.to_onnx() },
+    }
+}
+
+pub fn multinomial_tensor(
+    probs: bonnx_core.Tensor,
+    sample_size: u64,
+    dtype: bonnx_core.DType,
+    seed: Option<f32>,
+) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    let dims = probs.shape.dims()
+    if dims.len() != 2u64 { fail bonnx_engine.Error.InvalidNode { what: "Multinomial input must be rank 2" } }
+    let batch = dims[0]
+    let classes = dims[1]
+    if classes == 0u64 { fail bonnx_engine.Error.InvalidNode { what: "Multinomial needs at least one class" } }
+    let rng = std.rand.seeded(seed_from_opt(seed))
+    let out_shape = bonnx_core.Shape.of_2(batch, sample_size)
+    if probs.dtype() == bonnx_core.DType.F32 {
+        let src = probs.f32_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f32 view" }
+        let out: Vec<i64> = Vec.with_capacity(batch * sample_size)
+        for b in 0..batch {
+            let total = 0.0f32
+            for c in 0..classes { total += src[b * classes + c] }
+            if total <= 0.0f32 || !total.is_finite() { fail bonnx_engine.Error.InvalidNode { what: "Multinomial probabilities must sum positive" } }
+            for _ in 0..sample_size {
+                let r = rng.unit_f32() * total
+                let acc = 0.0f32
+                let chosen = classes - 1u64
+                for c in 0..classes {
+                    acc += src[b * classes + c]
+                    if r <= acc { chosen = c; break }
+                }
+                out.push(chosen.to_i64())
+            }
+        }
+        if dtype == bonnx_core.DType.I64 { return bonnx_core.Tensor.i64(out_shape, out)? }
+        if dtype == bonnx_core.DType.I32 {
+            let out32: Vec<i32> = Vec.with_capacity(out.len())
+            for i in 0..out.len() { out32.push(out[i].to_i32()) }
+            return bonnx_core.Tensor.i32(out_shape, out32)?
+        }
+        fail bonnx_engine.Error.UnsupportedDType { dtype: dtype.to_onnx() }
+    }
+    if probs.dtype() == bonnx_core.DType.F64 {
+        let src = probs.f64_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f64 view" }
+        let out: Vec<i64> = Vec.with_capacity(batch * sample_size)
+        for b in 0..batch {
+            let total = 0.0f64
+            for c in 0..classes { total += src[b * classes + c] }
+            if total <= 0.0f64 || !total.is_finite() { fail bonnx_engine.Error.InvalidNode { what: "Multinomial probabilities must sum positive" } }
+            for _ in 0..sample_size {
+                let r = rng.unit() * total
+                let acc = 0.0f64
+                let chosen = classes - 1u64
+                for c in 0..classes {
+                    acc += src[b * classes + c]
+                    if r <= acc { chosen = c; break }
+                }
+                out.push(chosen.to_i64())
+            }
+        }
+        if dtype == bonnx_core.DType.I64 { return bonnx_core.Tensor.i64(out_shape, out)? }
+        if dtype == bonnx_core.DType.I32 {
+            let out32: Vec<i32> = Vec.with_capacity(out.len())
+            for i in 0..out.len() { out32.push(out[i].to_i32()) }
+            return bonnx_core.Tensor.i32(out_shape, out32)?
+        }
+        fail bonnx_engine.Error.UnsupportedDType { dtype: dtype.to_onnx() }
+    }
+    fail bonnx_engine.Error.UnsupportedDType { dtype: probs.dtype().to_onnx() }
+}
+
+// ---------------------------------------------------------------------------
+// Unique
+// ---------------------------------------------------------------------------
+
+priv fn unique_flat_generic<T: std.Copy + std.Eq + std.Ord>(
+    src: [T],
+    sorted: bool,
+) -> (Vec<T>, Vec<i64>, Vec<i64>, Vec<i64>) {
+    let n = src.len()
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { order.push(i) }
+    order.sort_by(|a: u64, b: u64| -> std.Ordering {
+        let c = std.Ord.cmp(src[a], src[b])
+        if c is .Equal { std.Ord.cmp(a, b) } else { c }
+    })
+    let gids: Vec<i64> = Vec.filled(n, -1i64)
+    let values: Vec<T> = Vec.new<T>()
+    let first: Vec<i64> = Vec.new<i64>()
+    let counts: Vec<i64> = Vec.new<i64>()
+    let pos = 0u64
+    let gid = 0u64
+    while pos < n {
+        let orig0 = order[pos]
+        let val = src[orig0]
+        let cnt = 0i64
+        let min_idx = orig0
+        while pos < n && src[order[pos]] == val {
+            let orig = order[pos]
+            gids[orig] = gid.to_i64()
+            cnt += 1i64
+            if orig < min_idx { min_idx = orig }
+            pos += 1u64
+        }
+        values.push(val.clone())
+        first.push(min_idx.to_i64())
+        counts.push(cnt)
+        gid += 1u64
+    }
+    let num_groups = values.len()
+    let inverse: Vec<i64> = Vec.filled(n, 0i64)
+    if sorted {
+        for i in 0..n { inverse[i] = gids[i] }
+        return (values, first, inverse, counts)
+    }
+    let gorder: Vec<u64> = Vec.with_capacity(num_groups)
+    for g in 0..num_groups { gorder.push(g) }
+    gorder.sort_by(|a: u64, b: u64| -> std.Ordering { std.Ord.cmp(first[a], first[b]) })
+    let y: Vec<T> = Vec.with_capacity(num_groups)
+    let indices: Vec<i64> = Vec.with_capacity(num_groups)
+    let counts_out: Vec<i64> = Vec.with_capacity(num_groups)
+    let remap: Vec<i64> = Vec.filled(num_groups, 0i64)
+    for newp in 0..num_groups {
+        let old = gorder[newp]
+        remap[old] = newp.to_i64()
+        y.push(values[old].clone())
+        indices.push(first[old])
+        counts_out.push(counts[old])
+    }
+    for i in 0..n { inverse[i] = remap[gids[i].to_u64()] }
+    (y, indices, inverse, counts_out)
+}
+
+@inline
+priv fn axis_slice_cmp<T: std.Ord>(
+    src: [T],
+    a: u64,
+    b: u64,
+    outer: u64,
+    axis_dim: u64,
+    inner: u64,
+) -> std.Ordering {
+    for o in 0..outer {
+        for j in 0..inner {
+            let x = src[(o * axis_dim + a) * inner + j]
+            let y = src[(o * axis_dim + b) * inner + j]
+            let c = std.Ord.cmp(x, y)
+            if !(c is .Equal) { return c }
+        }
+    }
+    std.Ordering.Equal
+}
+
+priv fn unique_axis_generic<T: std.Copy + std.Eq + std.Ord>(
+    src: [T],
+    dims: [u64],
+    axis: u64,
+    sorted: bool,
+) -> (Vec<T>, Vec<i64>, Vec<i64>, Vec<i64>, Vec<u64>) {
+    let rank = dims.len()
+    let axis_dim = dims[axis]
+    let outer = bonnx_engine.product_dims(dims, 0u64, axis)
+    let inner = bonnx_engine.product_dims(dims, axis + 1u64, rank)
+    let order: Vec<u64> = Vec.with_capacity(axis_dim)
+    for i in 0..axis_dim { order.push(i) }
+    order.sort_by(|a: u64, b: u64| -> std.Ordering {
+        let c = axis_slice_cmp(src, a, b, outer, axis_dim, inner)
+        if c is .Equal { std.Ord.cmp(a, b) } else { c }
+    })
+    let gids: Vec<i64> = Vec.filled(axis_dim, -1i64)
+    let slice_src: Vec<u64> = Vec.new<u64>()
+    let first: Vec<i64> = Vec.new<i64>()
+    let counts: Vec<i64> = Vec.new<i64>()
+    let pos = 0u64
+    let gid = 0u64
+    while pos < axis_dim {
+        let ref_slice = order[pos]
+        let cnt = 0i64
+        let min_idx = ref_slice
+        while pos < axis_dim && axis_slice_cmp(src, ref_slice, order[pos], outer, axis_dim, inner) is .Equal {
+            let orig = order[pos]
+            gids[orig] = gid.to_i64()
+            cnt += 1i64
+            if orig < min_idx { min_idx = orig }
+            pos += 1u64
+        }
+        slice_src.push(ref_slice)
+        first.push(min_idx.to_i64())
+        counts.push(cnt)
+        gid += 1u64
+    }
+    let num_groups = slice_src.len()
+    let group_rep: Vec<u64> = Vec.with_capacity(num_groups)
+    let indices: Vec<i64> = Vec.with_capacity(num_groups)
+    let counts_out: Vec<i64> = Vec.with_capacity(num_groups)
+    let remap: Vec<i64> = Vec.filled(num_groups, 0i64)
+    if sorted {
+        for g in 0..num_groups {
+            group_rep.push(slice_src[g])
+            indices.push(first[g])
+            counts_out.push(counts[g])
+            remap[g] = g.to_i64()
+        }
+    } else {
+        let gorder: Vec<u64> = Vec.with_capacity(num_groups)
+        for g in 0..num_groups { gorder.push(g) }
+        gorder.sort_by(|a: u64, b: u64| -> std.Ordering { std.Ord.cmp(first[a], first[b]) })
+        for newp in 0..num_groups {
+            let old = gorder[newp]
+            remap[old] = newp.to_i64()
+            group_rep.push(slice_src[old])
+            indices.push(first[old])
+            counts_out.push(counts[old])
+        }
+    }
+    let inverse: Vec<i64> = Vec.filled(axis_dim, 0i64)
+    for i in 0..axis_dim { inverse[i] = remap[gids[i].to_u64()] }
+    let out_dims: Vec<u64> = dims.to_vec()
+    out_dims[axis] = num_groups
+    let out: Vec<T> = Vec.with_capacity(outer * num_groups * inner)
+    for o in 0..outer {
+        for g in 0..num_groups {
+            let s = group_rep[g]
+            let base = (o * axis_dim + s) * inner
+            for j in 0..inner { out.push(src[base + j].clone()) }
+        }
+    }
+    (out, indices, inverse, counts_out, out_dims)
+}
+
+pub fn unique_tensor(
+    x: bonnx_core.Tensor,
+    axis: Option<i64>,
+    sorted: bool,
+) -> (bonnx_core.Tensor, bonnx_core.Tensor, bonnx_core.Tensor, bonnx_core.Tensor) fails { bonnx_engine.Error, bonnx_core.Error } {
+    let dims = x.shape.dims()
+    if axis is .Some(a) {
+        let ax = x.shape.axis(a) ?? fail bonnx_engine.Error.InvalidNode { what: "Unique axis out of range" }
+        match x.dtype() {
+            .F32 => {
+                let src = x.f32_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f32 view" }
+                let (y, idx, inv, cnt, out_dims) = unique_axis_generic(src, dims, ax, sorted)
+                let out_shape = bonnx_core.Shape.new(out_dims)
+                (bonnx_core.Tensor.f32(out_shape.clone(), y)?, bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(idx.len()), idx)?, bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(inv.len()), inv)?, bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(cnt.len()), cnt)?, )
+            },
+            .F64 => {
+                let src = x.f64_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f64 view" }
+                let (y, idx, inv, cnt, out_dims) = unique_axis_generic(src, dims, ax, sorted)
+                let out_shape = bonnx_core.Shape.new(out_dims)
+                (bonnx_core.Tensor.f64(out_shape.clone(), y)?, bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(idx.len()), idx)?, bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(inv.len()), inv)?, bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(cnt.len()), cnt)?)
+            },
+            .I64 => {
+                let src = x.i64_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing i64 view" }
+                let (y, idx, inv, cnt, out_dims) = unique_axis_generic(src, dims, ax, sorted)
+                let out_shape = bonnx_core.Shape.new(out_dims)
+                (bonnx_core.Tensor.i64(out_shape.clone(), y)?, bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(idx.len()), idx)?, bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(inv.len()), inv)?, bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(cnt.len()), cnt)?)
+            },
+            .I32 => {
+                let src = x.i32_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing i32 view" }
+                let (y, idx, inv, cnt, out_dims) = unique_axis_generic(src, dims, ax, sorted)
+                let out_shape = bonnx_core.Shape.new(out_dims)
+                (bonnx_core.Tensor.i32(out_shape.clone(), y)?, bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(idx.len()), idx)?, bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(inv.len()), inv)?, bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(cnt.len()), cnt)?)
+            },
+            .I8 => {
+                let src = x.i8_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing i8 view" }
+                let (y, idx, inv, cnt, out_dims) = unique_axis_generic(src, dims, ax, sorted)
+                let out_shape = bonnx_core.Shape.new(out_dims)
+                (bonnx_core.Tensor.i8(out_shape.clone(), y)?, bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(idx.len()), idx)?, bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(inv.len()), inv)?, bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(cnt.len()), cnt)?)
+            },
+            .U8 => {
+                let src = x.u8_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing u8 view" }
+                let (y, idx, inv, cnt, out_dims) = unique_axis_generic(src, dims, ax, sorted)
+                let out_shape = bonnx_core.Shape.new(out_dims)
+                (bonnx_core.Tensor.u8(out_shape.clone(), y)?, bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(idx.len()), idx)?, bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(inv.len()), inv)?, bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(cnt.len()), cnt)?)
+            },
+            _ => fail bonnx_engine.Error.UnsupportedDType { dtype: x.dtype().to_onnx() },
+        }
+    } else {
+        match x.dtype() {
+            .F32 => {
+                let src = x.f32_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f32 view" }
+                let (y, idx, inv, cnt) = unique_flat_generic(src, sorted)
+                (bonnx_core.Tensor.f32(bonnx_core.Shape.of_1(y.len()), y)?, bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(idx.len()), idx)?, bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(inv.len()), inv)?, bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(cnt.len()), cnt)?)
+            },
+            .F64 => {
+                let src = x.f64_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f64 view" }
+                let (y, idx, inv, cnt) = unique_flat_generic(src, sorted)
+                (bonnx_core.Tensor.f64(bonnx_core.Shape.of_1(y.len()), y)?, bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(idx.len()), idx)?, bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(inv.len()), inv)?, bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(cnt.len()), cnt)?)
+            },
+            .I64 => {
+                let src = x.i64_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing i64 view" }
+                let (y, idx, inv, cnt) = unique_flat_generic(src, sorted)
+                (bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(y.len()), y)?, bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(idx.len()), idx)?, bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(inv.len()), inv)?, bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(cnt.len()), cnt)?)
+            },
+            .I32 => {
+                let src = x.i32_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing i32 view" }
+                let (y, idx, inv, cnt) = unique_flat_generic(src, sorted)
+                (bonnx_core.Tensor.i32(bonnx_core.Shape.of_1(y.len()), y)?, bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(idx.len()), idx)?, bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(inv.len()), inv)?, bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(cnt.len()), cnt)?)
+            },
+            .I8 => {
+                let src = x.i8_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing i8 view" }
+                let (y, idx, inv, cnt) = unique_flat_generic(src, sorted)
+                (bonnx_core.Tensor.i8(bonnx_core.Shape.of_1(y.len()), y)?, bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(idx.len()), idx)?, bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(inv.len()), inv)?, bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(cnt.len()), cnt)?)
+            },
+            .U8 => {
+                let src = x.u8_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing u8 view" }
+                let (y, idx, inv, cnt) = unique_flat_generic(src, sorted)
+                (bonnx_core.Tensor.u8(bonnx_core.Shape.of_1(y.len()), y)?, bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(idx.len()), idx)?, bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(inv.len()), inv)?, bonnx_core.Tensor.i64(bonnx_core.Shape.of_1(cnt.len()), cnt)?)
+            },
+            _ => fail bonnx_engine.Error.UnsupportedDType { dtype: x.dtype().to_onnx() },
+        }
+    }
+}

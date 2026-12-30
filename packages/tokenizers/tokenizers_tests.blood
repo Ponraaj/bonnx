@@ -1,0 +1,291 @@
+namespace bonnx_tokenizers
+
+priv fn tiny_tokenizer() -> bonnx_wordpiece.WordPiece fails { bonnx_wordpiece.Error, std.json.Bad } {
+    let json = """
+    {
+      "model": {
+        "type": "WordPiece",
+        "unk_token": "[UNK]",
+        "continuing_subword_prefix": "##",
+        "max_input_chars_per_word": 100,
+        "vocab": {
+          "[PAD]": 0, "[UNK]": 100, "[CLS]": 101, "[SEP]": 102,
+          "un": 10, "##aff": 20, "##able": 30, "hello": 40, "world": 50, ",": 60, "##s": 70,
+          "play": 80, "##ing": 90, "café": 110, "cafe": 120
+        }
+      }
+    }
+    """
+    bonnx_wordpiece.WordPiece.from_tokenizer_json(json, 512u64)?
+}
+
+test "wordpiece encodes greedy subwords and special tokens" {
+    let wp = tiny_tokenizer()?
+    assert wp.vocab_size() == 15u64
+    assert wp.unk_id() == 100i64
+    assert wp.cls_id() == 101i64
+    assert wp.sep_id() == 102i64
+    let enc = wp.encode("Unaffable hello, world", 512u64)
+    assert enc.ids == [101i64, 10i64, 20i64, 30i64, 40i64, 60i64, 50i64, 102i64]
+    assert enc.tokens == ["[CLS]", "un", "##aff", "##able", "hello", ",", "world", "[SEP]"]
+    assert enc.type_ids == [0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64]
+    assert enc.attention_mask == [1i64, 1i64, 1i64, 1i64, 1i64, 1i64, 1i64, 1i64]
+}
+
+test "wordpiece lowers text, isolates punctuation, and maps unknown words" {
+    let wp = tiny_tokenizer()?
+    let enc = wp.encode("HELLO, elsewhere!", 512u64)
+    assert enc.ids == [101i64, 40i64, 60i64, 100i64, 100i64, 102i64]
+    assert enc.tokens == ["[CLS]", "hello", ",", "[UNK]", "[UNK]", "[SEP]"]
+    assert wp.token_to_id("world") == Option.Some(50i64)
+    assert wp.id_to_token(30i64) == Option.Some("##able")
+    assert wp.id_to_token(999i64) == Option.None
+}
+
+test "wordpiece truncates to max length and decodes continuation pieces" {
+    let wp = tiny_tokenizer()?
+    let enc = wp.encode("hello world, unaffable", 4u64)
+    assert enc.ids.len() == 4u64
+    assert enc.ids[0] == 101i64 && enc.ids[3] == 102i64
+    assert enc.ids == [101i64, 40i64, 50i64, 102i64]
+    assert wp.decode([101i64, 10i64, 20i64, 30i64, 102i64], true) == "unaffable"
+    assert wp.decode([101i64, 40i64, 60i64, 50i64, 102i64], true) == "hello , world"
+}
+
+test "wordpiece normalizes unicode lowercase, accents and cjk isolation" {
+    let wp = tiny_tokenizer()?
+    assert bonnx_wordpiece.normalize("  Hello\n\tWorld  ", bonnx_wordpiece.Config {}) == "hello world"
+    assert bonnx_wordpiece.normalize("café", bonnx_wordpiece.Config {}) == "cafe"
+    assert bonnx_wordpiece.normalize("CAFÉ", bonnx_wordpiece.Config {}) == "cafe"
+    assert bonnx_wordpiece.normalize("e\u{0301}", bonnx_wordpiece.Config {}) == "e"
+    assert bonnx_wordpiece.normalize("café", bonnx_wordpiece.Config { strip_accents: false }) == "café"
+    let enc = wp.encode("café", 512u64)
+    assert enc.ids == [101i64, 120i64, 102i64]
+    assert wp.encode("cafe", 512u64).ids == [101i64, 120i64, 102i64]
+    let cjk = wp.encode("hello中", 512u64)
+    assert cjk.ids == [101i64, 40i64, 100i64, 102i64]
+}
+
+test "pair encoding assigns segment ids and truncates longest first" {
+    let wp = tiny_tokenizer()?
+    let enc = wp.encode_pair("hello", "world", 512u64)
+    assert enc.ids == [101i64, 40i64, 102i64, 50i64, 102i64]
+    assert enc.tokens == ["[CLS]", "hello", "[SEP]", "world", "[SEP]"]
+    assert enc.type_ids == [0i64, 0i64, 0i64, 1i64, 1i64]
+    assert enc.attention_mask == [1i64, 1i64, 1i64, 1i64, 1i64]
+    let short = wp.encode_pair("hello world", "unaffable", 5u64)
+    assert short.ids.len() <= 5u64
+    assert short.ids[0] == 101i64 && short.ids[short.ids.len() - 1u64] == 102i64
+    assert short.type_ids[0] == 0i64 && short.type_ids[short.type_ids.len() - 1u64] == 1i64
+}
+
+test "padding and batch encoding produce aligned masks" {
+    let wp = tiny_tokenizer()?
+    let enc = wp.encode_pair("hello", "world", 512u64)
+    let padded = wp.pad(enc, 7u64)
+    assert padded.ids.len() == 7u64
+    assert padded.ids[5] == 0i64 && padded.ids[6] == 0i64
+    assert padded.attention_mask == [1i64, 1i64, 1i64, 1i64, 1i64, 0i64, 0i64]
+    assert padded.tokens[6] == "[PAD]"
+    let batch = wp.encode_batch(["hello", "hello world"], 512u64, true)
+    assert batch.len() == 2u64
+    assert batch[0].ids.len() == batch[1].ids.len()
+    assert batch[0].ids.len() == 4u64
+    assert batch[0].attention_mask == [1i64, 1i64, 1i64, 0i64]
+    assert batch[1].attention_mask == [1i64, 1i64, 1i64, 1i64]
+    let unpadded = wp.encode_batch(["hello", "hello world"], 512u64, false)
+    assert unpadded[0].ids.len() == 3u64 && unpadded[1].ids.len() == 4u64
+}
+
+priv fn tiny_bpe_tokenizer() -> Bpe fails { bonnx_wordpiece.Error, std.json.Bad } {
+    let json = "{\"added_tokens\":[{\"id\":18,\"content\":\"<|endoftext|>\",\"special\":true}],\"model\":{\"type\":\"BPE\",\"vocab\":{\"<unk>\":17,\"h\":0,\"e\":1,\"l\":2,\"o\":3,\"Ġ\":4,\"w\":5,\"r\":6,\"d\":7,\"he\":8,\"ll\":9,\"hell\":10,\"hello\":11,\"Ġw\":12,\"Ġwo\":13,\"Ġwor\":14,\"Ġworl\":15,\"Ġworld\":16},\"merges\":[\"h e\",\"l l\",\"he ll\",\"hell o\",\"Ġ w\",\"Ġw o\",\"Ġwo r\",\"Ġwor l\",\"Ġworl d\"]}}"
+    assert tokenizer_model_type(json)? == "BPE"
+    Bpe.from_tokenizer_json(json, 512u64)?
+}
+
+test "byte-level BPE applies merges, added tokens and decode" {
+    let bp = tiny_bpe_tokenizer()?
+    let enc = bp.encode("hello world", 512u64)
+    assert enc.ids == [11i64, 16i64]
+    assert enc.tokens == ["hello", "Ġworld"]
+    assert enc.attention_mask == [1i64, 1i64]
+    assert bp.decode([11i64, 16i64], true) == "hello world"
+    let special = bp.encode("hello<|endoftext|>world", 512u64)
+    assert special.ids[0] == 11i64
+    assert special.ids[1] == 18i64
+    assert special.tokens[1] == "<|endoftext|>"
+    assert bp.decode(special.ids.view_of(), false) == "hello<|endoftext|>world"
+    assert bp.decode(special.ids.view_of(), true) == "helloworld"
+    let padded = bp.pad(enc, 4u64)
+    assert padded.ids.len() == 4u64
+    assert padded.attention_mask == [1i64, 1i64, 0i64, 0i64]
+    let batch = bp.encode_batch(["hello", "hello world"], 512u64, true)
+    assert batch[0].ids.len() == batch[1].ids.len()
+    assert bp.token_to_id("hello") == Option.Some(11i64)
+    assert bp.id_to_token(16i64) == Option.Some("Ġworld")
+}
+
+priv fn tiny_unigram_tokenizer() -> Unigram fails { bonnx_wordpiece.Error, std.json.Bad } {
+    let json = """
+    {
+      "added_tokens": [
+        {"id": 9, "content": "<|endoftext|>", "special": true}
+      ],
+      "truncation": {"max_length": 4},
+      "padding": {"strategy": "Fixed", "length": 6, "direction": "Left", "pad_id": 0},
+      "model": {
+        "type": "Unigram",
+        "unk_id": 1,
+        "byte_fallback": true,
+        "vocab": [
+          ["<pad>", 0.0],
+          ["<unk>", -10.0],
+          ["<s>", 0.0],
+          ["</s>", 0.0],
+          ["▁hello", -1.0],
+          ["▁world", -1.0],
+          ["▁", -5.0],
+          ["h", -2.0],
+          ["e", -2.0],
+          ["l", -2.0],
+          ["o", -2.0],
+          ["<0x7A>", -3.0],
+          ["z", -9.0]
+        ]
+      }
+    }
+    """
+    assert tokenizer_model_type(json)? == "Unigram"
+    Unigram.from_tokenizer_json(json, 512u64)?
+}
+
+test "unigram tokenizer runs Viterbi segmentation, added tokens, decode and padding" {
+    let ug = tiny_unigram_tokenizer()?
+    assert ug.vocab_size() >= 12u64
+    let enc = ug.encode("hello world", 512u64)
+    assert enc.ids == [4i64, 5]
+    assert enc.tokens == ["▁hello", "▁world"]
+    assert ug.decode(enc.ids.view_of(), true) == "hello world"
+    let special = ug.encode("hello<|endoftext|>world", 512u64)
+    assert special.ids == [4i64, 9, 5]
+    assert ug.decode(special.ids.view_of(), true) == "hello world"
+    // byte fallback is preferred over a low-scoring unknown-like token for unsupported segmentation
+    let zenc = ug.encode("z", 512u64)
+    assert zenc.ids == [6i64, 11]
+    assert ug.decode(zenc.ids.view_of(), false) == "z"
+    // truncation config max_length=4 applies when encode uses max_length 0
+    let trunc = ug.encode("hello world", 0u64)
+    assert trunc.ids.len() <= 4u64
+    // left padding from tokenizer.json padding config
+    let batch = ug.encode_batch(["hello", "hello world"], 512u64, true)
+    assert batch[0].ids.len() == 6u64 && batch[1].ids.len() == 6u64
+    assert batch[0].attention_mask == [0i64, 0, 0, 0, 0, 1]
+    assert batch[1].attention_mask == [0i64, 0, 0, 0, 1, 1]
+    assert batch[0].ids == [0i64, 0, 0, 0, 0, 4]
+    assert batch[1].ids == [0i64, 0, 0, 0, 4, 5]
+    assert ug.token_to_id("▁hello") == Option.Some(4i64)
+    assert ug.id_to_token(5i64) == Option.Some("▁world")
+    assert ug.id_to_token(999i64) == Option.None
+    let pair = ug.encode_pair("hello", "world", 512u64)
+    assert pair.ids == [4i64, 5i64]
+    assert pair.type_ids == [0i64, 1i64]
+    assert pair.attention_mask == [1i64, 1i64]
+    let pair_trunc = ug.encode_pair("hello world", "hello world", 0u64)
+    assert pair_trunc.ids.len() <= 4u64
+}
+
+test "bpe encode_pair assigns segment ids and respects truncation" {
+    let bp = tiny_bpe_tokenizer()?
+    let pair = bp.encode_pair("hello", "world", 512u64)
+    assert pair.ids == [11i64, 5i64, 3i64, 6i64, 2i64, 7i64]
+    assert pair.type_ids == [0i64, 1i64, 1i64, 1i64, 1i64, 1i64]
+    assert pair.attention_mask == [1i64, 1i64, 1i64, 1i64, 1i64, 1i64]
+    let short = bp.encode_pair("hello world", "hello world", 3u64)
+    assert short.ids.len() == 3u64
+    assert short.type_ids[0] == 0i64
+    assert short.type_ids[2] == 1i64
+}
+
+test "wordpiece encode and encode_pair honor configured max_length when 0" {
+    let json = """
+    {
+      "truncation": {"max_length": 4},
+      "model": {
+        "type": "WordPiece",
+        "unk_token": "[UNK]",
+        "vocab": {
+          "[PAD]": 0, "[UNK]": 100, "[CLS]": 101, "[SEP]": 102,
+          "hello": 40, "world": 50
+        }
+      }
+    }
+    """
+    let wp = bonnx_wordpiece.WordPiece.from_tokenizer_json(json, 512u64)?
+    let enc = wp.encode("hello world hello world", 0u64)
+    assert enc.ids.len() == 4u64
+    assert enc.ids == [101i64, 40i64, 50i64, 102i64]
+    let pair = wp.encode_pair("hello world", "hello world", 0u64)
+    assert pair.ids.len() == 4u64
+    assert pair.ids[0] == 101i64 && pair.ids[pair.ids.len() - 1u64] == 102i64
+}
+
+test "normalize strips complete Unicode Cc/Cf control characters while preserving whitespace" {
+    let raw: str = ""
+    raw.push("a\x01\x07\x7fb\tc\u{00ad}\u{200b}\u{061c}\u{feff}\u{e0041}d\u{fffd}\ne")
+    let out = bonnx_wordpiece.normalize(raw, bonnx_wordpiece.Config {})
+    assert out == "ab cd e"
+}
+
+priv fn sp_piece_bytes(piece: str, score: f32, ptype: u8) -> Vec<u8> {
+    let inner: Vec<u8> = Vec.new<u8>()
+    inner.push(10u8) // field 1 (string), wire 2
+    inner.push(piece.len().to_u8())
+    for i in 0..piece.len() { inner.push(piece.byte(i)) }
+    inner.push(21u8) // field 2 (float), wire 5
+    let bits = score.to_bits()
+    inner.push((bits & 255u32).to_u8())
+    inner.push(((bits >> 8u32) & 255u32).to_u8())
+    inner.push(((bits >> 16u32) & 255u32).to_u8())
+    inner.push(((bits >> 24u32) & 255u32).to_u8())
+    inner.push(24u8) // field 3 (enum), wire 0
+    inner.push(ptype)
+    let out: Vec<u8> = Vec.new<u8>()
+    out.push(10u8) // ModelProto.pieces (field 1), wire 2
+    out.push(inner.len().to_u8())
+    for b in move inner { out.push(b) }
+    out
+}
+
+test "Unigram.from_model_bytes decodes binary SentencePiece ModelProto" {
+    let raw: Vec<u8> = Vec.new<u8>()
+    for b in move sp_piece_bytes("<unk>", 0.0f32, 2u8) { raw.push(b) }
+    for b in move sp_piece_bytes("▁hello", -1.0f32, 1u8) { raw.push(b) }
+    for b in move sp_piece_bytes("▁world", -1.2f32, 1u8) { raw.push(b) }
+    for b in move sp_piece_bytes("<pad>", 0.0f32, 3u8) { raw.push(b) }
+    let sp = Unigram.from_model_bytes(raw.view_of(), 16u64)?
+    assert sp.vocab_size() == 4u64
+    assert sp.unk_id() == 0i64
+    let enc = sp.encode("hello world", 16u64)
+    assert enc.ids == [1i64, 2i64]
+    assert sp.decode(enc.ids.view_of(), true) == "hello world"
+}
+
+test "normalize performs full canonical NFD multi-codepoint decomposition" {
+    // Hangul "가" (U+AC00) -> L (U+1100) + V (U+1161)
+    assert bonnx_wordpiece.normalize("\u{ac00}", bonnx_wordpiece.Config {}) == "\u{1100}\u{1161}"
+    // Hangul "한" (U+D55C) -> L (U+1112) + V (U+1161) + T (U+11AB)
+    assert bonnx_wordpiece.normalize("\u{d55c}", bonnx_wordpiece.Config {}) == "\u{1112}\u{1161}\u{11ab}"
+    // Tamil vowel sign O (U+0BCA) -> U+0BC6 + U+0BBE
+    assert bonnx_wordpiece.normalize("\u{0bca}", bonnx_wordpiece.Config {}) == "\u{0bc6}\u{0bbe}"
+    // Combining-mark-only canonical decomposition (U+0344) strips cleanly
+    assert bonnx_wordpiece.normalize("a\u{0344}b", bonnx_wordpiece.Config {}) == "ab"
+}
+
+test "BPE accepts array pair merges and Tokenizer dispatches" {
+    let json = r#"{"model":{"type":"BPE","vocab":{"<unk>":0,"h":1,"i":2,"hi":3,"!":4},"merges":[["h","i"]]}}"#
+    let tok = Tokenizer.from_tokenizer_json(json, 16u64)?
+    assert tok.vocab_size() == 5u64
+    let enc = tok.encode("hi!", 16u64)
+    assert enc.ids == [3i64, 4i64]
+    assert tok.decode(enc.ids.view_of(), true) == "hi!"
+}

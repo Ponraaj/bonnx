@@ -1,0 +1,64 @@
+# Blood workspace cache
+.blood/
+
+# Built binaries and generated headers at repo root
+/bonnx
+/bonnx-embed
+/bonnx_cli
+/bonnx_slim
+/bonnx_bench
+/bonnx.h
+/*.wasm
+/libbonnx.so
+/libbonnx.dylib
+
+# Staged npm platform binaries (populated at publish time)
+packages/executables/*/bin/
+packages/executables/*/lib/
+packages/executables/*/include/
+apps/cli/bin/bonnx-native
+
+# PGO profiles
+*.profraw
+*.profdata
+
+# Generic native build artifacts
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+*.so
+*.dylib
+
+# Model weights and bundles (never commit large binary models)
+*.onnx
+*.onnx.gz
+*.onnx.zst
+*.bonnx
+
+# JavaScript / TypeScript / Cloudflare
+node_modules/
+.wrangler/
+.cloudflare/
+dist/
+.next/
+out/
+.env*
+!.env.example
+.dev.vars*
+!.dev.vars.example
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+sdk/python/src/bonnx/_lib/
+sdk/python/build/
+sdk/python/dist/
+
+# OS / editor noise
+.DS_Store

@@ -1,0 +1,5 @@
+/// Core tensor types, shapes, dtypes and errors for the bonnx ONNX ecosystem.
+Package {
+    name: "bonnx_core"
+    caps: []
+}

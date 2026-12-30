@@ -1,0 +1,792 @@
+namespace bonnx_runtime
+
+// ONNX preview training optimizers and experimental operators. The training
+// operators follow the per-element pseudo-code in the ONNX preview.training
+// schemas. Multiple optimized tensors are processed independently.
+
+priv fn preview_scalar(t: bonnx_core.Tensor) -> f64 fails { bonnx_engine.Error } {
+    if t.numel() != 1u64 { fail bonnx_engine.Error.InvalidNode { what: "training scalar input must have one element" } }
+    match t.dtype() {
+        .F32 => (t.f32_view() ?? [])[0].to_f64(),
+        .F64 => (t.f64_view() ?? [])[0],
+        .I64 => (t.i64_view() ?? [])[0].to_f64(),
+        .I32 => (t.i32_view() ?? [])[0].to_f64(),
+        _ => fail bonnx_engine.Error.UnsupportedDType { dtype: t.dtype().to_onnx() },
+    }
+}
+
+priv fn preview_values(t: bonnx_core.Tensor) -> Vec<f64> fails { bonnx_engine.Error } {
+    let out: Vec<f64> = Vec.with_capacity(t.numel())
+    match t.dtype() {
+        .F32 => { for v in t.f32_view() ?? [] { out.push(v.to_f64()) } },
+        .F64 => { for v in t.f64_view() ?? [] { out.push(v) } },
+        _ => fail bonnx_engine.Error.UnsupportedDType { dtype: t.dtype().to_onnx() },
+    }
+    out
+}
+
+priv fn preview_tensor_like(
+    template: bonnx_core.Tensor,
+    move data: Vec<f64>,
+) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    if data.len() != (template.shape.numel() ?? 0u64) {
+        fail bonnx_engine.Error.InvalidNode { what: "training output length mismatch" }
+    }
+    match template.dtype() {
+        .F32 => {
+            let out: Vec<f32> = Vec.with_capacity(data.len())
+            for v in data { out.push(v.to_f32()) }
+            bonnx_core.Tensor.f32(template.shape.clone(), out)?
+        },
+        .F64 => bonnx_core.Tensor.f64(template.shape.clone(), move data)?,
+        _ => fail bonnx_engine.Error.UnsupportedDType { dtype: template.dtype().to_onnx() },
+    }
+}
+
+pub fn adagrad_tensors(
+    r: bonnx_core.Tensor,
+    t: bonnx_core.Tensor,
+    xs: [view bonnx_core.Tensor],
+    gs: [view bonnx_core.Tensor],
+    hs: [view bonnx_core.Tensor],
+    norm_coefficient: f64,
+    epsilon: f64,
+    decay_factor: f64,
+) -> Vec<bonnx_core.Tensor> fails { bonnx_engine.Error, bonnx_core.Error } {
+    if xs.len() == 0u64 || xs.len() != gs.len() || xs.len() != hs.len() {
+        fail bonnx_engine.Error.InvalidNode { what: "Adagrad input groups mismatch" }
+    }
+    let rv = preview_scalar(r)?
+    let tv = preview_scalar(t)?
+    let r_adj = rv / (1.0f64 + tv * decay_factor)
+    let xs_new: Vec<bonnx_core.Tensor> = Vec.with_capacity(xs.len())
+    let hs_new: Vec<bonnx_core.Tensor> = Vec.with_capacity(hs.len())
+    for i in 0..xs.len() {
+        let x = preview_values(xs[i])?
+        let g = preview_values(gs[i])?
+        let h = preview_values(hs[i])?
+        let n = x.len()
+        if g.len() != n || h.len() != n {
+            fail bonnx_engine.Error.InvalidNode { what: "Adagrad tensor shape mismatch" }
+        }
+        let out_x: Vec<f64> = Vec.with_capacity(n)
+        let out_h: Vec<f64> = Vec.with_capacity(n)
+        for k in 0..n {
+            let g_reg = norm_coefficient * x[k] + g[k]
+            let h_new = h[k] + g_reg * g_reg
+            let h_sqrt = std.f64.sqrt(h_new) + epsilon
+            out_x.push(x[k] - r_adj * g_reg / h_sqrt)
+            out_h.push(h_new)
+        }
+        xs_new.push(preview_tensor_like(xs[i], move out_x)?)
+        hs_new.push(preview_tensor_like(hs[i], move out_h)?)
+    }
+    let result: Vec<bonnx_core.Tensor> = Vec.with_capacity(xs.len() + hs.len())
+    for v in move xs_new { result.push(v) }
+    for v in move hs_new { result.push(v) }
+    result
+}
+
+pub fn adam_tensors(
+    r: bonnx_core.Tensor,
+    t: bonnx_core.Tensor,
+    xs: [view bonnx_core.Tensor],
+    gs: [view bonnx_core.Tensor],
+    vs: [view bonnx_core.Tensor],
+    hs: [view bonnx_core.Tensor],
+    norm_coefficient: f64,
+    norm_coefficient_post: f64,
+    alpha: f64,
+    beta: f64,
+    epsilon: f64,
+) -> Vec<bonnx_core.Tensor> fails { bonnx_engine.Error, bonnx_core.Error } {
+    if xs.len() == 0u64 || xs.len() != gs.len() || xs.len() != vs.len() || xs.len() != hs.len() {
+        fail bonnx_engine.Error.InvalidNode { what: "Adam input groups mismatch" }
+    }
+    let rv = preview_scalar(r)?
+    let tv = preview_scalar(t)?
+    let r_adj = if tv > 0.0f64 {
+        rv * std.f64.sqrt(1.0f64 - std.f64.pow(beta, tv)) / (1.0f64 - std.f64.pow(alpha, tv))
+    } else {
+        rv
+    }
+    let xs_new: Vec<bonnx_core.Tensor> = Vec.with_capacity(xs.len())
+    let vs_new: Vec<bonnx_core.Tensor> = Vec.with_capacity(vs.len())
+    let hs_new: Vec<bonnx_core.Tensor> = Vec.with_capacity(hs.len())
+    for i in 0..xs.len() {
+        let x = preview_values(xs[i])?
+        let g = preview_values(gs[i])?
+        let v = preview_values(vs[i])?
+        let h = preview_values(hs[i])?
+        let n = x.len()
+        if g.len() != n || v.len() != n || h.len() != n {
+            fail bonnx_engine.Error.InvalidNode { what: "Adam tensor shape mismatch" }
+        }
+        let out_x: Vec<f64> = Vec.with_capacity(n)
+        let out_v: Vec<f64> = Vec.with_capacity(n)
+        let out_h: Vec<f64> = Vec.with_capacity(n)
+        for k in 0..n {
+            let g_reg = norm_coefficient * x[k] + g[k]
+            let v_new = alpha * v[k] + (1.0f64 - alpha) * g_reg
+            let h_new = beta * h[k] + (1.0f64 - beta) * g_reg * g_reg
+            let h_sqrt = std.f64.sqrt(h_new) + epsilon
+            let x_new = x[k] - r_adj * (v_new / h_sqrt)
+            out_x.push((1.0f64 - norm_coefficient_post) * x_new)
+            out_v.push(v_new)
+            out_h.push(h_new)
+        }
+        xs_new.push(preview_tensor_like(xs[i], move out_x)?)
+        vs_new.push(preview_tensor_like(vs[i], move out_v)?)
+        hs_new.push(preview_tensor_like(hs[i], move out_h)?)
+    }
+    let result: Vec<bonnx_core.Tensor> = Vec.with_capacity(xs.len() * 3u64)
+    for v in move xs_new { result.push(v) }
+    for v in move vs_new { result.push(v) }
+    for v in move hs_new { result.push(v) }
+    result
+}
+
+pub fn momentum_tensors(
+    r: bonnx_core.Tensor,
+    t: bonnx_core.Tensor,
+    xs: [view bonnx_core.Tensor],
+    gs: [view bonnx_core.Tensor],
+    vs: [view bonnx_core.Tensor],
+    norm_coefficient: f64,
+    alpha: f64,
+    beta: f64,
+    nesterov: bool,
+) -> Vec<bonnx_core.Tensor> fails { bonnx_engine.Error, bonnx_core.Error } {
+    if xs.len() == 0u64 || xs.len() != gs.len() || xs.len() != vs.len() {
+        fail bonnx_engine.Error.InvalidNode { what: "Momentum input groups mismatch" }
+    }
+    let rv = preview_scalar(r)?
+    let tv = preview_scalar(t)?
+    let beta_adj = if tv > 0.0f64 { beta } else { 1.0f64 }
+    let xs_new: Vec<bonnx_core.Tensor> = Vec.with_capacity(xs.len())
+    let vs_new: Vec<bonnx_core.Tensor> = Vec.with_capacity(vs.len())
+    for i in 0..xs.len() {
+        let x = preview_values(xs[i])?
+        let g = preview_values(gs[i])?
+        let v = preview_values(vs[i])?
+        let n = x.len()
+        if g.len() != n || v.len() != n { fail bonnx_engine.Error.InvalidNode { what: "Momentum tensor shape mismatch" } }
+        let out_x: Vec<f64> = Vec.with_capacity(n)
+        let out_v: Vec<f64> = Vec.with_capacity(n)
+        for k in 0..n {
+            let g_reg = norm_coefficient * x[k] + g[k]
+            let v_new = alpha * v[k] + beta_adj * g_reg
+            let x_new = if nesterov {
+                x[k] - rv * (g_reg + alpha * v_new)
+            } else {
+                x[k] - rv * v_new
+            }
+            out_x.push(x_new)
+            out_v.push(v_new)
+        }
+        xs_new.push(preview_tensor_like(xs[i], move out_x)?)
+        vs_new.push(preview_tensor_like(vs[i], move out_v)?)
+    }
+    let result: Vec<bonnx_core.Tensor> = Vec.with_capacity(xs.len() * 2u64)
+    for v in move xs_new { result.push(v) }
+    for v in move vs_new { result.push(v) }
+    result
+}
+
+// ---------------------------------------------------------------------------
+// FlexAttention (ai.onnx.preview)
+// ---------------------------------------------------------------------------
+
+priv fn preview_tensor_f64_values(t: bonnx_core.Tensor) -> Vec<f64> fails { bonnx_engine.Error } {
+    if t.dtype() != bonnx_core.DType.F32 && t.dtype() != bonnx_core.DType.F64 {
+        fail bonnx_engine.Error.UnsupportedDType { dtype: t.dtype().to_onnx() }
+    }
+    preview_values(t)?
+}
+
+priv fn preview_make_float_shape(
+    move shape: bonnx_core.Shape,
+    move vals: Vec<f64>,
+    use_f64: bool,
+) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    if use_f64 { return bonnx_core.Tensor.f64(move shape, vals)? }
+    let out: Vec<f32> = Vec.with_capacity(vals.len())
+    for v in vals { out.push(v.to_f32()) }
+    bonnx_core.Tensor.f32(move shape, out)?
+}
+
+priv fn run_modifier_graph(
+    session: Session,
+    mut env: EnvStack,
+    graph: bonnx_model.Graph,
+    move input: bonnx_core.Tensor,
+) -> bonnx_core.Tensor needs { bonnx_engine.Compute } fails { bonnx_engine.Error, bonnx_core.Error } {
+    if graph.inputs.len() != 1u64 || graph.outputs.len() != 1u64 {
+        fail bonnx_engine.Error.InvalidNode { what: "FlexAttention modifier graph must have 1 input and 1 output" }
+    }
+    env_push(mut env)
+    env_insert(mut env, graph.inputs[0].name, move input)
+    for i in 0..graph.initializers.len() {
+        let init = graph.initializers[i]
+        if init.data_type == 8i32 { fail bonnx_engine.Error.InvalidNode { what: "modifier string initializer unsupported" } }
+        let t = bonnx_engine.convert_tensor(init)?
+        env_insert(mut env, init.name, move t)
+    }
+    exec_graph(session, graph, mut env)?
+    let (frame_t, frame_v) = env_pop_values(mut env)?
+    let out = frame_value_output(session, mut frame_t, mut frame_v, env, graph.outputs[0].name)?
+    bonnx_engine.Value.as_tensor(move out)?
+}
+
+pub fn flex_attention_tensor(
+    session: Session,
+    node: bonnx_model.Node,
+    mut env: EnvStack,
+    q: bonnx_core.Tensor,
+    k: bonnx_core.Tensor,
+    v: bonnx_core.Tensor,
+) -> bonnx_core.Tensor needs { bonnx_engine.Compute } fails { bonnx_engine.Error, bonnx_core.Error } {
+    if q.rank() != 4u64 || k.rank() != 4u64 || v.rank() != 4u64 {
+        fail bonnx_engine.Error.InvalidNode { what: "FlexAttention requires rank-4 Q, K, V" }
+    }
+    if q.dtype() != bonnx_core.DType.F32 && q.dtype() != bonnx_core.DType.F64 {
+        fail bonnx_engine.Error.UnsupportedDType { dtype: q.dtype().to_onnx() }
+    }
+    if k.dtype() != q.dtype() || v.dtype() != q.dtype() {
+        fail bonnx_engine.Error.InvalidNode { what: "FlexAttention Q, K, V dtypes must match" }
+    }
+    let qd = q.shape.dims()
+    let kd = k.shape.dims()
+    let vd = v.shape.dims()
+    let b = qd[0]; let hq = qd[1]; let l = qd[2]; let e = qd[3]
+    let hkv = kd[1]; let s = kd[2]; let ev = vd[3]
+    if kd[0] != b || vd[0] != b || hkv == 0u64 || hq % hkv != 0u64 || kd[3] != e || vd[1] != hkv || vd[2] != s {
+        fail bonnx_engine.Error.InvalidNode { what: "FlexAttention input shape mismatch" }
+    }
+    let use_f64 = q.dtype() == bonnx_core.DType.F64
+    if bonnx_engine.attr_int(node.attributes, "softmax_precision") is .Some(prec) {
+        if prec == 11i64 { use_f64 = true }
+        else if prec == 1i64 { use_f64 = false }
+        else { fail bonnx_engine.Error.UnsupportedDType { dtype: prec.to_i32() } }
+    }
+    let scale: f64 = if bonnx_engine.attr_float(node.attributes, "scale") is .Some(sf) {
+        sf.to_f64()
+    } else {
+        1.0f64 / std.f64.sqrt(e.to_f64())
+    }
+    let sqrt_scale = std.f64.sqrt(scale.to_f32().to_f64())
+    let qv = preview_tensor_f64_values(q)?
+    let kv = preview_tensor_f64_values(k)?
+    let vv = preview_tensor_f64_values(v)?
+    let scores_shape = bonnx_core.Shape.new([b, hq, l, s])
+    let scores: Vec<f64> = Vec.with_capacity(b * hq * l * s)
+    let group = hq / hkv
+    for bi in 0..b {
+        for hi in 0..hq {
+            let kh = hi / group
+            for qi in 0..l {
+                for ki in 0..s {
+                    let sum = 0.0f64
+                    let qbase = ((bi * hq + hi) * l + qi) * e
+                    let kbase = ((bi * hkv + kh) * s + ki) * e
+                    for ei in 0..e {
+                        sum += (qv[qbase + ei] * sqrt_scale) * (kv[kbase + ei] * sqrt_scale)
+                    }
+                    scores.push(sum)
+                }
+            }
+        }
+    }
+    let score_idx = graph_attr_index(node.attributes, "score_mod")
+    if score_idx is .Some(idx) {
+        if node.attributes[idx].graph is .Some(g) {
+            let st = preview_make_float_shape(scores_shape.clone(), scores.clone(), use_f64)?
+            let modified = run_modifier_graph(session, mut env, g.view(), move st)?
+            if modified.shape != scores_shape { fail bonnx_engine.Error.InvalidNode { what: "FlexAttention score_mod shape mismatch" } }
+            scores = preview_tensor_f64_values(modified)?
+        }
+    }
+    // Softmax over the last (key) dimension.
+    let probs: Vec<f64> = Vec.with_capacity(b * hq * l * s)
+    for bi in 0..b {
+        for hi in 0..hq {
+            for qi in 0..l {
+                let base = ((bi * hq + hi) * l + qi) * s
+                let mx = scores[base]
+                for ki in 1u64..s {
+                    if scores[base + ki] > mx { mx = scores[base + ki] }
+                }
+                let denom = 0.0f64
+                let row: Vec<f64> = Vec.with_capacity(s)
+                for ki in 0..s {
+                    let x = std.f64.exp(scores[base + ki] - mx)
+                    row.push(x)
+                    denom += x
+                }
+                for ki in 0..s {
+                    probs.push(if denom == 0.0f64 { 0.0f64 } else { row[ki] / denom })
+                }
+            }
+        }
+    }
+    let prob_idx = graph_attr_index(node.attributes, "prob_mod")
+    if prob_idx is .Some(idx) {
+        if node.attributes[idx].graph is .Some(g) {
+            let pt = preview_make_float_shape(scores_shape.clone(), probs.clone(), use_f64)?
+            let modified = run_modifier_graph(session, mut env, g.view(), move pt)?
+            if modified.shape != scores_shape { fail bonnx_engine.Error.InvalidNode { what: "FlexAttention prob_mod shape mismatch" } }
+            probs = preview_tensor_f64_values(modified)?
+        }
+    }
+    let out_shape = bonnx_core.Shape.new([b, hq, l, ev])
+    let out: Vec<f64> = Vec.with_capacity(b * hq * l * ev)
+    for bi in 0..b {
+        for hi in 0..hq {
+            let kh = hi / group
+            for qi in 0..l {
+                let pbase = ((bi * hq + hi) * l + qi) * s
+                for ei in 0..ev {
+                    let sum = 0.0f64
+                    for ki in 0..s {
+                        let vbase = ((bi * hkv + kh) * s + ki) * ev
+                        sum += probs[pbase + ki] * vv[vbase + ei]
+                    }
+                    out.push(sum)
+                }
+            }
+        }
+    }
+    preview_make_float_shape(out_shape, out, use_f64)?
+}
+
+// ---------------------------------------------------------------------------
+// Gradient (reverse-mode over the tensor subset used by ONNX preview models)
+// ---------------------------------------------------------------------------
+
+priv fn grad_env_tensor(
+    session: Session,
+    env: EnvStack,
+    name: str,
+) -> bonnx_core.Tensor fails { bonnx_engine.Error } {
+    if env_lookup_view(env, name) is .Some(t) { return t.to_owned() }
+    if session_init_view(session, name) is .Some(t) { return t.to_owned() }
+    fail bonnx_engine.Error.MissingInput { name: name.clone() }
+}
+
+priv fn grad_f64_tensor(t: bonnx_core.Tensor) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    let vals = preview_values(t)?
+    bonnx_core.Tensor.f64(t.shape.clone(), vals)?
+}
+
+priv fn grad_add_into(
+    mut grads: Map<str, bonnx_core.Tensor>,
+    name: str,
+    move delta: bonnx_core.Tensor,
+) fails { bonnx_engine.Error, bonnx_core.Error } {
+    if grads.get_view_str(name) is .Some(existing) {
+        let a = existing.f64_view() ?? fail bonnx_engine.Error.InvalidNode { what: "gradient is not f64" }
+        let b = delta.f64_view() ?? fail bonnx_engine.Error.InvalidNode { what: "gradient is not f64" }
+        if existing.shape != delta.shape { fail bonnx_engine.Error.InvalidNode { what: "gradient shape mismatch" } }
+        let sum: Vec<f64> = Vec.with_capacity(a.len())
+        for i in 0..a.len() { sum.push(a[i] + b[i]) }
+        let shape = existing.shape.clone()
+        grads.insert(name.clone(), bonnx_core.Tensor.f64(shape, sum)?)
+    } else {
+        grads.insert(name.clone(), move delta)
+    }
+}
+
+priv fn grad_reduce_shape(
+    g: bonnx_core.Tensor,
+    target: bonnx_core.Shape,
+) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    if g.shape == target { return g.clone() }
+    let gd = g.shape.dims()
+    let td = target.dims()
+    if td.len() > gd.len() { fail bonnx_engine.Error.InvalidNode { what: "gradient rank mismatch" } }
+    let gv = g.f64_view() ?? fail bonnx_engine.Error.InvalidNode { what: "gradient is not f64" }
+    let out_n = target.numel() ?? 0u64
+    let out: Vec<f64> = Vec.filled(out_n, 0.0f64)
+    if out_n == 0u64 { return bonnx_core.Tensor.f64(target.clone(), out)? }
+    let gs = g.shape.strides()
+    let ts = target.strides()
+    let shift = gd.len() - td.len()
+    for idx in 0..gv.len() {
+        let dst = 0u64
+        for axis in 0..gd.len() {
+            let coord = (idx / gs[axis]) % gd[axis]
+            if axis >= shift {
+                let t_axis = axis - shift
+                if td[t_axis] != 1u64 { dst += coord * ts[t_axis] }
+            }
+        }
+        out[dst] += gv[idx]
+    }
+    bonnx_core.Tensor.f64(target.clone(), out)?
+}
+
+priv fn grad_bcast_mul(a: bonnx_core.Tensor, b: bonnx_core.Tensor) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    let av = a.f64_view() ?? fail bonnx_engine.Error.InvalidNode { what: "gradient is not f64" }
+    let bv = preview_values(b)?
+    let out_shape = a.shape.clone()
+    let out_dims = out_shape.dims().to_vec()
+    let out_strides = out_shape.strides()
+    let bstrides = b.shape.strides()
+    let out: Vec<f64> = Vec.with_capacity(av.len())
+    for i in 0..av.len() {
+        let bi = bonnx_engine.broadcast_flat(i, out_dims.view_of(), out_strides.view_of(), b.shape, bstrides.view_of())
+        out.push(av[i] * bv[bi])
+    }
+    bonnx_core.Tensor.f64(out_shape, out)?
+}
+
+priv fn grad_bcast_div(a: bonnx_core.Tensor, b: bonnx_core.Tensor) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    let av = a.f64_view() ?? fail bonnx_engine.Error.InvalidNode { what: "gradient is not f64" }
+    let bv = preview_values(b)?
+    let out_shape = a.shape.clone()
+    let out_dims = out_shape.dims().to_vec()
+    let out_strides = out_shape.strides()
+    let bstrides = b.shape.strides()
+    let out: Vec<f64> = Vec.with_capacity(av.len())
+    for i in 0..av.len() {
+        let bi = bonnx_engine.broadcast_flat(i, out_dims.view_of(), out_strides.view_of(), b.shape, bstrides.view_of())
+        out.push(av[i] / bv[bi])
+    }
+    bonnx_core.Tensor.f64(out_shape, out)?
+}
+
+priv fn grad_div_b(
+    g: bonnx_core.Tensor,
+    a: bonnx_core.Tensor,
+    b: bonnx_core.Tensor,
+) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    let gv = g.f64_view() ?? fail bonnx_engine.Error.InvalidNode { what: "gradient is not f64" }
+    let av = preview_values(a)?
+    let bv = preview_values(b)?
+    let out_shape = g.shape.clone()
+    let out_dims = out_shape.dims().to_vec()
+    let out_strides = out_shape.strides()
+    let astrides = a.shape.strides()
+    let bstrides = b.shape.strides()
+    let out: Vec<f64> = Vec.with_capacity(gv.len())
+    for i in 0..gv.len() {
+        let ai = bonnx_engine.broadcast_flat(i, out_dims.view_of(), out_strides.view_of(), a.shape, astrides.view_of())
+        let bi = bonnx_engine.broadcast_flat(i, out_dims.view_of(), out_strides.view_of(), b.shape, bstrides.view_of())
+        out.push(-gv[i] * av[ai] / (bv[bi] * bv[bi]))
+    }
+    bonnx_core.Tensor.f64(out_shape, out)?
+}
+
+priv fn grad_with_shape(g: bonnx_core.Tensor, target: bonnx_core.Shape) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    let target_n = target.numel() ?? 0u64
+    let g_n = g.numel()
+    if target_n != g_n {
+        fail bonnx_engine.Error.InvalidNode { what: "gradient reshape length mismatch" }
+    }
+    let gv = g.f64_view() ?? fail bonnx_engine.Error.InvalidNode { what: "gradient is not f64" }
+    bonnx_core.Tensor.f64(target.clone(), gv.to_vec())?
+}
+
+priv fn grad_transpose_back(
+    g: bonnx_core.Tensor,
+    input_shape: bonnx_core.Shape,
+    perm: Vec<i64>,
+) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    let in_dims = input_shape.dims()
+    let rank = in_dims.len()
+    let p: Vec<u64> = Vec.with_capacity(rank)
+    if perm.len() == 0u64 {
+        for i in 0..rank { p.push(rank - 1u64 - i) }
+    } else {
+        if perm.len() != rank { fail bonnx_engine.Error.InvalidNode { what: "transpose permutation length mismatch" } }
+        for axis in perm {
+            let r = if axis < 0i64 { axis + rank.to_i64() } else { axis }
+            if r < 0i64 || r >= rank.to_i64() { fail bonnx_engine.Error.InvalidNode { what: "transpose axis out of range" } }
+            p.push(r.to_u64())
+        }
+    }
+    // Output axis i corresponds to input axis p[i]. Build inverse map.
+    let out_dims: Vec<u64> = Vec.with_capacity(rank)
+    for i in 0..rank { out_dims.push(in_dims[p[i]]) }
+    let out_strides: Vec<u64> = Vec.filled(rank, 1u64)
+    if rank > 0u64 {
+        let stride = 1u64
+        let k = rank
+        while k > 0u64 {
+            k -= 1u64
+            out_strides[k] = stride
+            stride *= out_dims[k]
+        }
+    }
+    let gv = g.f64_view() ?? fail bonnx_engine.Error.InvalidNode { what: "gradient is not f64" }
+    let g_strides = g.shape.strides()
+    let in_strides = input_shape.strides()
+    let out: Vec<f64> = Vec.filled(input_shape.numel() ?? 0u64, 0.0f64)
+    for idx in 0..gv.len() {
+        let dst = 0u64
+        // Coordinates of input tensor.
+        let coords: Vec<u64> = Vec.with_capacity(rank)
+        for axis in 0..rank {
+            coords.push((idx / in_strides[axis]) % in_dims[axis])
+        }
+        let _ = g_strides
+        for axis in 0..rank {
+            // Output axis for this input axis is the inverse of p.
+            let out_axis = 0u64
+            for oa in 0..rank { if p[oa] == axis { out_axis = oa } }
+            dst += coords[axis] * out_strides[out_axis]
+        }
+        // `idx` is an input-linear index; g is indexed by output-linear dst.
+        out[idx] = gv[dst]
+    }
+    bonnx_core.Tensor.f64(input_shape.clone(), out)?
+}
+
+priv fn grad_matmul_2d_back(
+    a: bonnx_core.Tensor,
+    b: bonnx_core.Tensor,
+    g: bonnx_core.Tensor,
+) -> (bonnx_core.Tensor, bonnx_core.Tensor) fails { bonnx_engine.Error, bonnx_core.Error } {
+    if a.rank() != 2u64 || b.rank() != 2u64 || g.rank() != 2u64 {
+        fail bonnx_engine.Error.InvalidNode { what: "Gradient MatMul currently supports 2-D operands" }
+    }
+    let ad = a.shape.dims(); let bd = b.shape.dims(); let gd = g.shape.dims()
+    let m = ad[0]; let k = ad[1]; let n = bd[1]
+    if bd[0] != k || gd[0] != m || gd[1] != n { fail bonnx_engine.Error.InvalidNode { what: "Gradient MatMul shape mismatch" } }
+    let av = preview_values(a)?
+    let bv = preview_values(b)?
+    let gv = g.f64_view() ?? fail bonnx_engine.Error.InvalidNode { what: "gradient is not f64" }
+    let ga: Vec<f64> = Vec.filled(m * k, 0.0f64)
+    let gb: Vec<f64> = Vec.filled(k * n, 0.0f64)
+    for i in 0..m {
+        for j in 0..k {
+            let s = 0.0f64
+            for q in 0..n { s += gv[i * n + q] * bv[j * n + q] }
+            ga[i * k + j] = s
+        }
+    }
+    for j in 0..k {
+        for q in 0..n {
+            let s = 0.0f64
+            for i in 0..m { s += av[i * k + j] * gv[i * n + q] }
+            gb[j * n + q] = s
+        }
+    }
+    (bonnx_core.Tensor.f64(bonnx_core.Shape.of_2(m, k), ga)?, bonnx_core.Tensor.f64(bonnx_core.Shape.of_2(k, n), gb)?)
+}
+
+priv fn grad_transpose_2d(t: bonnx_core.Tensor, transposed: bool) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    let vals = preview_values(t)?
+    let dims = t.shape.dims()
+    if !transposed {
+        return bonnx_core.Tensor.f64(bonnx_core.Shape.of_2(dims[0], dims[1]), vals)?
+    }
+    let rows = dims[1]; let cols = dims[0]
+    let out: Vec<f64> = Vec.with_capacity(vals.len())
+    for r in 0..rows {
+        for c in 0..cols { out.push(vals[c * rows + r]) }
+    }
+    bonnx_core.Tensor.f64(bonnx_core.Shape.of_2(rows, cols), out)?
+}
+
+pub fn gradient_node_tensors(
+    session: Session,
+    node: bonnx_model.Node,
+    env: EnvStack,
+) -> Vec<bonnx_core.Tensor> fails { bonnx_engine.Error, bonnx_core.Error } {
+    let xs = bonnx_engine.attr_strings(node.attributes, "xs") ?? fail bonnx_engine.Error.InvalidAttribute { name: "xs" }
+    let y_name = bonnx_engine.attr_string(node.attributes, "y") ?? fail bonnx_engine.Error.InvalidAttribute { name: "y" }
+    let y_val = grad_env_tensor(session, env, y_name)?
+    let grads: Map<str, bonnx_core.Tensor> = Map.new<str, bonnx_core.Tensor>()
+    let ones: Vec<f64> = Vec.filled(y_val.shape.numel() ?? 0u64, 1.0f64)
+    grads.insert(y_name.clone(), bonnx_core.Tensor.f64(y_val.shape.clone(), ones)?)
+    let nodes = session.model.graph.nodes
+    let ri = nodes.len()
+    while ri > 0u64 {
+        ri -= 1u64
+        let fnode = nodes[ri]
+        if fnode.op_type == "Gradient" { continue }
+        if fnode.outputs.len() != 1u64 { continue }
+        let out_name = fnode.outputs[0]
+        if grads.get_view_str(out_name) is .None { continue }
+        let g = (grads.get_view_str(out_name) ?? fail bonnx_engine.Error.InvalidNode { what: "gradient missing" }).to_owned()
+        let op = fnode.op_type
+        if op == "Add" || op == "Sub" {
+            if fnode.inputs.len() < 2u64 { continue }
+            let a_name = fnode.inputs[0]
+            let b_name = fnode.inputs[1]
+            let a = grad_env_tensor(session, env, a_name)?
+            let b = grad_env_tensor(session, env, b_name)?
+            let ga = grad_reduce_shape(g, a.shape)?
+            grad_add_into(mut grads, a_name, ga)?
+            let gb0 = grad_reduce_shape(g, b.shape)?
+            let gb = if op == "Sub" {
+                let bv = gb0.f64_view() ?? fail bonnx_engine.Error.InvalidNode { what: "gradient is not f64" }
+                let neg: Vec<f64> = Vec.with_capacity(bv.len())
+                for v in bv { neg.push(-v) }
+                let sh = gb0.shape.clone()
+                bonnx_core.Tensor.f64(sh, neg)?
+            } else { gb0 }
+            grad_add_into(mut grads, b_name, gb)?
+        } else if op == "Mul" {
+            if fnode.inputs.len() < 2u64 { continue }
+            let a_name = fnode.inputs[0]
+            let b_name = fnode.inputs[1]
+            let a = grad_env_tensor(session, env, a_name)?
+            let b = grad_env_tensor(session, env, b_name)?
+            let gm = grad_bcast_mul(g, b)?
+            let ga = grad_reduce_shape(gm, a.shape)?
+            grad_add_into(mut grads, a_name, ga)?
+            let gm2 = grad_bcast_mul((grads.get_view_str(out_name) ?? fail bonnx_engine.Error.InvalidNode { what: "gradient missing" }).to_owned(), a)?
+            let gb = grad_reduce_shape(gm2, b.shape)?
+            grad_add_into(mut grads, b_name, gb)?
+        } else if op == "Div" {
+            if fnode.inputs.len() < 2u64 { continue }
+            let a_name = fnode.inputs[0]
+            let b_name = fnode.inputs[1]
+            let a = grad_env_tensor(session, env, a_name)?
+            let b = grad_env_tensor(session, env, b_name)?
+            let g0 = (grads.get_view_str(out_name) ?? fail bonnx_engine.Error.InvalidNode { what: "gradient missing" }).to_owned()
+            let ga_b = grad_bcast_div(g0, b)?
+            let ga = grad_reduce_shape(ga_b, a.shape)?
+            grad_add_into(mut grads, a_name, ga)?
+            let gb_b = grad_div_b(g0, a, b)?
+            let gb = grad_reduce_shape(gb_b, b.shape)?
+            grad_add_into(mut grads, b_name, gb)?
+        } else if op == "MatMul" {
+            if fnode.inputs.len() < 2u64 { continue }
+            let a_name = fnode.inputs[0]
+            let b_name = fnode.inputs[1]
+            let a = grad_env_tensor(session, env, a_name)?
+            let b = grad_env_tensor(session, env, b_name)?
+            let (ga, gb) = grad_matmul_2d_back(a, b, g)?
+            grad_add_into(mut grads, a_name, ga)?
+            grad_add_into(mut grads, b_name, gb)?
+        } else if op == "Gemm" {
+            if fnode.inputs.len() < 2u64 { continue }
+            let alpha = (bonnx_engine.attr_float(fnode.attributes, "alpha") ?? 1.0f32).to_f64()
+            let beta = (bonnx_engine.attr_float(fnode.attributes, "beta") ?? 1.0f32).to_f64()
+            let trans_a = (bonnx_engine.attr_int(fnode.attributes, "transA") ?? 0i64) != 0i64
+            let trans_b = (bonnx_engine.attr_int(fnode.attributes, "transB") ?? 0i64) != 0i64
+            let a_name = fnode.inputs[0]
+            let b_name = fnode.inputs[1]
+            let a0 = grad_env_tensor(session, env, a_name)?
+            let b0 = grad_env_tensor(session, env, b_name)?
+            let a = grad_transpose_2d(a0, trans_a)?
+            let b = grad_transpose_2d(b0, trans_b)?
+            let gv = g.f64_view() ?? fail bonnx_engine.Error.InvalidNode { what: "gradient is not f64" }
+            let av = a.f64_view() ?? []
+            let bv = b.f64_view() ?? []
+            let ad = a.shape.dims(); let bd = b.shape.dims(); let gd = g.shape.dims()
+            let m = ad[0]; let k = ad[1]; let n = bd[1]
+            let _ = gd
+            let ga_l: Vec<f64> = Vec.filled(m * k, 0.0f64)
+            let gb_l: Vec<f64> = Vec.filled(k * n, 0.0f64)
+            for i in 0..m {
+                for j in 0..k {
+                    let s = 0.0f64
+                    for q in 0..n { s += gv[i * n + q] * bv[j * n + q] }
+                    ga_l[i * k + j] = alpha * s
+                }
+            }
+            for j in 0..k {
+                for q in 0..n {
+                    let s = 0.0f64
+                    for i in 0..m { s += av[i * k + j] * gv[i * n + q] }
+                    gb_l[j * n + q] = alpha * s
+                }
+            }
+            let ga_t = bonnx_core.Tensor.f64(a.shape.clone(), ga_l)?
+            let gb_t = bonnx_core.Tensor.f64(b.shape.clone(), gb_l)?
+            let ga = if trans_a {
+                let d = ga_t.shape.dims(); let vals = ga_t.f64_view() ?? []; let out: Vec<f64> = Vec.with_capacity(vals.len())
+                for r in 0..d[1] { for c in 0..d[0] { out.push(vals[c * d[1] + r]) } }
+                bonnx_core.Tensor.f64(bonnx_core.Shape.of_2(d[1], d[0]), out)?
+            } else { ga_t }
+            let gb = if trans_b {
+                let d = gb_t.shape.dims(); let vals = gb_t.f64_view() ?? []; let out: Vec<f64> = Vec.with_capacity(vals.len())
+                for r in 0..d[1] { for c in 0..d[0] { out.push(vals[c * d[1] + r]) } }
+                bonnx_core.Tensor.f64(bonnx_core.Shape.of_2(d[1], d[0]), out)?
+            } else { gb_t }
+            grad_add_into(mut grads, a_name, ga)?
+            grad_add_into(mut grads, b_name, gb)?
+            if fnode.inputs.len() >= 3u64 && fnode.inputs[2].len() > 0u64 {
+                let c_name = fnode.inputs[2]
+                let c = grad_env_tensor(session, env, c_name)?
+                let cv = g.f64_view() ?? []
+                let scaled: Vec<f64> = Vec.with_capacity(cv.len())
+                for v in cv { scaled.push(beta * v) }
+                let cg0 = bonnx_core.Tensor.f64(g.shape.clone(), scaled)?
+                let cg = grad_reduce_shape(cg0, c.shape)?
+                grad_add_into(mut grads, c_name, cg)?
+            }
+        } else if op == "Relu" || op == "Tanh" || op == "Sigmoid" || op == "Exp" || op == "Log" || op == "Sqrt" || op == "Neg" || op == "Identity" || op == "Abs" || op == "Reciprocal" || op == "Cast" {
+            if fnode.inputs.len() < 1u64 { continue }
+            let in_name = fnode.inputs[0]
+            let input = grad_env_tensor(session, env, in_name)?
+            let xv = preview_values(input)?
+            let gv = g.f64_view() ?? fail bonnx_engine.Error.InvalidNode { what: "gradient is not f64" }
+            if xv.len() != gv.len() { continue }
+            let dv: Vec<f64> = Vec.with_capacity(xv.len())
+            for i in 0..xv.len() {
+                let x = xv[i]
+                let deriv: f64 = if op == "Relu" { if x > 0.0f64 { 1.0f64 } else { 0.0f64 } }
+                    else if op == "Tanh" { let th = std.f64.tanh(x); 1.0f64 - th * th }
+                    else if op == "Sigmoid" { let sg = 1.0f64 / (1.0f64 + std.f64.exp(-x)); sg * (1.0f64 - sg) }
+                    else if op == "Exp" { std.f64.exp(x) }
+                    else if op == "Log" { 1.0f64 / x }
+                    else if op == "Sqrt" { 0.5f64 / std.f64.sqrt(x) }
+                    else if op == "Neg" { -1.0f64 }
+                    else if op == "Abs" { if x >= 0.0f64 { 1.0f64 } else { -1.0f64 } }
+                    else if op == "Reciprocal" { -1.0f64 / (x * x) }
+                    else { 1.0f64 }
+                dv.push(gv[i] * deriv)
+            }
+            let delta = bonnx_core.Tensor.f64(input.shape.clone(), dv)?
+            grad_add_into(mut grads, in_name, delta)?
+        } else if op == "Reshape" || op == "Flatten" || op == "Squeeze" || op == "Unsqueeze" {
+            if fnode.inputs.len() < 1u64 { continue }
+            let in_name = fnode.inputs[0]
+            let input = grad_env_tensor(session, env, in_name)?
+            let delta = grad_with_shape(g, input.shape)?
+            grad_add_into(mut grads, in_name, delta)?
+        } else if op == "Transpose" {
+            if fnode.inputs.len() < 1u64 { continue }
+            let in_name = fnode.inputs[0]
+            let input = grad_env_tensor(session, env, in_name)?
+            let perm = bonnx_engine.attr_ints(fnode.attributes, "perm") ?? Vec.new<i64>()
+            let delta = grad_transpose_back(g, input.shape, perm)?
+            grad_add_into(mut grads, in_name, delta)?
+        } else if op == "Pow" {
+            if fnode.inputs.len() < 2u64 { continue }
+            let a_name = fnode.inputs[0]
+            let b_name = fnode.inputs[1]
+            let a = grad_env_tensor(session, env, a_name)?
+            let b = grad_env_tensor(session, env, b_name)?
+            if b.numel() == 1u64 {
+                let exp = preview_scalar(b)?
+                let av = preview_values(a)?
+                let gv = g.f64_view() ?? []
+                let delta: Vec<f64> = Vec.with_capacity(av.len())
+                for i in 0..av.len() {
+                    delta.push(gv[i] * exp * std.f64.pow(av[i], exp - 1.0f64))
+                }
+                let dt = bonnx_core.Tensor.f64(a.shape.clone(), delta)?
+                grad_add_into(mut grads, a_name, dt)?
+            }
+        }
+    }
+    let results: Vec<bonnx_core.Tensor> = Vec.with_capacity(xs.len())
+    for xname in xs {
+        let x = grad_env_tensor(session, env, xname)?
+        let n = x.shape.numel() ?? 0u64
+        let vals: Vec<f64> = if grads.get_view_str(xname) is .Some(g) {
+            let gg = grad_reduce_shape(g.to_owned(), x.shape)?
+            (gg.f64_view() ?? fail bonnx_engine.Error.InvalidNode { what: "gradient is not f64" }).to_vec()
+        } else {
+            Vec.filled(n, 0.0f64)
+        }
+        results.push(preview_tensor_like(x, vals)?)
+    }
+    results
+}

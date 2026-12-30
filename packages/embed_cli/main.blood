@@ -1,0 +1,263 @@
+/// Model-scoped slim CLI entry point linking only the 23 transformer operators
+/// (`bonnx_engine.Session`) and `WordPiece` — no `pkg/image`, `pkg/regex`,
+/// `pkg/kv`, `BPE`, `Unigram`, or the other 212 ONNX operators.
+namespace bonnx_embed_cli
+
+pub const VERSION: str = "0.1.0"
+
+@derive(std.Json)
+struct SlimEmbedJson {
+    model: str
+    dims: u64
+    embedding: Vec<f32>
+}
+
+fn slim_usage() -> str {
+    "bonnx-slim ${VERSION} (23 transformer ops)\nusage:\n  bonnx-slim embed [--json] [--max-length <N>] [--serial] [--batch] <model-dir|model.onnx> [text... | -]\n  bonnx-slim ops\n  bonnx-slim version\n  bonnx-slim help\n"
+}
+
+fn read_stdin_text() -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let b = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut b)? > 0u64 {}
+    b.to_str()?
+}
+
+fn trim_trailing_newline(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && (s.byte(end - 1u64) == 10u8 || s.byte(end - 1u64) == 13u8) {
+        end -= 1u64
+    }
+    s[0u64..end].clone()
+}
+
+fn parse_pos_u64_flag(val: str, name: str) -> Option<u64> needs { std.sys.Stdio } {
+    let parsed: Option<u64> = try {
+        Option.Some(std.num.parse_u64(val)?)
+    } catch {
+        std.Malformed { .. } => Option.None,
+        std.Overflow { .. } => Option.None,
+    }
+    if parsed is .Some(n) && n > 0u64 { return Option.Some(n) }
+    std.sys.Stdio.eprintln("bonnx-slim: invalid ${name} '${val}' (expected positive integer)")
+    Option.None
+}
+
+fn resolve_model_file(model_dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if model_dir.ends_with(".onnx") || model_dir.ends_with(".onnx.zst") || model_dir.ends_with(".onnx.gz") {
+        return model_dir.clone()
+    }
+    let candidates: [str; 9] = [
+        "onnx/model_quantized.onnx.zst",
+        "onnx/model_quantized.onnx.gz",
+        "onnx/model_quantized.onnx",
+        "onnx/model.onnx.zst",
+        "onnx/model.onnx.gz",
+        "onnx/model.onnx",
+        "model.onnx.zst",
+        "model.onnx.gz",
+        "model.onnx",
+    ]
+    for rel in candidates {
+        let path = std.path.join(model_dir, rel)
+        if std.sys.Fs.exists(path)? { return path }
+    }
+    std.path.join(model_dir, "onnx/model_quantized.onnx")
+}
+
+fn resolve_model_and_tok_dir(target: str) -> (str, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let model_path = resolve_model_file(target)?
+    let base_dir: str = if target.ends_with(".onnx") || target.ends_with(".onnx.zst") || target.ends_with(".onnx.gz") {
+        let p1 = std.path.parent(target) ?? "."
+        if p1.ends_with("/onnx") || p1 == "onnx" { std.path.parent(p1) ?? "." } else { p1 }
+    } else {
+        target.clone()
+    }
+    (model_path, base_dir)
+}
+
+fn slim_embed(
+    target: str,
+    texts: [str],
+    max_length: u64,
+    as_json: bool,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, bonnx_engine.Compute } {
+    try {
+        let (model_path, model_dir) = resolve_model_and_tok_dir(target)?
+        let tok_path = std.path.join(model_dir, "tokenizer.json")
+        let bytes: Vec<u8> = std.sys.Fs.read(model_path)?
+        let model = bonnx_model.Model.decode(bytes)?
+        let _ = std.mem.take(mut bytes)
+        let tok_text = std.sys.Fs.read_text(tok_path)?
+        let wp = bonnx_wordpiece.WordPiece.from_tokenizer_json(tok_text, max_length)?
+        let session = bonnx_engine.Session.load(move model)?
+        for text in texts {
+            let enc = wp.encode(text, max_length)
+            let n = enc.ids.len()
+            let mask = bonnx_core.Tensor.i64(bonnx_core.Shape.of_2(1u64, n), enc.attention_mask.clone())?
+            let inputs = bonnx_engine.text_input_tensors_for_graph(move enc.ids, move enc.attention_mask, move enc.type_ids, session.graph)?
+            let outputs = session.run(move inputs)?
+            let hidden = outputs.lookup_str("last_hidden_state") ?? fail bonnx_engine.Error.MissingOutput { name: "last_hidden_state" }
+            let emb = bonnx_engine.mean_pool_normalize(hidden, mask, true)?
+            let vec = emb.f32_view() ?? fail bonnx_engine.Error.UnsupportedDType { dtype: emb.dtype().to_onnx() }
+            if as_json {
+                let payload = SlimEmbedJson { model: model_path.clone(), dims: vec.len(), embedding: vec.to_vec() }
+                std.sys.Stdio.write_out("${std.json.encode(payload)}\n")?
+            } else {
+                let out: str = ""
+                for i in 0..vec.len() {
+                    if i > 0u64 { out.push(" ") }
+                    out.push(std.text.show(vec[i]))
+                }
+                out.push("\n")
+                std.sys.Stdio.write_out(out)?
+            }
+        }
+        0
+    } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bonnx-slim: ${target}: failed to read model or tokenizer"); 1 },
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("bonnx-slim: ${target}: tokenizer is not valid UTF-8"); 1 },
+        std.json.Bad { .. } => { std.sys.Stdio.eprintln("bonnx-slim: ${target}: invalid tokenizer.json"); 1 },
+        proto.Error { .. } => { std.sys.Stdio.eprintln("bonnx-slim: ${target}: malformed ONNX protobuf"); 1 },
+        bonnx_model.Error.MissingGraph => { std.sys.Stdio.eprintln("bonnx-slim: ${target}: ONNX model has no graph"); 1 },
+        bonnx_model.Error.UnsupportedVersion { ir_version } => { std.sys.Stdio.eprintln("bonnx-slim: ${target}: unsupported ONNX ir_version ${ir_version}"); 1 },
+        bonnx_model.Error.InvalidModel { what } => { std.sys.Stdio.eprintln("bonnx-slim: ${target}: invalid ONNX model: ${what}"); 1 },
+        bonnx_model.Error.InvalidType { what } => { std.sys.Stdio.eprintln("bonnx-slim: ${target}: invalid ONNX type: ${what}"); 1 },
+        bonnx_model.Error.DecompressFailed { what } => { std.sys.Stdio.eprintln("bonnx-slim: ${target}: decompress failed: ${what}"); 1 },
+        bonnx_wordpiece.Error.MissingSpecialToken { token } => { std.sys.Stdio.eprintln("bonnx-slim: ${target}: missing special token '${token}'"); 1 },
+        bonnx_wordpiece.Error.InvalidTokenizerJson { what } => { std.sys.Stdio.eprintln("bonnx-slim: ${target}: unsupported tokenizer JSON: ${what}"); 1 },
+        bonnx_engine.Error.UnsupportedOp { op } => { std.sys.Stdio.eprintln("bonnx-slim: ${target}: unsupported op '${op}'"); 1 },
+        bonnx_engine.Error.UnsupportedDType { dtype } => { std.sys.Stdio.eprintln("bonnx-slim: ${target}: unsupported dtype ${dtype}"); 1 },
+        bonnx_engine.Error.UnsupportedLayout { what } => { std.sys.Stdio.eprintln("bonnx-slim: ${target}: unsupported layout: ${what}"); 1 },
+        bonnx_engine.Error.UnsupportedCast { from, to } => { std.sys.Stdio.eprintln("bonnx-slim: ${target}: unsupported cast ${from} -> ${to}"); 1 },
+        bonnx_engine.Error.MissingInput { name } => { std.sys.Stdio.eprintln("bonnx-slim: ${target}: missing graph input '${name}'"); 1 },
+        bonnx_engine.Error.MissingOutput { name } => { std.sys.Stdio.eprintln("bonnx-slim: ${target}: missing graph output '${name}'"); 1 },
+        bonnx_engine.Error.MissingInitializer { name } => { std.sys.Stdio.eprintln("bonnx-slim: ${target}: missing initializer '${name}'"); 1 },
+        bonnx_engine.Error.InvalidNode { what } => { std.sys.Stdio.eprintln("bonnx-slim: ${target}: invalid node: ${what}"); 1 },
+        bonnx_engine.Error.InvalidAttribute { name } => { std.sys.Stdio.eprintln("bonnx-slim: ${target}: invalid attribute '${name}'"); 1 },
+        bonnx_engine.Error.ExternalDataUnsupported => { std.sys.Stdio.eprintln("bonnx-slim: ${target}: external tensor data unsupported"); 1 },
+        bonnx_engine.Error.IndexOutOfRange => { std.sys.Stdio.eprintln("bonnx-slim: ${target}: index out of range"); 1 },
+        bonnx_engine.Error.NonContiguous { op } => { std.sys.Stdio.eprintln("bonnx-slim: ${target}: non-contiguous tensor in '${op}'"); 1 },
+        bonnx_core.Error.ShapeOverflow { .. } => { std.sys.Stdio.eprintln("bonnx-slim: ${target}: shape overflow"); 1 },
+        bonnx_core.Error.LengthMismatch { .. } => { std.sys.Stdio.eprintln("bonnx-slim: ${target}: tensor length mismatch"); 1 },
+        bonnx_core.Error.RankMismatch { .. } => { std.sys.Stdio.eprintln("bonnx-slim: ${target}: tensor rank mismatch"); 1 },
+        bonnx_core.Error.DTypeMismatch { .. } => { std.sys.Stdio.eprintln("bonnx-slim: ${target}: tensor dtype mismatch"); 1 },
+        bonnx_core.Error.AxisOutOfBounds { .. } => { std.sys.Stdio.eprintln("bonnx-slim: ${target}: axis out of bounds"); 1 },
+        bonnx_core.Error.IndexOutOfBounds { .. } => { std.sys.Stdio.eprintln("bonnx-slim: ${target}: index out of bounds"); 1 },
+        bonnx_core.Error.BroadcastMismatch { .. } => { std.sys.Stdio.eprintln("bonnx-slim: ${target}: broadcast mismatch"); 1 },
+        bonnx_core.Error.InvalidArgument { what } => { std.sys.Stdio.eprintln("bonnx-slim: ${target}: invalid argument: ${what}"); 1 },
+        bonnx_core.Error.Unsupported { what } => { std.sys.Stdio.eprintln("bonnx-slim: ${target}: unsupported: ${what}"); 1 },
+    }
+}
+
+fn has_flag(args: [str], flag: str) -> bool {
+    for a in args {
+        if a == flag { return true }
+    }
+    false
+}
+
+fn slim_dispatch(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, bonnx_engine.Compute } {
+    if args.len() == 0u64 {
+        let _ = std.sys.Stdio.write_out(slim_usage()) ?? ()
+        return 0
+    }
+    let cmd = args[0]
+    if cmd == "help" || cmd == "--help" || cmd == "-h" || has_flag(args.slice(1u64, args.len()).view_of(), "--help") || has_flag(args.slice(1u64, args.len()).view_of(), "-h") {
+        let _ = std.sys.Stdio.write_out(slim_usage()) ?? ()
+        return 0
+    }
+    if cmd == "version" {
+        let _ = std.sys.Stdio.write_out("bonnx-slim ${VERSION}\n") ?? ()
+        return 0
+    }
+    if cmd == "ops" {
+        let ops = bonnx_engine.supported_ops()
+        let out: str = "bonnx-slim transformer ops: ${ops.len()} / 235\n"
+        for i in 0..ops.len() {
+            if i > 0u64 { out.push(", ") }
+            out.push(ops[i])
+        }
+        out.push("\n")
+        let _ = std.sys.Stdio.write_out(out) ?? ()
+        return 0
+    }
+    if cmd == "embed" {
+        let as_json = false
+        let batch = false
+        let max_length: u64 = 512u64
+        let pos: Vec<str> = Vec.new<str>()
+        let i: u64 = 1u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "--json" { as_json = true }
+            else if a == "--batch" { batch = true }
+            else if a == "--serial" { () }
+            else if a == "--max-length" {
+                if i + 1u64 >= args.len() {
+                    std.sys.Stdio.eprintln("bonnx-slim: --max-length requires a positive integer")
+                    return 2
+                }
+                let .Some(ml) = parse_pos_u64_flag(args[i + 1u64], "--max-length") else { return 2 }
+                max_length = ml
+                i += 1u64
+            } else {
+                pos.push(a.clone())
+            }
+            i += 1u64
+        }
+        if batch {
+            if pos.len() < 1u64 {
+                std.sys.Stdio.eprintln("bonnx-slim: embed --batch needs a model directory or file")
+                return 2
+            }
+            let raw = try {
+                read_stdin_text()?
+            } catch {
+                std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bonnx-slim: failed to read stdin"); return 1 },
+                std.Malformed { .. } => { std.sys.Stdio.eprintln("bonnx-slim: stdin is not valid UTF-8"); return 1 },
+            }
+            let lines: Vec<str> = Vec.new<str>()
+            for line in raw.lines() {
+                let trimmed = trim_trailing_newline(line)
+                if trimmed.len() > 0u64 { lines.push(trimmed) }
+            }
+            return slim_embed(pos[0], lines.view_of(), max_length, as_json)
+        }
+        if pos.len() < 2u64 {
+            std.sys.Stdio.eprintln("bonnx-slim: embed needs a model directory and text (or '-' for stdin, or '--batch')")
+            return 2
+        }
+        let texts: Vec<str> = if pos.len() == 2u64 && pos[1] == "-" {
+            let raw = try {
+                read_stdin_text()?
+            } catch {
+                std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bonnx-slim: failed to read stdin"); return 1 },
+                std.Malformed { .. } => { std.sys.Stdio.eprintln("bonnx-slim: stdin is not valid UTF-8"); return 1 },
+            }
+            [trim_trailing_newline(raw)]
+        } else {
+            [std.text.join(pos.slice(1u64, pos.len()), " ")]
+        }
+        return slim_embed(pos[0], texts.view_of(), max_length, as_json)
+    }
+    std.sys.Stdio.eprintln("bonnx-slim: unknown command '${cmd}' (run 'bonnx-slim --help' for usage)")
+    2
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let serial = has_flag(args.view_of(), "--serial")
+    if std.os.target() is .Wasm {
+        return provide { std.sys.MemFs, std.tasks.PoolTasks, bonnx_engine.Compute.Cpu, bonnx_engine.Compute.Parallel } {
+            slim_dispatch(args)
+        }
+    }
+    if serial {
+        return provide { std.sys.SystemFs, bonnx_engine.Compute.Cpu } {
+            slim_dispatch(args)
+        }
+    }
+    provide { std.sys.SystemFs, std.tasks.PoolTasks, bonnx_engine.Compute.Cpu, bonnx_engine.Compute.Parallel } {
+        slim_dispatch(args)
+    }
+}

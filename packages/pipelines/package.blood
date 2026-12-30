@@ -1,0 +1,13 @@
+/// High-level text embedding and reranking pipelines built on bonnx.
+Package {
+    name: "bonnx_pipelines"
+    caps: []
+    deps: [
+        Dep { name: "bonnx_core" }
+        Dep { name: "bonnx_model" }
+        Dep { name: "bonnx_wordpiece" }
+        Dep { name: "bonnx_tokenizers" }
+        Dep { name: "bonnx_engine" }
+        Dep { name: "bonnx_runtime" }
+    ]
+}

@@ -1,0 +1,405 @@
+namespace bonnx_engine
+
+@derive(Copy, Eq, Show)
+pub enum ReduceKind { Sum, Prod, Max, Min, Mean, SumSquare, L1, L2, LogSum, LogSumExp }
+
+pub fn reduce_int(
+    data: bonnx_core.Tensor,
+    axes_opt: Option<Vec<i64>>,
+    options: ReduceOptions,
+    kind: ReduceKind,
+) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    let keepdims = options.keepdims
+    let noop_with_empty_axes = options.noop_with_empty_axes
+    let dims = data.shape.dims()
+    let rank = dims.len()
+    let is_i64 = data.dtype() == bonnx_core.DType.I64
+    let is_i32 = data.dtype() == bonnx_core.DType.I32
+    if !is_i64 && !is_i32 { fail Error.UnsupportedDType { dtype: data.dtype().to_onnx() } }
+    if !(kind is .Sum || kind is .Prod || kind is .Max || kind is .Min) {
+        fail Error.UnsupportedDType { dtype: data.dtype().to_onnx() }
+    }
+    let axes: Vec<u64> = Vec.new<u64>()
+    match axes_opt {
+        .Some(list) if list.len() > 0u64 => {
+            for a in list {
+                let r = data.shape.axis(a) ?? fail Error.InvalidNode { what: "reduce axis out of range" }
+                let seen = false
+                for existing in axes { if existing == r { seen = true } }
+                if !seen { axes.push(r) }
+            }
+        },
+        _ => {
+            if noop_with_empty_axes { return with_shape(data, data.shape)? }
+            for i in 0..rank { axes.push(i) }
+        },
+    }
+    axes.sort()
+    let reduced: Vec<bool> = Vec.filled(rank, false)
+    for a in axes { reduced[a] = true }
+    let out_dims: Vec<u64> = Vec.with_capacity(rank)
+    let count: u64 = 1u64
+    for i in 0..rank {
+        if reduced[i] {
+            count *= dims[i]
+            if keepdims { out_dims.push(1u64) }
+        } else {
+            out_dims.push(dims[i])
+        }
+    }
+    let out_shape = bonnx_core.Shape.new(out_dims.clone())
+    let out_total = out_shape.numel() ?? 0u64
+    let out_strides = out_shape.strides()
+    let old_strides = data.shape.strides()
+    let red_dims: Vec<u64> = Vec.with_capacity(axes.len())
+    let red_strides: Vec<u64> = Vec.with_capacity(axes.len())
+    for i in 0..rank {
+        if reduced[i] { red_dims.push(dims[i]); red_strides.push(old_strides[i]) }
+    }
+    let out: Vec<i64> = Vec.with_capacity(out_total)
+    for oi in 0..out_total {
+        let base: u64 = {
+            let b = 0u64
+            let out_axis = 0u64
+            for a in 0..rank {
+                if reduced[a] { continue }
+                let c = (oi / out_strides[out_axis]) % out_dims[out_axis]
+                b += c * old_strides[a]
+                out_axis += 1u64
+            }
+            b
+        }
+        let acc: i64 = if kind is .Prod { 1i64 } else { 0i64 }
+        let red_idx: Vec<u64> = Vec.filled(red_dims.len(), 0u64)
+        for r in 0..count {
+            let si = base + dot_strides(red_idx, red_strides)
+            let v: i64 = if is_i64 {
+                (data.i64_view() ?? fail Error.UnsupportedDType { dtype: data.dtype().to_onnx() })[si]
+            } else {
+                (data.i32_view() ?? fail Error.UnsupportedDType { dtype: data.dtype().to_onnx() })[si].to_i64()
+            }
+            if kind is .Sum { acc += v }
+            else if kind is .Prod { acc *= v }
+            else if kind is .Max { if r == 0u64 || v > acc { acc = v } }
+            else { if r == 0u64 || v < acc { acc = v } }
+            increment_radix(mut red_idx, red_dims)
+        }
+        out.push(acc)
+    }
+    if is_i64 {
+        bonnx_core.Tensor.i64(out_shape, out)?
+    } else {
+        let out32: Vec<i32> = Vec.with_capacity(out.len())
+        for v in out { out32.push(v.to_i32()) }
+        bonnx_core.Tensor.i32(out_shape, out32)?
+    }
+}
+
+pub fn reduce_f32(
+    data: bonnx_core.Tensor,
+    axes_opt: Option<Vec<i64>>,
+    options: ReduceOptions,
+    kind: ReduceKind,
+) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    let keepdims = options.keepdims
+    let noop_with_empty_axes = options.noop_with_empty_axes
+    let dims = data.shape.dims()
+    let rank = dims.len()
+    let src = data.f32_view() ?? fail Error.UnsupportedDType { dtype: data.dtype().to_onnx() }
+    let axes: Vec<u64> = Vec.new<u64>()
+    match axes_opt {
+        .Some(list) if list.len() > 0u64 => {
+            for a in list {
+                let r = data.shape.axis(a) ?? fail Error.InvalidNode { what: "reduce axis out of range" }
+                let seen = false
+                for existing in axes { if existing == r { seen = true } }
+                if !seen { axes.push(r) }
+            }
+        },
+        _ => {
+            if noop_with_empty_axes { return with_shape(data, data.shape)? }
+            for i in 0..rank { axes.push(i) }
+        },
+    }
+    axes.sort()
+    let reduced: Vec<bool> = Vec.filled(rank, false)
+    for a in axes { reduced[a] = true }
+    let out_dims: Vec<u64> = Vec.with_capacity(rank)
+    let count: u64 = 1u64
+    for i in 0..rank {
+        if reduced[i] {
+            count *= dims[i]
+            if keepdims { out_dims.push(1u64) }
+        } else {
+            out_dims.push(dims[i])
+        }
+    }
+    let out_shape = bonnx_core.Shape.new(out_dims.clone())
+    let out_total = out_shape.numel() ?? 0u64
+    let out: Vec<f32> = Vec.with_capacity(out_total)
+    if out_total == 0u64 { return bonnx_core.Tensor.f32(out_shape, out)? }
+    if count == 0u64 && kind is .Sum {
+        for _ in 0..out_total { out.push(0.0f32) }
+        return bonnx_core.Tensor.f32(out_shape, out)?
+    }
+    if count == 0u64 && kind is .Prod {
+        for _ in 0..out_total { out.push(1.0f32) }
+        return bonnx_core.Tensor.f32(out_shape, out)?
+    }
+    if count == 0u64 && kind is .Mean {
+        for _ in 0..out_total { out.push(std.f32.NAN) }
+        return bonnx_core.Tensor.f32(out_shape, out)?
+    }
+    let out_strides = out_shape.strides()
+    let old_strides = data.shape.strides()
+    let red_dims: Vec<u64> = Vec.with_capacity(axes.len())
+    let red_strides: Vec<u64> = Vec.with_capacity(axes.len())
+    for i in 0..rank {
+        if reduced[i] { red_dims.push(dims[i]); red_strides.push(old_strides[i]) }
+    }
+    for oi in 0..out_total {
+        let base: u64 = {
+            let b = 0u64
+            let out_axis = 0u64
+            for a in 0..rank {
+                if reduced[a] { continue }
+                let c = (oi / out_strides[out_axis]) % out_dims[out_axis]
+                b += c * old_strides[a]
+                out_axis += 1u64
+            }
+            b
+        }
+        if kind is .LogSumExp {
+            let red_idx: Vec<u64> = Vec.filled(red_dims.len(), 0u64)
+            let maxv = std.f32.NEG_INFINITY
+            for _r in 0..count {
+                let si = base + dot_strides(red_idx, red_strides)
+                if src[si] > maxv { maxv = src[si] }
+                increment_radix(mut red_idx, red_dims)
+            }
+            let red_idx2: Vec<u64> = Vec.filled(red_dims.len(), 0u64)
+            let sum = 0.0f32
+            for _r in 0..count {
+                let si = base + dot_strides(red_idx2, red_strides)
+                sum += std.f32.exp(src[si] - maxv)
+                increment_radix(mut red_idx2, red_dims)
+            }
+            out.push(maxv + std.f32.ln(sum))
+        } else {
+            let red_idx: Vec<u64> = Vec.filled(red_dims.len(), 0u64)
+            let acc = match kind {
+                .Sum | .Mean => 0.0f32,
+                .Prod => 1.0f32,
+                .Max => std.f32.NEG_INFINITY,
+                .Min => std.f32.INFINITY,
+                .SumSquare => 0.0f32,
+                .L1 => 0.0f32,
+                .L2 => 0.0f32,
+                .LogSum => 0.0f32,
+                _ => 0.0f32,
+            }
+            for _r in 0..count {
+                let x = src[base + dot_strides(red_idx, red_strides)]
+                acc = match kind {
+                    .Sum | .LogSum | .Mean => acc + x,
+                    .Prod => acc * x,
+                    .Max => std.f32.max(acc, x),
+                    .Min => std.f32.min(acc, x),
+                    .SumSquare | .L2 => acc + x * x,
+                    .L1 => acc + std.f32.abs(x),
+                    .LogSumExp => acc,
+                }
+                increment_radix(mut red_idx, red_dims)
+            }
+            let value = match kind {
+                .LogSum => std.f32.ln(acc),
+                .L2 => std.f32.sqrt(acc),
+                .Mean => acc / count.to_f32(),
+                _ => acc,
+            }
+            out.push(value)
+        }
+    }
+    bonnx_core.Tensor.f32(out_shape, out)?
+}
+
+priv fn dot_strides(idx: [u64], strides: [u64]) -> u64 {
+    let s = 0u64
+    for i in 0..idx.len() { s += idx[i] * strides[i] }
+    s
+}
+
+priv fn increment_radix(mut idx: Vec<u64>, dims: [u64]) {
+    let k = dims.len()
+    while k > 0u64 {
+        k -= 1u64
+        idx[k] += 1u64
+        if idx[k] < dims[k] { break }
+        idx[k] = 0u64
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ArgOptions {
+    pub keepdims: bool = true
+    pub select_last: bool = false
+    pub is_max: bool = true
+}
+
+pub fn arg_extreme_f32(
+    data: bonnx_core.Tensor,
+    axis: Option<i64>,
+    options: ArgOptions,
+) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    let keepdims = options.keepdims
+    let select_last = options.select_last
+    let is_max = options.is_max
+    let dims = data.shape.dims()
+    if dims.len() == 0u64 { fail Error.InvalidNode { what: "arg op needs rank >= 1" } }
+    let ax = data.shape.axis(axis ?? 0i64) ?? fail Error.InvalidNode { what: "arg axis out of range" }
+    let src = data.f32_view() ?? fail Error.UnsupportedDType { dtype: data.dtype().to_onnx() }
+    let out_dims: Vec<u64> = Vec.with_capacity(dims.len())
+    for i in 0..dims.len() {
+        if i == ax {
+            if keepdims { out_dims.push(1u64) }
+        } else { out_dims.push(dims[i]) }
+    }
+    let out_shape = bonnx_core.Shape.new(out_dims)
+    let outer: u64 = {
+        let p = 1u64
+        for i in 0..ax { p *= dims[i] }
+        p
+    }
+    let axis_dim = dims[ax]
+    let inner: u64 = {
+        let p = 1u64
+        for i in ax + 1u64..dims.len() { p *= dims[i] }
+        p
+    }
+    let out: Vec<i64> = Vec.with_capacity(outer * inner)
+    if axis_dim == 0u64 { fail Error.InvalidNode { what: "arg op on empty axis" } }
+    for o in 0..outer {
+        for j in 0..inner {
+            let base = o * axis_dim * inner + j
+            let best = 0u64
+            let best_val = src[base]
+            for k in 1..axis_dim {
+                let v = src[base + k * inner]
+                let better = if is_max { if select_last { v >= best_val } else { v > best_val } }
+                    else { if select_last { v <= best_val } else { v < best_val } }
+                if better { best = k; best_val = v }
+            }
+            out.push(best.to_i64())
+        }
+    }
+    bonnx_core.Tensor.i64(out_shape, out)?
+}
+
+pub fn arg_extreme_i64(
+    data: bonnx_core.Tensor,
+    axis: Option<i64>,
+    options: ArgOptions,
+) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    let keepdims = options.keepdims
+    let select_last = options.select_last
+    let is_max = options.is_max
+    let dims = data.shape.dims()
+    if dims.len() == 0u64 { fail Error.InvalidNode { what: "arg op needs rank >= 1" } }
+    let ax = data.shape.axis(axis ?? 0i64) ?? fail Error.InvalidNode { what: "arg axis out of range" }
+    let src = data.i64_view() ?? fail Error.UnsupportedDType { dtype: data.dtype().to_onnx() }
+    let out_dims: Vec<u64> = Vec.with_capacity(dims.len())
+    for i in 0..dims.len() {
+        if i == ax { if keepdims { out_dims.push(1u64) } }
+        else { out_dims.push(dims[i]) }
+    }
+    let out_shape = bonnx_core.Shape.new(out_dims)
+    let outer: u64 = {
+        let p = 1u64
+        for i in 0..ax { p *= dims[i] }
+        p
+    }
+    let axis_dim = dims[ax]
+    let inner: u64 = {
+        let p = 1u64
+        for i in ax + 1u64..dims.len() { p *= dims[i] }
+        p
+    }
+    if axis_dim == 0u64 { fail Error.InvalidNode { what: "arg op on empty axis" } }
+    let out: Vec<i64> = Vec.with_capacity(outer * inner)
+    for o in 0..outer {
+        for j in 0..inner {
+            let base = o * axis_dim * inner + j
+            let best = 0u64
+            let best_val = src[base]
+            for k in 1..axis_dim {
+                let v = src[base + k * inner]
+                let better = if is_max { if select_last { v >= best_val } else { v > best_val } }
+                    else { if select_last { v <= best_val } else { v < best_val } }
+                if better { best = k; best_val = v }
+            }
+            out.push(best.to_i64())
+        }
+    }
+    bonnx_core.Tensor.i64(out_shape, out)?
+}
+
+pub fn arg_extreme_i32(
+    data: bonnx_core.Tensor,
+    axis: Option<i64>,
+    options: ArgOptions,
+) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    let keepdims = options.keepdims
+    let select_last = options.select_last
+    let is_max = options.is_max
+    let dims = data.shape.dims()
+    if dims.len() == 0u64 { fail Error.InvalidNode { what: "arg op needs rank >= 1" } }
+    let ax = data.shape.axis(axis ?? 0i64) ?? fail Error.InvalidNode { what: "arg axis out of range" }
+    let src = data.i32_view() ?? fail Error.UnsupportedDType { dtype: data.dtype().to_onnx() }
+    let out_dims: Vec<u64> = Vec.with_capacity(dims.len())
+    for i in 0..dims.len() {
+        if i == ax { if keepdims { out_dims.push(1u64) } }
+        else { out_dims.push(dims[i]) }
+    }
+    let out_shape = bonnx_core.Shape.new(out_dims)
+    let outer: u64 = {
+        let p = 1u64
+        for i in 0..ax { p *= dims[i] }
+        p
+    }
+    let axis_dim = dims[ax]
+    let inner: u64 = {
+        let p = 1u64
+        for i in ax + 1u64..dims.len() { p *= dims[i] }
+        p
+    }
+    if axis_dim == 0u64 { fail Error.InvalidNode { what: "arg op on empty axis" } }
+    let out: Vec<i64> = Vec.with_capacity(outer * inner)
+    for o in 0..outer {
+        for j in 0..inner {
+            let base = o * axis_dim * inner + j
+            let best = 0u64
+            let best_val = src[base]
+            for k in 1..axis_dim {
+                let v = src[base + k * inner]
+                let better = if is_max { if select_last { v >= best_val } else { v > best_val } }
+                    else { if select_last { v <= best_val } else { v < best_val } }
+                if better { best = k; best_val = v }
+            }
+            out.push(best.to_i64())
+        }
+    }
+    bonnx_core.Tensor.i64(out_shape, out)?
+}
+
+pub fn arg_extreme(
+    data: bonnx_core.Tensor,
+    axis: Option<i64>,
+    options: ArgOptions,
+) -> bonnx_core.Tensor fails { Error, bonnx_core.Error } {
+    match data.dtype() {
+        .F32 => arg_extreme_f32(data, axis, options)?,
+        .I64 => arg_extreme_i64(data, axis, options)?,
+        .I32 => arg_extreme_i32(data, axis, options)?,
+        _ => fail Error.UnsupportedDType { dtype: data.dtype().to_onnx() },
+    }
+}

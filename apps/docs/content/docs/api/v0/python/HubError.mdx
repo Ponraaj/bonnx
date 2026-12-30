@@ -1,0 +1,36 @@
+---
+title: "HubError"
+---
+
+Raised when resolving or downloading a model from Hugging Face Hub fails.
+
+## Attributes
+
+<PyAttributes>
+  <PyAttribute name="repo_id" type="str" value="repo_id" />
+
+  <PyAttribute name="status" type="Optional[int]" value="status" />
+</PyAttributes>
+
+## Functions
+
+<PyFunction name="__init__" type="(message, repo_id, status=None) -> None" kind="constructor">
+  <PySourceCode>
+    ```python
+    def __init__(self, message: str, repo_id: str, status: Optional[int] = None) -> None:
+        super().__init__(f"bonnx hub ({repo_id}): {message}")
+        self.repo_id = repo_id
+        self.status = status
+    ```
+  </PySourceCode>
+
+  <div>
+    <PyParameter name="message" type="str" />
+
+    <PyParameter name="repo_id" type="str" />
+
+    <PyParameter name="status" type="Optional[int]" value="None" />
+  </div>
+
+  <PyFunctionReturn type="None" />
+</PyFunction>

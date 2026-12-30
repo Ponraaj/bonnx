@@ -1,0 +1,44 @@
+{
+  "name": "docs",
+  "private": true,
+  "type": "module",
+  "sideEffects": false,
+  "scripts": {
+    "generate:api": "node scripts/generate-api-refs.mjs",
+    "dev": "npm run generate:api && vite dev",
+    "build": "npm run generate:api && vite build && node -e \"const fs=require('node:fs');fs.copyFileSync('.output/public/_shell.html','.output/public/index.html');fs.copyFileSync('.output/public/_shell.html','.output/public/404.html');\"",
+    "deploy": "npm run build && cf --profile bonnx-deploy deploy ./.output/public",
+    "start": "serve .output/public --config ../../serve.json",
+    "preview": "vite preview",
+    "types:check": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@tanstack/react-router": "1.170.46",
+    "@tanstack/react-start": "1.170.0",
+    "@tanstack/start-static-server-functions": "1.167.44",
+    "cn": "^0.5.2",
+    "fumadocs-core": "17.0.6",
+    "fumadocs-mdx": "16.1.6",
+    "fumadocs-python": "2.0.0",
+    "fumadocs-ui": "17.0.6",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "takumi-js": "^2.22.1"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/mdx": "^2.0.14",
+    "@types/node": "^26.6.11",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "cf": "^1.4.0",
+    "fumadocs-typescript": "6.0.2",
+    "nitro": "3.0.261103-rc",
+    "serve": "^14.2.8",
+    "srvx": "^1.0.8",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.1"
+  }
+}

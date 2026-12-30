@@ -1,0 +1,18 @@
+/// bonnx command line tools.
+Package {
+    name: "bonnx_cli"
+    entry: "bonnx_cli.main"
+    caps: [.Env, .Fs, .Stdio, .Scheduler]
+    deps: [
+        Dep { name: "bonnx_core" }
+        Dep { name: "bonnx_wordpiece" }
+        Dep { name: "bonnx_tokenizers" }
+        Dep { name: "bonnx_model" }
+        Dep { name: "bonnx_tools" }
+        Dep { name: "bonnx_engine" }
+        Dep { name: "bonnx_runtime" }
+        Dep { name: "bonnx_pipelines" }
+        Dep { name: "bonnx_cache", caps: [.Fs] }
+        Dep { name: "proto", source: .Blood }
+    ]
+}

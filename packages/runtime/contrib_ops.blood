@@ -1,0 +1,576 @@
+namespace bonnx_runtime
+
+// ORT / `com.microsoft` contrib & alias operators used by Gemma 4,
+// EmbeddingGemma 300M / 2, and modern quantized transformer exports.
+
+priv fn to_f32_tensor(t: bonnx_core.Tensor) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    if t.dtype() == bonnx_core.DType.F32 { return t.clone() }
+    bonnx_engine.cast_tensor(t, .F32)?
+}
+
+priv fn restore_float_dtype(move t: bonnx_core.Tensor, want: bonnx_core.DType) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    if t.dtype() == want { return t }
+    bonnx_engine.cast_tensor(t, want)?
+}
+
+// ---------------------------------------------------------------------------
+// SimplifiedLayerNormalization (RMSNorm) & SkipSimplifiedLayerNormalization
+// ---------------------------------------------------------------------------
+
+pub fn simplified_layer_norm_tensor(
+    x: bonnx_core.Tensor,
+    scale: bonnx_core.Tensor,
+    axis: i64,
+    epsilon: f32,
+) -> (bonnx_core.Tensor, bonnx_core.Tensor) fails { bonnx_engine.Error, bonnx_core.Error } {
+    let orig_dtype = x.dtype()
+    let xf = to_f32_tensor(x)?
+    let sf = to_f32_tensor(scale)?
+    let dims = xf.shape.dims()
+    let rank = dims.len()
+    let ax = xf.shape.axis(axis) ?? fail bonnx_engine.Error.InvalidNode { what: "SimplifiedLayerNormalization axis out of range" }
+    let outer = bonnx_engine.product_dims(dims, 0u64, ax)
+    let group = bonnx_engine.product_dims(dims, ax, rank)
+    if sf.numel() != group {
+        fail bonnx_engine.Error.InvalidNode { what: "SimplifiedLayerNormalization scale size mismatch" }
+    }
+    let xv = xf.f32_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f32 view" }
+    let sv = sf.f32_view() ?? fail bonnx_engine.Error.InvalidNode { what: "missing f32 view" }
+    let out: Vec<f32> = Vec.with_capacity(xv.len())
+    let inv_dims: Vec<u64> = Vec.with_capacity(rank)
+    for d in 0..rank {
+        inv_dims.push(if d < ax { dims[d] } else { 1u64 })
+    }
+    let inv_out: Vec<f32> = Vec.with_capacity(outer)
+    for o in 0..outer {
+        let base = o * group
+        let sum = 0.0f32
+        for i in 0..group {
+            let v = xv[base + i]
+            sum += v * v
+        }
+        let inv = 1.0f32 / std.f32.sqrt(sum / group.to_f32() + epsilon)
+        inv_out.push(inv)
+        for i in 0..group {
+            out.push(xv[base + i] * inv * sv[i])
+        }
+    }
+    let y = restore_float_dtype(bonnx_core.Tensor.f32(bonnx_core.Shape.new(dims.to_vec()), out)?, orig_dtype)?
+    let inv_t = bonnx_core.Tensor.f32(bonnx_core.Shape.new(inv_dims), inv_out)?
+    (y, inv_t)
+}
+
+pub fn skip_simplified_layer_norm_tensor(
+    input: bonnx_core.Tensor,
+    skip: bonnx_core.Tensor,
+    gamma: bonnx_core.Tensor,
+    beta: Option<view bonnx_core.Tensor>,
+    bias: Option<view bonnx_core.Tensor>,
+    epsilon: f32,
+) -> (bonnx_core.Tensor, bonnx_core.Tensor, bonnx_core.Tensor, bonnx_core.Tensor) fails { bonnx_engine.Error, bonnx_core.Error } {
+    let orig_dtype = input.dtype()
+    let x_t = to_f32_tensor(input)?
+    let s_t = to_f32_tensor(skip)?
+    let g_t = to_f32_tensor(gamma)?
+    if x_t.numel() != s_t.numel() {
+        fail bonnx_engine.Error.InvalidNode { what: "SkipSimplifiedLayerNormalization input/skip size mismatch" }
+    }
+    let dims = x_t.shape.dims()
+    let rank = dims.len()
+    if rank == 0u64 {
+        fail bonnx_engine.Error.InvalidNode { what: "SkipSimplifiedLayerNormalization requires rank >= 1" }
+    }
+    let hidden = dims[rank - 1u64]
+    let outer = x_t.numel() / hidden
+    if g_t.numel() != hidden {
+        fail bonnx_engine.Error.InvalidNode { what: "SkipSimplifiedLayerNormalization gamma size mismatch" }
+    }
+    let beta_f: Option<bonnx_core.Tensor> = if beta is .Some(b) { .Some(to_f32_tensor(b)?) } else { .None }
+    let bias_f: Option<bonnx_core.Tensor> = if bias is .Some(b) { .Some(to_f32_tensor(b)?) } else { .None }
+    let xv = x_t.f32_view() ?? []
+    let sv = s_t.f32_view() ?? []
+    let gv = g_t.f32_view() ?? []
+    let has_beta = beta_f is .Some(_)
+    let has_bias = bias_f is .Some(_)
+    let bv_vec: Vec<f32> = if beta_f is .Some(b) { (b.f32_view() ?? []).to_vec() } else { Vec.new<f32>() }
+    let biav_vec: Vec<f32> = if bias_f is .Some(b) { (b.f32_view() ?? []).to_vec() } else { Vec.new<f32>() }
+    let bv: [f32] = bv_vec.view_of()
+    let biav: [f32] = biav_vec.view_of()
+    let sum_out: Vec<f32> = Vec.with_capacity(xv.len())
+    let out: Vec<f32> = Vec.with_capacity(xv.len())
+    let inv_out: Vec<f32> = Vec.with_capacity(outer)
+    let mean_out: Vec<f32> = Vec.filled(outer, 0.0f32)
+    let inv_dims: Vec<u64> = Vec.with_capacity(rank)
+    for d in 0..rank {
+        inv_dims.push(if d + 1u64 < rank { dims[d] } else { 1u64 })
+    }
+    for o in 0..outer {
+        let base = o * hidden
+        let sq = 0.0f32
+        for i in 0..hidden {
+            let h = xv[base + i] + sv[base + i] + if has_bias { biav[i] } else { 0.0f32 }
+            sum_out.push(h)
+            sq += h * h
+        }
+        let inv = 1.0f32 / std.f32.sqrt(sq / hidden.to_f32() + epsilon)
+        inv_out.push(inv)
+        for i in 0..hidden {
+            let val = sum_out[base + i] * inv * gv[i] + if has_beta { bv[i] } else { 0.0f32 }
+            out.push(val)
+        }
+    }
+    let y = restore_float_dtype(bonnx_core.Tensor.f32(bonnx_core.Shape.new(dims.to_vec()), out)?, orig_dtype)?
+    let sum_t = restore_float_dtype(bonnx_core.Tensor.f32(bonnx_core.Shape.new(dims.to_vec()), sum_out)?, orig_dtype)?
+    let inv_t = bonnx_core.Tensor.f32(bonnx_core.Shape.new(inv_dims.clone()), inv_out)?
+    let mean_t = bonnx_core.Tensor.f32(bonnx_core.Shape.new(inv_dims), mean_out)?
+    (y, mean_t, inv_t, sum_t)
+}
+
+// ---------------------------------------------------------------------------
+// MatMulNBits (com.microsoft)
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn read_packed_nbits(data: [u8], byte_off: u64, elem_idx: u64, bits: u64) -> u32 {
+    let bit_pos = elem_idx * bits
+    let b = data[byte_off + bit_pos / 8u64].to_u32()
+    let shift = (bit_pos % 8u64).to_u32()
+    let mask = (1u32 << bits.to_u32()) - 1u32
+    (b >> shift) & mask
+}
+
+@inline
+priv fn nbits_zero_point(zp: Option<view bonnx_core.Tensor>, zp_f32: [f32], block_linear_idx: u64, n_blocks_per_col: u64, col: u64, b_idx: u64, bits: u64) -> f32 {
+    if zp is .Some(z) {
+        if z.dtype() == bonnx_core.DType.F32 || z.dtype() == bonnx_core.DType.F16 || z.dtype() == bonnx_core.DType.BF16 {
+            return zp_f32[block_linear_idx]
+        }
+        let zv = z.u8_view() ?? []
+        if zv.len() == 0u64 {
+            let ziv = z.i8_view() ?? []
+            if ziv.len() > block_linear_idx { return ziv[block_linear_idx].to_i32().to_f32() }
+            return (1u32 << (bits.to_u32() - 1u32)).to_f32()
+        }
+        // Packed zero points: n_blocks_per_col values per column, packed low-bits-first.
+        let per_byte = 8u64 / bits
+        let packed_cols = (n_blocks_per_col + per_byte - 1u64) / per_byte
+        if zv.len() == (block_linear_idx / n_blocks_per_col + 1u64) * packed_cols || zv.len() < (col + 1u64) * n_blocks_per_col {
+            let col_off = col * packed_cols
+            if col_off + b_idx / per_byte < zv.len() {
+                return read_packed_nbits(zv, col_off, b_idx, bits).to_f32()
+            }
+        }
+        if block_linear_idx < zv.len() { return zv[block_linear_idx].to_u32().to_f32() }
+    }
+    (1u32 << (bits.to_u32() - 1u32)).to_f32()
+}
+
+@derive(Copy)
+pub struct MatMulNBitsOptions {
+    pub k: u64
+    pub n: u64
+    pub bits: u64
+    pub block_size: u64
+}
+
+pub fn matmul_nbits_tensor(
+    a: bonnx_core.Tensor,
+    b: bonnx_core.Tensor,
+    scales: bonnx_core.Tensor,
+    zero_points: Option<view bonnx_core.Tensor>,
+    g_idx: Option<view bonnx_core.Tensor>,
+    bias: Option<view bonnx_core.Tensor>,
+    opts: MatMulNBitsOptions,
+) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    if opts.bits != 2u64 && opts.bits != 4u64 && opts.bits != 8u64 {
+        fail bonnx_engine.Error.InvalidAttribute { name: "bits" }
+    }
+    if opts.block_size == 0u64 || (opts.block_size * opts.bits) % 8u64 != 0u64 {
+        fail bonnx_engine.Error.InvalidAttribute { name: "block_size" }
+    }
+    if opts.k == 0u64 || opts.n == 0u64 {
+        fail bonnx_engine.Error.InvalidAttribute { name: "K/N" }
+    }
+    let orig_dtype = a.dtype()
+    let af = to_f32_tensor(a)?
+    let sf = to_f32_tensor(scales)?
+    let bv = b.u8_view() ?? fail bonnx_engine.Error.UnsupportedDType { dtype: b.dtype().to_onnx() }
+    let ad = af.shape.dims()
+    if ad.len() == 0u64 || ad[ad.len() - 1u64] != opts.k {
+        fail bonnx_engine.Error.InvalidNode { what: "MatMulNBits A last dim must equal K" }
+    }
+    let m = af.numel() / opts.k
+    let n_blocks = (opts.k + opts.block_size - 1u64) / opts.block_size
+    let blob_size = (opts.block_size * opts.bits) / 8u64
+    if bv.len() < opts.n * n_blocks * blob_size {
+        fail bonnx_engine.Error.InvalidNode { what: "MatMulNBits B byte count too small" }
+    }
+    let sv = sf.f32_view() ?? []
+    if sv.len() < opts.n * n_blocks {
+        fail bonnx_engine.Error.InvalidNode { what: "MatMulNBits scales length too small" }
+    }
+    let zp_is_float = false
+    let zp_f_storage: Vec<f32> = Vec.new<f32>()
+    if zero_points is .Some(z) {
+        if z.dtype() == bonnx_core.DType.F32 || z.dtype() == bonnx_core.DType.F16 || z.dtype() == bonnx_core.DType.BF16 {
+            zp_is_float = true
+            let zf = to_f32_tensor(z)?
+            for v in (zf.f32_view() ?? []) { zp_f_storage.push(v) }
+        }
+    }
+    let _ = zp_is_float
+    let bias_f: Option<bonnx_core.Tensor> = if bias is .Some(bi) { .Some(to_f32_tensor(bi)?) } else { .None }
+    let has_bias = bias_f is .Some(_)
+    let biav_vec: Vec<f32> = if bias_f is .Some(bi) { (bi.f32_view() ?? []).to_vec() } else { Vec.new<f32>() }
+    let biav: [f32] = biav_vec.view_of()
+    let g_i64: Vec<i64> = Vec.new<i64>()
+    let has_g = g_idx is .Some(_)
+    if g_idx is .Some(gi) {
+        let gt = bonnx_engine.cast_tensor(gi, .I64)?
+        for v in (gt.i64_view() ?? []) { g_i64.push(v) }
+    }
+    let av = af.f32_view() ?? []
+    // Dequantize one column at a time into scratch to stay cache-resident.
+    let w_col: Vec<f32> = Vec.filled(opts.k, 0.0f32)
+    let out: Vec<f32> = Vec.filled(m * opts.n, 0.0f32)
+    let col_stride_bytes = n_blocks * blob_size
+    for col in 0..opts.n {
+        let col_byte_off = col * col_stride_bytes
+        for ki in 0..opts.k {
+            let blk = ki / opts.block_size
+            let in_blk = ki % opts.block_size
+            let s_blk = if has_g && ki < g_i64.len() { g_i64[ki].to_u64() } else { blk }
+            let bl_idx = col * n_blocks + s_blk
+            let scale = sv[bl_idx]
+            let zp = nbits_zero_point(zero_points, zp_f_storage.view_of(), bl_idx, n_blocks, col, s_blk, opts.bits)
+            let q = read_packed_nbits(bv, col_byte_off + blk * blob_size, in_blk, opts.bits).to_f32()
+            w_col[ki] = (q - zp) * scale
+        }
+        let bias_val: f32 = if has_bias { biav[col] } else { 0.0f32 }
+        for row in 0..m {
+            let a_base = row * opts.k
+            let acc = bias_val
+            for ki in 0..opts.k {
+                acc += av[a_base + ki] * w_col[ki]
+            }
+            out[row * opts.n + col] = acc
+        }
+    }
+    let out_dims: Vec<u64> = ad.to_vec()
+    out_dims[out_dims.len() - 1u64] = opts.n
+    restore_float_dtype(bonnx_core.Tensor.f32(bonnx_core.Shape.new(out_dims), out)?, orig_dtype)?
+}
+
+// ---------------------------------------------------------------------------
+// GatherBlockQuantized (com.microsoft)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct GatherBlockQuantOptions {
+    pub bits: u64
+    pub block_size: u64
+    pub gather_axis: i64
+    pub quantize_axis: i64
+}
+
+pub fn gather_block_quantized_tensor(
+    data: bonnx_core.Tensor,
+    indices: bonnx_core.Tensor,
+    scales: bonnx_core.Tensor,
+    zero_points: Option<view bonnx_core.Tensor>,
+    opts: GatherBlockQuantOptions,
+) -> bonnx_core.Tensor fails { bonnx_engine.Error, bonnx_core.Error } {
+    if opts.bits != 4u64 && opts.bits != 8u64 {
+        fail bonnx_engine.Error.InvalidAttribute { name: "bits" }
+    }
+    if opts.block_size == 0u64 {
+        fail bonnx_engine.Error.InvalidAttribute { name: "block_size" }
+    }
+    let is_signed = data.dtype() == bonnx_core.DType.I8
+    let d_u8 = if is_signed {
+        []
+    } else {
+        data.u8_view() ?? fail bonnx_engine.Error.UnsupportedDType { dtype: data.dtype().to_onnx() }
+    }
+    let d_i8 = if is_signed {
+        data.i8_view() ?? fail bonnx_engine.Error.UnsupportedDType { dtype: data.dtype().to_onnx() }
+    } else {
+        []
+    }
+    let sf = to_f32_tensor(scales)?
+    let out_dtype = scales.dtype()
+    let sv = sf.f32_view() ?? []
+    let dd = data.shape.dims()
+    let rank = dd.len()
+    let q_ax = data.shape.axis(opts.quantize_axis) ?? fail bonnx_engine.Error.InvalidAttribute { name: "quantize_axis" }
+    let g_ax = data.shape.axis(opts.gather_axis) ?? fail bonnx_engine.Error.InvalidAttribute { name: "gather_axis" }
+    if rank == 0u64 || g_ax >= rank || q_ax >= rank {
+        fail bonnx_engine.Error.InvalidNode { what: "GatherBlockQuantized axis out of range" }
+    }
+    // Logical unpacked shape: for 4-bit, last packed dim stores 2 elements per byte.
+    let elems_per_byte: u64 = 8u64 / opts.bits
+    let logical_dims: Vec<u64> = dd.to_vec()
+    if elems_per_byte > 1u64 {
+        logical_dims[rank - 1u64] = dd[rank - 1u64] * elems_per_byte
+    }
+    let sd = scales.shape.dims()
+    if sd.len() != rank {
+        fail bonnx_engine.Error.InvalidNode { what: "GatherBlockQuantized scales rank mismatch" }
+    }
+    let q_blocks = sd[q_ax]
+    let d_strides = bonnx_core.Shape.new(logical_dims.clone()).strides()
+    let s_strides = scales.shape.strides()
+    let zp_is_float = false
+    let zp_f_vals: Vec<f32> = Vec.new<f32>()
+    let zp_u8_vals: Vec<u8> = Vec.new<u8>()
+    let zp_i8_vals: Vec<i8> = Vec.new<i8>()
+    if zero_points is .Some(z) {
+        if z.dtype() == bonnx_core.DType.F32 || z.dtype() == bonnx_core.DType.F16 || z.dtype() == bonnx_core.DType.BF16 {
+            zp_is_float = true
+            let zf = to_f32_tensor(z)?
+            for v in (zf.f32_view() ?? []) { zp_f_vals.push(v) }
+        } else if z.dtype() == bonnx_core.DType.I8 {
+            for v in (z.i8_view() ?? []) { zp_i8_vals.push(v) }
+        } else {
+            for v in (z.u8_view() ?? []) { zp_u8_vals.push(v) }
+        }
+    }
+    let idx_t = bonnx_engine.cast_tensor(indices, .I64)?
+    let idx_vals = idx_t.i64_view() ?? []
+    let id = idx_t.shape.dims()
+    // Output shape = logical_dims with g_ax replaced by id.
+    let out_dims: Vec<u64> = Vec.with_capacity(rank - 1u64 + id.len())
+    for d in 0..rank {
+        if d == g_ax {
+            for j in id { out_dims.push(j) }
+        } else {
+            out_dims.push(logical_dims[d])
+        }
+    }
+    let out_shape = bonnx_core.Shape.new(out_dims.clone())
+    let total = out_shape.numel() ?? 0u64
+    let out_strides = out_shape.strides()
+    let g_dim = logical_dims[g_ax].to_i64()
+    let default_zp: f32 = if is_signed { 0.0f32 } else { (1u32 << (opts.bits.to_u32() - 1u32)).to_f32() }
+    let per_zp_byte = 8u64 / opts.bits
+    let out: Vec<f32> = Vec.with_capacity(total)
+    for oi in 0..total {
+        // Decompose oi into source logical coords.
+        let src_linear: u64 = 0u64
+        let scale_linear: u64 = 0u64
+        let rem = oi
+        let out_pos: u64 = 0u64
+        for d in 0..rank {
+            let coord: u64 = 0u64
+            if d == g_ax {
+                let idx_lin: u64 = 0u64
+                for j in 0..id.len() {
+                    let c = rem / out_strides[out_pos]
+                    rem = rem % out_strides[out_pos]
+                    let idx_stride = if j + 1u64 < id.len() {
+                        bonnx_engine.product_dims(id, j + 1u64, id.len())
+                    } else { 1u64 }
+                    idx_lin += c * idx_stride
+                    out_pos += 1u64
+                }
+                let raw_i = idx_vals[idx_lin]
+                let norm_i = if raw_i < 0i64 { raw_i + g_dim } else { raw_i }
+                if norm_i < 0i64 || norm_i >= g_dim { fail bonnx_engine.Error.IndexOutOfRange }
+                coord = norm_i.to_u64()
+            } else {
+                coord = rem / out_strides[out_pos]
+                rem = rem % out_strides[out_pos]
+                out_pos += 1u64
+            }
+            src_linear += coord * d_strides[d]
+            let s_coord: u64 = if d == q_ax {
+                let b = coord / opts.block_size
+                if b >= q_blocks { q_blocks - 1u64 } else { b }
+            } else { coord }
+            scale_linear += s_coord * s_strides[d]
+        }
+        let q: f32 = if is_signed {
+            if opts.bits == 8u64 {
+                d_i8[src_linear].to_i32().to_f32()
+            } else {
+                let byte = d_i8[src_linear / 2u64].to_u8()
+                let nib = if (src_linear & 1u64) == 0u64 { byte & 0x0fu8 } else { (byte >> 4u8) & 0x0fu8 }
+                bonnx_core.i4_from_nibble(nib).to_i32().to_f32()
+            }
+        } else {
+            if opts.bits == 8u64 {
+                d_u8[src_linear].to_u32().to_f32()
+            } else {
+                let byte = d_u8[src_linear / 2u64]
+                let nib = if (src_linear & 1u64) == 0u64 { byte & 0x0fu8 } else { (byte >> 4u8) & 0x0fu8 }
+                nib.to_u32().to_f32()
+            }
+        }
+        let zp: f32 = if zp_is_float {
+            zp_f_vals[scale_linear]
+        } else if zp_i8_vals.len() > 0u64 {
+            if scale_linear < zp_i8_vals.len() { zp_i8_vals[scale_linear].to_i32().to_f32() } else { default_zp }
+        } else if zp_u8_vals.len() > 0u64 {
+            if zp_u8_vals.len() < sv.len() && per_zp_byte > 1u64 {
+                let bi = scale_linear / per_zp_byte
+                let shift = ((scale_linear % per_zp_byte) * opts.bits).to_u32()
+                let mask = (1u32 << opts.bits.to_u32()) - 1u32
+                ((zp_u8_vals[bi].to_u32() >> shift) & mask).to_f32()
+            } else if scale_linear < zp_u8_vals.len() {
+                zp_u8_vals[scale_linear].to_u32().to_f32()
+            } else { default_zp }
+        } else { default_zp }
+        out.push((q - zp) * sv[scale_linear])
+    }
+    restore_float_dtype(bonnx_core.Tensor.f32(out_shape, out)?, out_dtype)?
+}
+
+// ---------------------------------------------------------------------------
+// MultiHeadAttention & GroupQueryAttention (com.microsoft)
+// ---------------------------------------------------------------------------
+
+pub fn multi_head_attention_tensor(
+    query: bonnx_core.Tensor,
+    key_opt: Option<view bonnx_core.Tensor>,
+    value_opt: Option<view bonnx_core.Tensor>,
+    attn_bias: Option<view bonnx_core.Tensor>,
+    past_key: Option<view bonnx_core.Tensor>,
+    past_value: Option<view bonnx_core.Tensor>,
+    num_heads: u64,
+    scale: Option<f32>,
+    is_causal: bool,
+    want_cache: bool,
+    want_qk: bool,
+) -> (bonnx_core.Tensor, Option<bonnx_core.Tensor>, Option<bonnx_core.Tensor>, Option<bonnx_core.Tensor>) fails { bonnx_engine.Error, bonnx_core.Error } {
+    let orig_dtype = query.dtype()
+    let q = to_f32_tensor(query)?
+    let k = if key_opt is .Some(kt) { to_f32_tensor(kt)? } else { q.clone() }
+    let v = if value_opt is .Some(vt) { to_f32_tensor(vt)? } else { k.clone() }
+    let mask_f: Option<bonnx_core.Tensor> = if attn_bias is .Some(mb) { .Some(to_f32_tensor(mb)?) } else { .None }
+    let pk_f: Option<bonnx_core.Tensor> = if past_key is .Some(pk) { .Some(to_f32_tensor(pk)?) } else { .None }
+    let pv_f: Option<bonnx_core.Tensor> = if past_value is .Some(pv) { .Some(to_f32_tensor(pv)?) } else { .None }
+    let opts = AttentionOptions {
+        scale,
+        is_causal,
+        q_num_heads: num_heads,
+        kv_num_heads: num_heads,
+        softcap: 0.0f32,
+        qk_output_mode: 0i64,
+        left_window_size: -1i64,
+        right_window_size: -1i64,
+    }
+    let mask_v: Option<view bonnx_core.Tensor> = if mask_f is .Some(t) { Option.Some(t) } else { Option.None }
+    let pk_v: Option<view bonnx_core.Tensor> = if pk_f is .Some(t) { Option.Some(t) } else { Option.None }
+    let pv_v: Option<view bonnx_core.Tensor> = if pv_f is .Some(t) { Option.Some(t) } else { Option.None }
+    let (y, pk_out, pv_out, qk_out) = attention_tensor(q, k, v, mask_v, pk_v, pv_v, Option.None, opts, want_cache, want_qk)?
+    let y_r = restore_float_dtype(move y, orig_dtype)?
+    let pk_r: Option<bonnx_core.Tensor> = if pk_out is .Some(t) { .Some(restore_float_dtype(move t, orig_dtype)?) } else { .None }
+    let pv_r: Option<bonnx_core.Tensor> = if pv_out is .Some(t) { .Some(restore_float_dtype(move t, orig_dtype)?) } else { .None }
+    let qk_r: Option<bonnx_core.Tensor> = if qk_out is .Some(t) { .Some(restore_float_dtype(move t, orig_dtype)?) } else { .None }
+    (y_r, pk_r, pv_r, qk_r)
+}
+
+@derive(Copy)
+pub struct GqaOptions {
+    pub num_heads: u64
+    pub kv_num_heads: u64
+    pub scale: Option<f32>
+    pub softcap: f32
+    pub local_window_size: i64
+    pub do_rotary: bool
+    pub rotary_interleaved: bool
+    pub is_causal: bool
+}
+
+pub fn group_query_attention_tensor(
+    query: bonnx_core.Tensor,
+    key_opt: Option<view bonnx_core.Tensor>,
+    value_opt: Option<view bonnx_core.Tensor>,
+    past_key: Option<view bonnx_core.Tensor>,
+    past_value: Option<view bonnx_core.Tensor>,
+    cos_cache: Option<view bonnx_core.Tensor>,
+    sin_cache: Option<view bonnx_core.Tensor>,
+    position_ids: Option<view bonnx_core.Tensor>,
+    attn_bias: Option<view bonnx_core.Tensor>,
+    opts: GqaOptions,
+    want_cache: bool,
+) -> (bonnx_core.Tensor, Option<bonnx_core.Tensor>, Option<bonnx_core.Tensor>) fails { bonnx_engine.Error, bonnx_core.Error } {
+    let orig_dtype = query.dtype()
+    let q_in = to_f32_tensor(query)?
+    let qd = q_in.shape.dims()
+    if qd.len() != 3u64 && qd.len() != 4u64 {
+        fail bonnx_engine.Error.InvalidNode { what: "GroupQueryAttention expects rank 3 or 4 query" }
+    }
+    let (q_raw, k_raw, v_raw) = if key_opt is .Some(kt) && value_opt is .Some(vt) {
+        (q_in, to_f32_tensor(kt)?, to_f32_tensor(vt)?)
+    } else {
+        // Packed QKV in query: last dim = (num_heads + 2 * kv_num_heads) * head_size.
+        if qd.len() != 3u64 { fail bonnx_engine.Error.InvalidNode { what: "GroupQueryAttention packed QKV requires rank-3 query" } }
+        let b = qd[0]
+        let s = qd[1]
+        let total_h = opts.num_heads + 2u64 * opts.kv_num_heads
+        if total_h == 0u64 || qd[2] % total_h != 0u64 {
+            fail bonnx_engine.Error.InvalidNode { what: "GroupQueryAttention packed QKV hidden mismatch" }
+        }
+        let hd = qd[2] / total_h
+        let q_dim = opts.num_heads * hd
+        let kv_dim = opts.kv_num_heads * hd
+        let qkv = q_in.f32_view() ?? []
+        let qv: Vec<f32> = Vec.with_capacity(b * s * q_dim)
+        let kv: Vec<f32> = Vec.with_capacity(b * s * kv_dim)
+        let vv: Vec<f32> = Vec.with_capacity(b * s * kv_dim)
+        for bi in 0..b {
+            for si in 0..s {
+                let base = (bi * s + si) * qd[2]
+                for i in 0..q_dim { qv.push(qkv[base + i]) }
+                for i in 0..kv_dim { kv.push(qkv[base + q_dim + i]) }
+                for i in 0..kv_dim { vv.push(qkv[base + q_dim + kv_dim + i]) }
+            }
+        }
+        (
+            bonnx_core.Tensor.f32(bonnx_core.Shape.of_3(b, s, q_dim), qv)?,
+            bonnx_core.Tensor.f32(bonnx_core.Shape.of_3(b, s, kv_dim), kv)?,
+            bonnx_core.Tensor.f32(bonnx_core.Shape.of_3(b, s, kv_dim), vv)?,
+        )
+    }
+    let (q_rot, k_rot) = if opts.do_rotary {
+        let cc = cos_cache ?? fail bonnx_engine.Error.InvalidNode { what: "GroupQueryAttention do_rotary requires cos_cache" }
+        let sc = sin_cache ?? fail bonnx_engine.Error.InvalidNode { what: "GroupQueryAttention do_rotary requires sin_cache" }
+        let ccf = to_f32_tensor(cc)?
+        let scf = to_f32_tensor(sc)?
+        let q_r = rotary_embedding_tensor(q_raw, ccf, scf, position_ids, RotaryOptions {
+            interleaved: opts.rotary_interleaved,
+            rotary_embedding_dim: 0u64,
+            num_heads: opts.num_heads,
+        })?
+        let k_r = rotary_embedding_tensor(k_raw, ccf, scf, position_ids, RotaryOptions {
+            interleaved: opts.rotary_interleaved,
+            rotary_embedding_dim: 0u64,
+            num_heads: opts.kv_num_heads,
+        })?
+        (q_r, k_r)
+    } else {
+        (q_raw, k_raw)
+    }
+    let mask_f: Option<bonnx_core.Tensor> = if attn_bias is .Some(mb) { .Some(to_f32_tensor(mb)?) } else { .None }
+    let pk_f: Option<bonnx_core.Tensor> = if past_key is .Some(pk) { .Some(to_f32_tensor(pk)?) } else { .None }
+    let pv_f: Option<bonnx_core.Tensor> = if past_value is .Some(pv) { .Some(to_f32_tensor(pv)?) } else { .None }
+    let aopts = AttentionOptions {
+        scale: opts.scale,
+        is_causal: opts.is_causal,
+        q_num_heads: opts.num_heads,
+        kv_num_heads: opts.kv_num_heads,
+        softcap: opts.softcap,
+        qk_output_mode: 0i64,
+        left_window_size: opts.local_window_size,
+        right_window_size: if opts.is_causal { 0i64 } else { opts.local_window_size },
+    }
+    let mask_v: Option<view bonnx_core.Tensor> = if mask_f is .Some(t) { Option.Some(t) } else { Option.None }
+    let pk_v: Option<view bonnx_core.Tensor> = if pk_f is .Some(t) { Option.Some(t) } else { Option.None }
+    let pv_v: Option<view bonnx_core.Tensor> = if pv_f is .Some(t) { Option.Some(t) } else { Option.None }
+    let (y, pk_out, pv_out, _) = attention_tensor(q_rot, k_rot, v_raw, mask_v, pk_v, pv_v, Option.None, aopts, want_cache, false)?
+    let y_r = restore_float_dtype(move y, orig_dtype)?
+    let pk_r: Option<bonnx_core.Tensor> = if pk_out is .Some(t) { .Some(restore_float_dtype(move t, orig_dtype)?) } else { .None }
+    let pv_r: Option<bonnx_core.Tensor> = if pv_out is .Some(t) { .Some(restore_float_dtype(move t, orig_dtype)?) } else { .None }
+    (y_r, pk_r, pv_r)
+}

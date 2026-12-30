@@ -1,0 +1,62 @@
+---
+title: Operators & Dtypes
+description: ONNX v1.24 operator coverage (235/235), 7 ORT contrib ops, and 28/28 dense dtypes.
+---
+
+## Operator coverage (`235 / 235`)
+
+| Domain | Count | Highlights |
+| --- | --- | --- |
+| `ai.onnx` | **211 / 211** | Elementwise, `MatMul`, `Gemm`, `Conv` (1-D/2-D/3-D), `ConvTranspose` (1-D/2-D/3-D), `ConvInteger`, `QLinearConv`, `DeformConv`, pools, norm, attention, `RNN`/`GRU`/`LSTM`, `DynamicQuantizeLSTM`, `DFT`/`STFT`/`MelWeightMatrix`, `Einsum`, `Resize`, `ImageDecoder`, `If`/`Loop`/`Scan`, sequences, optionals, strings |
+| `ai.onnx.ml` | **19 / 19** | `LinearClassifier`/`Regressor`, `TreeEnsemble`, `SVMClassifier`/`Regressor`, `OneHotEncoder`, `LabelEncoder`, `DictVectorizer`, `ZipMap`, `TfIdfVectorizer`, `CategoryMapper`, `CastMap` |
+| Preview / training | **5 / 5** | `Adagrad`, `Adam`, `Momentum`, `Gradient`, `FlexAttention` |
+
+Run `bonnx ops --json` to print the full registry.
+
+## ORT `com.microsoft` ops (`7`)
+
+Implemented in `packages/runtime/contrib_ops.blood`:
+
+- `SimplifiedLayerNormalization`
+- `SkipSimplifiedLayerNormalization`
+- `MatMulNBits` (2/4/8-bit)
+- `GatherBlockQuantized` (4/8-bit signed and unsigned)
+- `MultiHeadAttention`
+- `GroupQueryAttention`
+- `com.microsoft::RotaryEmbedding`
+
+## Dense dtypes (`28 / 28`)
+
+All 28 ONNX v1.24 dense dtypes are supported in Blood `Storage`, `tensor_pack`, TypeScript `Tensor`, and Python `Tensor`:
+
+| Group | Dtypes (ONNX code) |
+| --- | --- |
+| Floating point | `f32` (`1`), `f16` (`10`), `f64` (`11`), `bf16` (`16`) |
+| FP8 and MX floats | `f8e4m3fn` (`17`), `f8e4m3fnuz` (`18`), `f8e5m2` (`19`), `f8e5m2fnuz` (`20`), `f4e2m1` (`23`), `f8e8m0` (`24`), `f6e2m3` (`27`), `f6e3m2` (`28`) |
+| Complex and string | `string` (`8`), `complex64` (`14`), `complex128` (`15`) |
+| Signed integers | `i8` (`3`), `i16` (`5`), `i32` (`6`), `i64` (`7`), `i4` (`22`), `i2` (`26`) |
+| Unsigned integers and bool | `u8` (`2`), `u16` (`4`), `bool` (`9`), `u32` (`12`), `u64` (`13`), `u4` (`21`), `u2` (`25`) |
+
+## Container values (`value_pack`)
+
+`bonnx_model_run_values` transfers recursive tagged records (`max depth = 32`):
+
+| Tag | Kind | Payload |
+| --- | --- | --- |
+| `0` | `Tensor` | Same body as `tensor_pack` (all 28 dense dtypes). |
+| `1` | `Strings` | Shape + repeated `[u32 len, bytes]`. |
+| `2` | `Sequence` | `u32 len` + nested `ValueRecord` items. |
+| `3` | `Optional` | `u8 present` (`0` = empty, `1` = nested `ValueRecord`). |
+| `4` | `Map` | `u32 len` + nested `(key, value)` `ValueRecord` pairs. |
+
+## Tokenizers
+
+- **WordPiece:** Full Unicode `Cc`/`Cf`, canonical NFD decomposition, and accent stripping.
+- **Byte-level BPE:** GPT-2 byte-unicode mapping, string and array-pair merges, SentencePiece metaspace, and `<0xXX>` byte-fallback decode.
+- **Unigram:** Viterbi segmentation, metaspace normalization, and byte fallback.
+- **SentencePiece `.model`:** Direct protobuf decode via `pkg/proto`.
+
+## Known limits
+
+- `TensorProto.segment` is rejected (matches ONNX Runtime). Use `external_data` instead.
+- `ImageDecoder` supports PNG, JPEG, WebP, BMP, PPM, and uncompressed TIFF. JPEG2000 returns an empty matrix.

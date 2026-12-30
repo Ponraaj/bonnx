@@ -1,0 +1,12 @@
+/// Core ONNX execution engine: SIMD kernels, fusion, slot planning, and
+/// 23 transformer ops (zero `regex`, zero `image`).
+Package {
+    name: "bonnx_engine"
+    caps: []
+    test_caps: [.Scheduler]
+    deps: [
+        Dep { name: "bonnx_core" }
+        Dep { name: "bonnx_model" }
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

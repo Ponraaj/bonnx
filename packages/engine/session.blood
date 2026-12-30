@@ -1,0 +1,543 @@
+namespace bonnx_engine
+
+/// Minimal model-scoped execution session keeping only the 23 operators used by
+/// BERT/MiniLM/BGE transformer models (quantized and f32). Reuses `SlotPlan`,
+/// `BufferPool`, `FusedPlan` and `Compute` without linking the remaining 212
+/// operators, `Value` runtime, `FunctionProto` inlining, `pkg/image`, or
+/// `pkg/regex`.
+pub struct Session {
+    pub graph: bonnx_model.Graph
+    pub opset: i64
+    pub fused_plan: FusedPlan
+    pub slot_plan: SlotPlan
+}
+
+/// Exact list of ONNX operators supported by `Session`.
+pub fn supported_ops() -> Vec<str> {
+    [
+        "Add", "Cast", "Concat", "Constant", "DequantizeLinear", "Div",
+        "DynamicQuantizeLinear", "Erf", "Gather", "MatMul", "MatMulInteger",
+        "Mul", "Pow", "ReduceMean", "Reshape", "Shape", "Slice", "Softmax",
+        "Sqrt", "Sub", "Tanh", "Transpose", "Unsqueeze",
+    ]
+}
+
+priv fn arg_view_at(xs: [view bonnx_core.Tensor], i: u64) -> view bonnx_core.Tensor {
+    xs[i]
+}
+
+priv fn exec_transformer_op(
+    session: Session,
+    node: bonnx_model.Node,
+    args: [view bonnx_core.Tensor],
+    present: [bool],
+    mut results: Vec<bonnx_core.Tensor>,
+) needs { Compute } fails { Error, bonnx_core.Error } {
+    let op = node.op_type
+    if op == "Add" || op == "Sub" || op == "Mul" || op == "Div" || op == "Pow" {
+        if args.len() < 2u64 { fail Error.InvalidNode { what: "binary op needs 2 inputs" } }
+        let kind: ElementwiseOp = if op == "Add" { .Add }
+            else if op == "Sub" { .Sub }
+            else if op == "Mul" { .Mul }
+            else if op == "Div" { .Div }
+            else { .Pow }
+        results.push(binary_tensor(args[0], args[1], kind)?)
+    } else if op == "Erf" {
+        results.push(unary_f32(args[0], .Erf)?)
+    } else if op == "Sqrt" {
+        results.push(unary_f32(args[0], .Sqrt)?)
+    } else if op == "Tanh" {
+        results.push(unary_f32(args[0], .Tanh)?)
+    } else if op == "MatMul" {
+        if args.len() < 2u64 { fail Error.InvalidNode { what: "MatMul needs 2 inputs" } }
+        results.push(Compute.matmul(args[0], args[1])?)
+    } else if op == "Softmax" {
+        if args.len() < 1u64 { fail Error.InvalidNode { what: "Softmax needs 1 input" } }
+        let axis = attr_int(node.attributes, "axis") ?? default_softmax_axis(session.opset)
+        results.push(softmax_axis_f32(args[0], axis, session.opset < 13i64)?)
+    } else if op == "Transpose" {
+        if args.len() < 1u64 { fail Error.InvalidNode { what: "Transpose needs 1 input" } }
+        let perm: Vec<i64> = Vec.new<i64>()
+        let has_perm = false
+        for a in node.attributes {
+            if a.name == "perm" {
+                has_perm = true
+                for v in a.ints { perm.push(v) }
+            }
+        }
+        if has_perm {
+            results.push(transpose_tensor(args[0], perm)?)
+        } else {
+            let dims = args[0].shape.dims()
+            let rev: Vec<i64> = Vec.with_capacity(dims.len())
+            let i = dims.len()
+            while i > 0u64 { i -= 1u64; rev.push(i.to_i64()) }
+            results.push(transpose_tensor(args[0], rev)?)
+        }
+    } else if op == "Constant" {
+        results.push(constant_tensor(node.attributes)?)
+    } else if op == "Cast" {
+        let to_code = attr_int(node.attributes, "to") ?? fail Error.InvalidAttribute { name: "to" }
+        let to = bonnx_core.DType.from_onnx(to_code.to_i32()) ?? fail Error.UnsupportedDType { dtype: to_code.to_i32() }
+        results.push(cast_tensor(args[0], to)?)
+    } else if op == "Gather" {
+        let axis = attr_int(node.attributes, "axis") ?? 0i64
+        results.push(gather_tensor(args[0], args[1], Option.Some(axis))?)
+    } else if op == "Shape" {
+        results.push(shape_tensor(args[0], attr_int(node.attributes, "start"), attr_int(node.attributes, "end"))?)
+    } else if op == "Reshape" {
+        let shape_vals = tensor_i64_values(args[1])?
+        let allowzero = (attr_int(node.attributes, "allowzero") ?? 0i64) != 0i64
+        results.push(reshape_tensor(args[0], shape_vals.view_of(), allowzero)?)
+    } else if op == "Slice" {
+        if args.len() >= 3u64 && present[1] && present[2] {
+            let starts = tensor_i64_values(args[1])?
+            let ends = tensor_i64_values(args[2])?
+            let axes: Option<Vec<i64>> = if present.len() > 3u64 && present[3] {
+                Option.Some(tensor_i64_values(args[3])?)
+            } else { Option.None }
+            let steps: Option<Vec<i64>> = if present.len() > 4u64 && present[4] {
+                Option.Some(tensor_i64_values(args[4])?)
+            } else { Option.None }
+            results.push(slice_tensor(args[0], starts, ends, axes, steps)?)
+        } else {
+            let starts = attr_ints(node.attributes, "starts") ?? fail Error.InvalidAttribute { name: "starts" }
+            let ends = attr_ints(node.attributes, "ends") ?? fail Error.InvalidAttribute { name: "ends" }
+            results.push(slice_tensor(args[0], starts, ends, attr_ints(node.attributes, "axes"), attr_ints(node.attributes, "steps"))?)
+        }
+    } else if op == "Concat" {
+        let axis = attr_int(node.attributes, "axis") ?? 0i64
+        let parts: Vec<view bonnx_core.Tensor> = Vec.with_capacity(args.len())
+        for i in 0..args.len() {
+            if present[i] { parts.push(arg_view_at(args, i)) }
+        }
+        results.push(concat_tensors(parts.view_of(), axis)?)
+    } else if op == "Unsqueeze" {
+        if attr_ints(node.attributes, "axes") is .Some(ax) {
+            results.push(unsqueeze_tensor(args[0], ax)?)
+        } else if present.len() > 1u64 && present[1] {
+            results.push(unsqueeze_tensor(args[0], tensor_i64_values(args[1])?)?)
+        } else {
+            fail Error.InvalidAttribute { name: "axes" }
+        }
+    } else if op == "ReduceMean" {
+        let axes: Option<Vec<i64>> = if present.len() > 1u64 && present[1] {
+            Option.Some(tensor_i64_values(args[1])?)
+        } else { attr_ints(node.attributes, "axes") }
+        let keepdims = (attr_int(node.attributes, "keepdims") ?? 1i64) != 0i64
+        let noop = (attr_int(node.attributes, "noop_with_empty_axes") ?? 0i64) != 0i64
+        results.push(reduce_mean_f32(args[0], axes, ReduceOptions { keepdims, noop_with_empty_axes: noop })?)
+    } else if op == "DynamicQuantizeLinear" {
+        let (y, scale, zp) = dynamic_quantize_linear_f32(args[0])?
+        results.push(y)
+        results.push(scale)
+        results.push(zp)
+    } else if op == "DequantizeLinear" {
+        let axis = attr_int(node.attributes, "axis") ?? 1i64
+        let zp: Option<view bonnx_core.Tensor> = if present.len() > 2u64 && present[2] {
+            Option.Some(args[2])
+        } else { Option.None }
+        results.push(dequantize_linear_f32(args[0], args[1], zp, axis)?)
+    } else if op == "MatMulInteger" {
+        let azp: Option<view bonnx_core.Tensor> = if present.len() > 2u64 && present[2] {
+            Option.Some(args[2])
+        } else { Option.None }
+        let bzp: Option<view bonnx_core.Tensor> = if present.len() > 3u64 && present[3] {
+            Option.Some(args[3])
+        } else { Option.None }
+        results.push(matmul_integer_generic(args[0], args[1], azp, bzp)?)
+    } else {
+        fail Error.UnsupportedOp { op: op.clone() }
+    }
+}
+
+/// Remove raw `i8` initializer tensors that are exclusively consumed as the
+/// RHS weight of fused `QuantLinear` ops (already stored transposed in
+/// `packed_i8`). Eliminates ~10.7 MB of duplicate RAM on `all-MiniLM-L6-v2`!
+fn drop_dead_packed_raw_weights(
+    graph: bonnx_model.Graph,
+    fused_plan: FusedPlan,
+    packed_i8: Map<str, PackedI8>,
+    mut initializers: Map<str, bonnx_core.Tensor>,
+) {
+    let keep: Set<str> = Set.new<str>()
+    for o in graph.outputs {
+        if o.name.len() > 0u64 { keep.insert(o.name.clone()) }
+    }
+    let n = graph.nodes.len()
+    for i in 0..n {
+        if i < fused_plan.skip.len() && fused_plan.skip[i] { continue }
+        if i < fused_plan.ops.len() && fused_plan.ops[i] is .Some(fop) {
+            match fop {
+                .QuantLinear { a_q, a_scale, a_zp, .. } => {
+                    keep.insert(a_q.clone())
+                    keep.insert(a_scale.clone())
+                    keep.insert(a_zp.clone())
+                },
+                .LayerNorm { x, gamma, beta, .. } => {
+                    keep.insert(x.clone())
+                    keep.insert(gamma.clone())
+                    keep.insert(beta.clone())
+                },
+                .Gelu { x, .. } => {
+                    keep.insert(x.clone())
+                },
+                .ScaledMatMul { a, b, .. } => {
+                    keep.insert(a.clone())
+                    keep.insert(b.clone())
+                },
+            }
+            continue
+        }
+        for inp in graph.nodes[i].inputs {
+            if inp.len() > 0u64 { keep.insert(inp.clone()) }
+        }
+        for attr in graph.nodes[i].attributes {
+            if attr.graph is .Some(sub) {
+                let sub_uses: Map<str, bool> = Map.new<str, bool>()
+                collect_subgraph_uses(sub.view(), mut sub_uses)
+                for k in sub_uses.keys_view() { keep.insert(k.clone()) }
+            }
+            for sub in attr.graphs {
+                let sub_uses: Map<str, bool> = Map.new<str, bool>()
+                collect_subgraph_uses(sub.view(), mut sub_uses)
+                for k in sub_uses.keys_view() { keep.insert(k.clone()) }
+            }
+        }
+    }
+    let to_drop: Vec<str> = Vec.new<str>()
+    for b_name in packed_i8.keys_view() {
+        if !keep.contains_str(b_name) && initializers.contains_str(b_name) {
+            to_drop.push(b_name.clone())
+        }
+    }
+    for name in to_drop {
+        let _ = initializers.remove(name)
+    }
+}
+
+pub fn is_snapshot_stripped(t: bonnx_model.Tensor) -> bool {
+    for e in t.external_data {
+        if e.key == "bonnx_snapshot" && e.value == "1" { return true }
+    }
+    false
+}
+
+/// Encode all pre-packed `PackedI8` weight matrices for an already-folded model
+/// into a flat little-endian snapshot blob and strip duplicate raw payloads
+/// for weights exclusively consumed by fused `QuantLinear` ops.
+priv struct PackedSnapshotCollect {
+    entries: Vec<(str, PackedI8)>,
+    seen: Set<str>,
+    mm_rhs: Set<str>,
+    non_mm_use: Set<str>,
+}
+
+priv fn collect_packed_snapshot(model: bonnx_model.Model) -> PackedSnapshotCollect fails { Error, bonnx_core.Error } {
+    let entries: Vec<(str, PackedI8)> = Vec.new<(str, PackedI8)>()
+    let seen: Set<str> = Set.new<str>()
+    let inits: Map<str, bonnx_core.Tensor> = Map.new<str, bonnx_core.Tensor>()
+    for t in model.graph.initializers {
+        if (t.data_type == 3i32 || t.data_type == 2i32) && t.dims.len() == 2u64 && t.external_data.len() == 0u64 {
+            let name = t.name.clone()
+            inits.insert(name, convert_tensor(t)?)
+        }
+    }
+    // Track which `i8` initializers are used exclusively as `MatMulInteger` RHS.
+    let mm_rhs: Set<str> = Set.new<str>()
+    let non_mm_use: Set<str> = Set.new<str>()
+    for o in model.graph.outputs { non_mm_use.insert(o.name.clone()) }
+    for node in model.graph.nodes {
+        if node.op_type == "MatMulInteger" && node.inputs.len() >= 2u64 {
+            mm_rhs.insert(node.inputs[1].clone())
+            for ii in 0..node.inputs.len() {
+                if ii != 1u64 { non_mm_use.insert(node.inputs[ii].clone()) }
+            }
+            let b_name = node.inputs[1]
+            if !seen.contains_str(b_name) {
+                if inits.get_view_str(b_name) is .Some(w) {
+                    let p = pack_i8_weights(w)?
+                    seen.insert(b_name.clone())
+                    entries.push((b_name.clone(), move p))
+                }
+            }
+        } else {
+            for inp in node.inputs {
+                if inp.len() > 0u64 { non_mm_use.insert(inp.clone()) }
+            }
+        }
+    }
+    PackedSnapshotCollect { entries, seen, mm_rhs, non_mm_use }
+}
+
+priv fn encode_packed_snapshot(entries: Vec<(str, PackedI8)>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le((entries.len() | 0x80000000u64).to_u32())
+    for e in entries {
+        let nb = std.bytes.of_str(e.0)
+        out.push_u32_le(nb.len().to_u32())
+        out.push_bytes(nb.view_of())
+        out.push_u64_le(e.1.k)
+        out.push_u64_le(e.1.n)
+        out.push_u32_le(e.1.shift.to_u32())
+        for v in e.1.data { out.push_byte(v.to_u8()) }
+        for s in e.1.sum_b { out.push_u32_le(s.to_u32()) }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn build_packed_snapshot_strip(mut model: bonnx_model.Model) -> Vec<u8> fails { Error, bonnx_core.Error } {
+    let collected = collect_packed_snapshot(model)?
+    // Strip duplicate raw payloads from initializers safely stored in snapshot.
+    for i in 0..model.graph.initializers.len() {
+        let name = model.graph.initializers[i].name
+        if collected.seen.contains_str(name) && collected.mm_rhs.contains_str(name) && !collected.non_mm_use.contains_str(name) {
+            clear_initializer_payload(mut model.graph.initializers[i])
+            model.graph.initializers[i].external_data.push(bonnx_model.StringEntry {
+                key: "bonnx_snapshot",
+                value: "1",
+            })
+        }
+    }
+    encode_packed_snapshot(collected.entries)
+}
+
+/// Encode all pre-packed `PackedI8` weight matrices for an already-folded model
+/// into a flat little-endian snapshot blob (without modifying `model`).
+pub fn build_packed_snapshot(model: bonnx_model.Model) -> Vec<u8> fails { Error, bonnx_core.Error } {
+    let collected = collect_packed_snapshot(model)?
+    encode_packed_snapshot(collected.entries)
+}
+
+/// Decode a `PackedI8` snapshot produced by `build_packed_snapshot`.
+pub fn decode_packed_snapshot(bytes: [u8]) -> Map<str, PackedI8> fails { Error } {
+    let map: Map<str, PackedI8> = Map.new<str, PackedI8>()
+    if bytes.len() == 0u64 { return map }
+    if bytes.len() < 4u64 { fail Error.InvalidNode { what: "truncated packed snapshot header" } }
+    let raw_count = std.bytes.load_u32_le(bytes, 0u64)
+    let has_shift = (raw_count & 0x80000000u32) != 0u32
+    let count = (raw_count & 0x7fffffffu32).to_u64()
+    let pos: u64 = 4u64
+    for _ in 0..count {
+        if pos + 4u64 > bytes.len() { fail Error.InvalidNode { what: "truncated packed entry name len" } }
+        let name_len = std.bytes.load_u32_le(bytes, pos).to_u64()
+        pos += 4u64
+        if name_len > bytes.len() - pos { fail Error.InvalidNode { what: "truncated packed entry name" } }
+        let name = try {
+            std.text.from_utf8_slice(bytes[pos..pos + name_len])?
+        } catch {
+            std.Malformed { .. } => fail Error.InvalidNode { what: "invalid UTF-8 in packed snapshot name" },
+        }
+        pos += name_len
+        if pos + 16u64 > bytes.len() { fail Error.InvalidNode { what: "truncated packed entry dims" } }
+        let k = std.bytes.load_u64_le(bytes, pos)
+        let n = std.bytes.load_u64_le(bytes, pos + 8u64)
+        pos += 16u64
+        let shift: i32 = if has_shift {
+            if pos + 4u64 > bytes.len() { fail Error.InvalidNode { what: "truncated packed entry shift" } }
+            let sv = std.bytes.load_u32_le(bytes, pos).to_i32()
+            pos += 4u64
+            sv
+        } else { 0i32 }
+        let data_len = k * n
+        let sum_bytes = n * 4u64
+        if data_len > bytes.len() - pos { fail Error.InvalidNode { what: "truncated packed entry data" } }
+        let data: Vec<i8> = Vec.with_capacity(data_len)
+        for i in 0..data_len { data.push(bytes[pos + i].to_i8()) }
+        pos += data_len
+        if sum_bytes > bytes.len() - pos { fail Error.InvalidNode { what: "truncated packed entry sums" } }
+        let sum_b: Vec<i32> = Vec.with_capacity(n)
+        for i in 0..n { sum_b.push(std.bytes.load_u32_le(bytes, pos + i * 4u64).to_i32()) }
+        pos += sum_bytes
+        map.insert(name, PackedI8 { k, n, data, sum_b, shift })
+    }
+    map
+}
+
+priv fn load_slim_inner(
+    move model: bonnx_model.Model,
+    move prepacked: Map<str, PackedI8>,
+    already_folded: bool,
+    blobs: Option<Map<str, Vec<u8>>>,
+) -> Session fails { Error, bonnx_core.Error } {
+    let model = if already_folded { model } else { model.fold_constants() }
+    let opset = model.opset_version("") ?? (model.opset_version("ai.onnx") ?? 0i64)
+    let initializers: Map<str, bonnx_core.Tensor> = Map.new<str, bonnx_core.Tensor>()
+    let extra_initializers: Map<str, Value> = Map.new<str, Value>()
+    let graph_inits = std.mem.take(mut model.graph.initializers)
+    for t in move graph_inits {
+        let name = t.name.clone()
+        if is_snapshot_stripped(t) {
+            if !prepacked.contains_str(name) {
+                fail Error.MissingInitializer { name }
+            }
+            continue
+        }
+        let tensor = if t.data_location == 1i32 || t.external_data.len() > 0u64 {
+            let blob_map = blobs ?? fail Error.ExternalDataUnsupported
+            load_external_tensor(t, blob_map)?
+        } else {
+            convert_tensor(t)?
+        }
+        clear_initializer_payload(mut t)
+        initializers.insert(name, move tensor)
+    }
+    let packed_i8: Map<str, PackedI8> = prepacked
+    for node in model.graph.nodes {
+        if node.op_type == "MatMulInteger" && node.inputs.len() >= 2u64 {
+            let b_name = node.inputs[1]
+            if !packed_i8.contains_str(b_name) {
+                if initializers.get_view_str(b_name) is .Some(w) && w.rank() == 2u64 && (w.dtype() == bonnx_core.DType.I8 || w.dtype() == bonnx_core.DType.U8) {
+                    packed_i8.insert(b_name.clone(), pack_i8_weights(w)?)
+                }
+            }
+        }
+    }
+    let fused_plan = compile_fused_plan(model.graph, initializers, packed_i8)
+    drop_dead_packed_raw_weights(model.graph, fused_plan, packed_i8, mut initializers)
+    let dead_after = compute_dead_after(model.graph, initializers, extra_initializers, fused_plan)
+    let slot_plan = compile_slot_plan(model.graph, mut initializers, extra_initializers, mut packed_i8, fused_plan, dead_after.view_of(), true)
+    if !slot_plan.enabled { fail Error.UnsupportedLayout { what: "Session requires a pure tensor graph" } }
+    Session { graph: model.graph, opset, fused_plan, slot_plan }
+}
+
+/// Load a transformer ONNX model into a minimal 23-operator `Session`.
+pub fn Session.load(move model: bonnx_model.Model) -> Session fails { Error, bonnx_core.Error } {
+    load_slim_inner(move model, Map.new<str, PackedI8>(), false, .None)?
+}
+
+/// Load a transformer ONNX model with external data blobs into a `Session`.
+pub fn Session.load_external(
+    move model: bonnx_model.Model,
+    move blobs: Map<str, Vec<u8>>,
+) -> Session fails { Error, bonnx_core.Error } {
+    load_slim_inner(move model, Map.new<str, PackedI8>(), false, .Some(move blobs))?
+}
+
+/// Load a pre-folded transformer ONNX model and pre-packed `PackedI8` snapshot
+/// (skips `fold_constants()` and `pack_i8_weights()` for fast startup).
+pub fn Session.load_prepacked(
+    move model: bonnx_model.Model,
+    move prepacked: Map<str, PackedI8>,
+    already_folded: bool,
+) -> Session fails { Error, bonnx_core.Error } {
+    load_slim_inner(move model, move prepacked, already_folded, .None)?
+}
+
+/// Execute a `Session` using `SlotPlan`, `BufferPool`, fusion and parallel
+/// Q/K/V branches.
+pub fn Session.run(
+    session: Session,
+    move inputs: Map<str, bonnx_core.Tensor>,
+) -> Map<str, bonnx_core.Tensor> needs { Compute } fails { Error, bonnx_core.Error } {
+    let plan = session.slot_plan
+    let slots: Vec<Option<bonnx_core.Tensor>> = Vec.with_capacity(plan.num_slots)
+    for _ in 0..plan.num_slots { slots.push(Option.None) }
+    for e in move inputs.into_entries() {
+        if plan.name_to_slot.lookup_str(e.0) is .Some(sid) {
+            slots[sid] = Option.Some(e.1)
+        }
+    }
+    let empty_tensor: bonnx_core.Tensor = bonnx_core.Tensor.u8(bonnx_core.Shape.of_1(0u64), Vec.new<u8>())?
+    let empty_view: view bonnx_core.Tensor = empty_tensor
+    let n = session.graph.nodes.len()
+    let present: Vec<bool> = Vec.with_capacity(8u64)
+    let results: Vec<bonnx_core.Tensor> = Vec.with_capacity(4u64)
+    let pool = buffer_pool_new()
+    let qkv_idxs: Vec<u64> = Vec.with_capacity(4u64)
+    let i: u64 = 0u64
+    while i < n {
+        if i < session.fused_plan.skip.len() && session.fused_plan.skip[i] { i += 1u64; continue }
+        if i < plan.fused_ops.len() && plan.fused_ops[i] is .Some(fop) {
+            if fop is .QuantLinear { a_q, a_scale, a_zp, .. } {
+                qkv_idxs.clear()
+                qkv_idxs.push(i)
+                let end = i + 1u64
+                while end < n {
+                    if end < session.fused_plan.skip.len() && session.fused_plan.skip[end] { end += 1u64; continue }
+                    if end < plan.fused_ops.len() && plan.fused_ops[end] is .Some(.QuantLinear { a_q: q2, a_scale: s2, a_zp: z2, .. }) {
+                        if q2 == a_q && s2 == a_scale && z2 == a_zp {
+                            qkv_idxs.push(end)
+                            end += 1u64
+                            continue
+                        }
+                    }
+                    break
+                }
+                if qkv_idxs.len() >= 2u64 {
+                    exec_slot_quant_group(plan, a_q, a_scale, a_zp, qkv_idxs.view_of(), mut slots.view_of_mut(), mut pool)?
+                    for bi in i..end {
+                        if bi < plan.dead_slots.len() {
+                            for dead_sid in plan.dead_slots[bi] {
+                                if std.mem.take(mut slots[dead_sid]) is .Some(dead_t) {
+                                    pool_put(mut pool, move dead_t)
+                                }
+                            }
+                        }
+                    }
+                    i = end
+                    continue
+                }
+            }
+            exec_slot_fused_op(plan, fop, mut slots.view_of_mut(), mut pool)?
+        } else {
+            let node = session.graph.nodes[i]
+            let in_slots = plan.node_inputs[i]
+            let out_slots = plan.node_outputs[i]
+            results.clear()
+            if node.op_type == "DynamicQuantizeLinear" && in_slots.len() >= 1u64 && in_slots[0] is .Some(sid0) {
+                let x0 = slot_get_view(slots.view_of(), plan, sid0)?
+                let qb = pool_take_u8(mut pool, x0.numel())
+                let sb = pool_take_f32(mut pool, 1u64)
+                let zb = pool_take_u8(mut pool, 1u64)
+                let (y, scale_t, zp_t) = dynamic_quantize_linear_f32_into(x0, move qb, move sb, move zb)?
+                results.push(y)
+                results.push(scale_t)
+                results.push(zp_t)
+            } else {
+                let args: Vec<view bonnx_core.Tensor> = Vec.with_capacity(in_slots.len())
+                present.clear()
+                for sid_opt in in_slots {
+                    if sid_opt is .Some(sid) {
+                        args.push(slot_get_view(slots.view_of(), plan, sid)?)
+                        present.push(true)
+                    } else {
+                        args.push(empty_view.clone())
+                        present.push(false)
+                    }
+                }
+                exec_transformer_op(session, node, args.view_of(), present.view_of(), mut results)?
+            }
+            if results.len() < out_slots.len() { fail Error.InvalidNode { what: "node output count mismatch" } }
+            let extra = results.len() - out_slots.len()
+            for _ in 0..extra { let _ = results.pop() ?? fail Error.InvalidNode { what: "node output discard failed" } }
+            let idx = out_slots.len()
+            while idx > 0u64 {
+                idx -= 1u64
+                let r = results.pop() ?? fail Error.InvalidNode { what: "node output move failed" }
+                if out_slots[idx] is .Some(sid) { slots[sid] = Option.Some(move r) }
+            }
+        }
+        if i < plan.dead_slots.len() {
+            for dead_sid in plan.dead_slots[i] {
+                if std.mem.take(mut slots[dead_sid]) is .Some(dead_t) {
+                    pool_put(mut pool, move dead_t)
+                }
+            }
+        }
+        i += 1u64
+    }
+    let outputs: Map<str, bonnx_core.Tensor> = Map.new<str, bonnx_core.Tensor>()
+    for oi in 0..plan.output_slots.len() {
+        let sid = plan.output_slots[oi]
+        let name = plan.output_names[oi]
+        if std.mem.take(mut slots[sid]) is .Some(v) {
+            outputs.insert(name.clone(), v)
+        } else if plan.slot_to_init[sid] is .Some(ii) {
+            outputs.insert(name.clone(), plan.init_store[ii].clone())
+        } else {
+            fail Error.MissingOutput { name: name.clone() }
+        }
+    }
+    outputs
+}
